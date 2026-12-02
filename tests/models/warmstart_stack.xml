@@ -1,0 +1,11 @@
+<!-- ほぼ静止状態で積み上げた箱。接触が連鎖して結合し、静止接触でwarmstartの効果が出る(test_solver_warmstart用) -->
+<mujoco model="warmstart_stack">
+  <option gravity="0 0 -9.81" timestep="0.002"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="10 10 0.1"/>
+    <body name="box0" pos="0 0 0.1005"><freejoint/><geom type="box" size="0.1 0.1 0.1" mass="1"/></body>
+    <body name="box1" pos="0 0 0.3010"><freejoint/><geom type="box" size="0.1 0.1 0.1" mass="1"/></body>
+    <body name="box2" pos="0 0 0.5015"><freejoint/><geom type="box" size="0.1 0.1 0.1" mass="1"/></body>
+    <body name="box3" pos="0 0 0.7020"><freejoint/><geom type="box" size="0.1 0.1 0.1" mass="1"/></body>
+  </worldbody>
+</mujoco>

@@ -252,6 +252,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_solver_warmstart tests/test_solver_warmstart.cpp)
+    target_link_libraries(test_solver_warmstart PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_solver_warmstart PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_sdf_gear tests/test_sdf_gear.cpp)
     target_link_libraries(test_sdf_gear PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_sdf_gear PRIVATE
@@ -383,6 +390,9 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME gpu_vs_cpu_contact_stress COMMAND test_gpu_vs_cpu ${_M}/contact_stress.xml 1e-2 5e-2 0.5)
     # 固定ベースのアームより後ろに別ツリーの自由関節ボールがある(自由関節が先頭でない)+台のsolref直接指定。ボールの落下・バウンドがCPUと合うこと。
     add_test(NAME gpu_vs_cpu_ball_after_arm COMMAND test_gpu_vs_cpu ${_M}/ball_after_arm.xml --seconds 1 --tol-joint 5e-2)
+    add_test(NAME solver_warmstart_contact_stress COMMAND test_solver_warmstart ${_M}/contact_stress.xml 5e-2 100 2)
+    add_test(NAME solver_warmstart_stack COMMAND test_solver_warmstart ${_M}/warmstart_stack.xml 0.15 300 2 0)
+    set_tests_properties(solver_warmstart_contact_stress solver_warmstart_stack PROPERTIES LABELS "correctness")
     set_tests_properties(gpu_vs_cpu_humanoid gpu_vs_cpu_high_dof gpu_vs_cpu_contact_stress gpu_vs_cpu_ball_after_arm PROPERTIES LABELS "correctness")
 
     # tendon(固定/空間)のGPUバッチ vs MuJoCo C。arm26はcylinder wrap+sidesite+2geom、sphereは球wrap+sidesite+spring、pulleyは滑車+limit+frictionloss+tendon駆動actuator。
