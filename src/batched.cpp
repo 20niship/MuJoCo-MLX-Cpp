@@ -374,10 +374,10 @@ static int solver_scratch_per_env(const Model& m) {
 }
 
 // Build solver pair properties buffer (18 floats per pair)
-// 関節リミット拘束の静的テーブル(1関節13float): dof, qposadr, lo, hi, margin, solref(2), solimp(5), invweight。hinge/slideのlimited関節のみ。
-static std::vector<float> build_solver_limit_table(const Model& m, int& n_out) {
+// 関節リミット拘束の静的テーブル(1関節13float): dof, qposadr, lo, hi, margin, solref(2), solimp(5), invweight。hinge/slide行の後ろにball行(同形式、loは未使用)。
+static std::vector<float> build_solver_limit_table(const Model& m, int& n_out, int& nball_out) {
     std::vector<float> tab;
-    n_out = 0;
+    n_out = 0; nball_out = 0;
     if ((m.opt.disableflags & DisableBit::LIMIT) || m.jnt_limited.size() == 0) return tab;
     mx::eval(m.jnt_limited, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, m.jnt_range, m.dof_invweight0);
     auto limited = m.jnt_limited.data<int>();
@@ -390,9 +390,13 @@ static std::vector<float> build_solver_limit_table(const Model& m, int& n_out) {
     if (m.jnt_margin.size() > 0) { mx::eval(m.jnt_margin); margin = m.jnt_margin.data<float>(); }
     if (m.jnt_solref.size() > 0) { mx::eval(m.jnt_solref); sref = m.jnt_solref.data<float>(); }
     if (m.jnt_solimp.size() > 0) { mx::eval(m.jnt_solimp); simp = m.jnt_solimp.data<float>(); }
+    // hinge/slide(n_out本)を先に、ball(nball_out本、range[1]=最大角のcone制約)をその後ろに並べる。
+    for (int pass = 0; pass < 2; pass++) {
     for (int j = 0; j < m.njnt; j++) {
         if (!limited[j]) continue;
-        if (jtypes[j] != (int)JointType::SLIDE && jtypes[j] != (int)JointType::HINGE) continue;
+        const bool is_ball = jtypes[j] == (int)JointType::BALL;
+        if (is_ball != (pass == 1)) continue;
+        if (!is_ball && jtypes[j] != (int)JointType::SLIDE && jtypes[j] != (int)JointType::HINGE) continue;
         tab.push_back((float)jda[j]);
         tab.push_back((float)jqpa[j]);
         tab.push_back(jrange[j*2]);
@@ -403,7 +407,8 @@ static std::vector<float> build_solver_limit_table(const Model& m, int& n_out) {
         const float dsi[5] = {0.9f, 0.95f, 0.001f, 0.5f, 2.0f};
         for (int k = 0; k < 5; k++) tab.push_back(simp ? simp[j*5+k] : dsi[k]);
         tab.push_back(iw[jda[j]]);
-        n_out++;
+        (is_ball ? nball_out : n_out)++;
+    }
     }
     return tab;
 }
@@ -633,6 +638,7 @@ struct BatchedStepContext {
     mx::array solver_limit_tab = mx::zeros({1});
     mx::array solver_fric_tab = mx::zeros({1});
     int solver_nlim = 0;
+    int solver_nblim = 0;  // ball関節のlimit本数(lim_tabのhinge/slide行の後ろ)
     int solver_nfl = 0;
     int solver_scratch_size = 0;
 
@@ -813,7 +819,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     // Build solver kernel (constraint construction + Newton solver) whenever there's anything to collide.
     if (m.cache.collision_pairs.size() > 0) {
         {
-            auto lt = build_solver_limit_table(m, ctx->solver_nlim);
+            auto lt = build_solver_limit_table(m, ctx->solver_nlim, ctx->solver_nblim);
             auto ft = build_solver_friction_table(m, ctx->solver_nfl);
             if (lt.empty()) lt.push_back(0.0f);
             if (ft.empty()) ft.push_back(0.0f);
@@ -849,7 +855,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL);
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_ext_kernel = mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
         ctx->uses_gpu_solver = true;
     }

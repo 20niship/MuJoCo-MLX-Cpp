@@ -36,7 +36,7 @@ inline int solver_max_efc_for(int nv) { return solver_use_shared(nv) ? std::min(
 inline int solver_h_floats(int nv) { return std::max(nv * nv, 3 * nv); }
 inline int solver_scratch_floats(int nv, int max_efc) { return solver_h_floats(nv) + max_efc * nv + 7 * max_efc + 5 * nv + 3 * nv * nv; }
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false, int nblim = 0) {
   using namespace detail_solver;
   const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : 1e-6f;
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : 1e-10f;  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効
@@ -168,6 +168,8 @@ shared float tg_pAp;
   // tendonのlimit/frictionの行はforwardが出力したtendon値(ten_in: SoA、1tendonあたり[length, velocity, J(NV)])から作る。
   if(ntlim + ntfl + nteq > 0) ss << "const int TEN_ROW = " << nv + 2 << ";\nconst int NTLIM = " << ntlim << ";\nconst int NTFL = " << ntfl << ";\n"
                           << "#define TEN(i) ten_in[uint(i)*NBATCH+bid]\n\n";
+
+  if(nblim > 0) ss << "const int NBLIM = " << nblim << ";\n";  // ball limitを持つモデルだけ定義する(無ければ生成GLSLは従来と同一)
 
   ss << "uint s_off = bid * " << SCRATCH_PER_ENV << ";\n";
   if(use_shared) {
@@ -364,6 +366,39 @@ for (int li = 0; li < NLIM; li++) {
         J(nefc, dof) = sgn;
         efc_D(nefc) = 1.0f / r_l;
         efc_aref(nefc) = -b_l * (sgn * qvel_in[qv_off + dof]) - k_l * imp_l * pos;
+        nefc++;
+    }
+}
+)GLSL";
+  }
+
+  if(nblim > 0) {
+    // ballのcone limit(mj_instantiateLimit): quat0(単位)からの回転ベクトルの大きさ angle について dist = range[1]-angle。J = -axis(関節ローカルの3dof)。
+    // 行は lim_tab の hinge/slide 行(NLIM本)の直後に同じ13float形式で並ぶ(dofは先頭dof、loは未使用)。NBLIM>0のモデルにだけ生成する。
+    ss << R"GLSL(
+for (int bi = 0; bi < NBLIM; bi++) {
+    if (nefc >= MAX_EFC_N - 4) break;
+    int lp = (NLIM + bi) * 13;
+    int dof = int(lim_tab[lp+0]);
+    int qa = int(lim_tab[lp+1]);
+    vec4 bq = vec4(qpos_in[qp_off + qa], qpos_in[qp_off + qa + 1], qpos_in[qp_off + qa + 2], qpos_in[qp_off + qa + 3]);
+    bq /= max(length(bq), 1e-12f);
+    if (bq.x < 0.0f) bq = -bq;
+    float sh_ = length(bq.yzw);
+    float angle = 2.0f * atan(sh_, bq.x);
+    float dist = lim_tab[lp+3] - angle;
+    float pos = dist - lim_tab[lp+4];
+    if (pos < 0.0f && sh_ > 1e-12f) {
+        vec3 ax = bq.yzw / sh_;
+        float k_l, b_l, imp_l;
+        efc_kbi(lim_tab[lp+5], lim_tab[lp+6], lim_tab[lp+7], lim_tab[lp+8], lim_tab[lp+9], lim_tab[lp+10], lim_tab[lp+11], pos, k_l, b_l, imp_l);
+        float r_l = max(lim_tab[lp+12] * (1.0f - imp_l) / imp_l, MJMINVAL_CV);
+        for (int di = 0; di < NV; di++) J(nefc, di) = 0.0f;
+        efc_floss(nefc) = 0.0f;
+        J(nefc, dof) = -ax.x; J(nefc, dof+1) = -ax.y; J(nefc, dof+2) = -ax.z;
+        float vel = -(ax.x * qvel_in[qv_off + dof] + ax.y * qvel_in[qv_off + dof+1] + ax.z * qvel_in[qv_off + dof+2]);
+        efc_D(nefc) = 1.0f / r_l;
+        efc_aref(nefc) = -b_l * vel - k_l * imp_l * pos;
         nefc++;
     }
 }
