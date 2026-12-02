@@ -609,6 +609,10 @@ struct BatchedSim {
 
     // env別の物理ランダム化。nullptrならカーネルにバッファを足さない(従来と同一のシェーダ)
     std::shared_ptr<EnvRand> env_rand;
+
+    // actuatorのactivation(B, na)。act_stepはna>0かつ動力学ありのactuatorがある時だけ設定され、{ctrl, act}から{forwardに渡すctrl, 次のact}を返す
+    mx::array act = mx::array({});
+    std::function<std::vector<mx::array>(const mx::array&, const mx::array&)> act_step;
 };
 
 // sensor.cpp
