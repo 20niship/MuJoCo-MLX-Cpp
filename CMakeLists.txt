@@ -252,6 +252,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_ball_limit tests/test_ball_limit.cpp)
+    target_link_libraries(test_ball_limit PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_ball_limit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_sdf_gear tests/test_sdf_gear.cpp)
     target_link_libraries(test_sdf_gear PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_sdf_gear PRIVATE
@@ -384,6 +391,10 @@ if(MJMLX_BUILD_TESTS)
     # 固定ベースのアームより後ろに別ツリーの自由関節ボールがある(自由関節が先頭でない)+台のsolref直接指定。ボールの落下・バウンドがCPUと合うこと。
     add_test(NAME gpu_vs_cpu_ball_after_arm COMMAND test_gpu_vs_cpu ${_M}/ball_after_arm.xml --seconds 1 --tol-joint 5e-2)
     set_tests_properties(gpu_vs_cpu_humanoid gpu_vs_cpu_high_dof gpu_vs_cpu_contact_stress gpu_vs_cpu_ball_after_arm PROPERTIES LABELS "correctness")
+
+    # ball関節のlimit(range[1]=最大角のcone制約)のGPUバッチ vs MuJoCo C。limit無効のCPUとも違うこと。
+    add_test(NAME ball_limit COMMAND test_ball_limit ${_M}/ball_limit.xml)
+    set_tests_properties(ball_limit PROPERTIES LABELS "correctness")
 
     # tendon(固定/空間)のGPUバッチ vs MuJoCo C。arm26はcylinder wrap+sidesite+2geom、sphereは球wrap+sidesite+spring、pulleyは滑車+limit+frictionloss+tendon駆動actuator。
     # MJCF <equality>(joint / tendon)のGPUソルバ vs MuJoCo C。connect/weldはGPUソルバ非対応(実装予定なし)。
