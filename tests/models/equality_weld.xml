@@ -1,0 +1,29 @@
+<mujoco model="equality weld (body-to-body, body-to-world, torquescale)">
+  <option timestep="0.002" gravity="0 0 -9.81" solver="Newton" iterations="50" tolerance="1e-10"/>
+  <default><geom contype="0" conaffinity="0"/></default>
+  <worldbody>
+    <geom type="plane" pos="0 0 -5" size="5 5 0.1" contype="1" conaffinity="1"/>
+    <!-- 2リンクのアーム。2番目のリンクに自由ボディをweld(アンカーとtorquescaleを変える) -->
+    <body name="L1" pos="0 0 1">
+      <joint name="j1" type="hinge" axis="0 1 0" damping="0.1"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.015" mass="0.5"/>
+      <body name="L2" pos="0.3 0 0">
+        <joint name="j2" type="hinge" axis="0 1 0" damping="0.1"/>
+        <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.015" mass="0.5"/>
+      </body>
+    </body>
+    <body name="boxA" pos="0.7 0.1 1.1" euler="10 20 30">
+      <freejoint/>
+      <geom type="box" contype="1" conaffinity="1" size="0.04 0.03 0.02" mass="0.3"/>
+    </body>
+    <!-- ワールドにweld(relpose既定=ロード時の姿勢)。soft solref/solimp -->
+    <body name="boxW" pos="-0.5 0 0.5" euler="0 0 40">
+      <freejoint/>
+      <geom type="box" contype="1" conaffinity="1" size="0.05 0.05 0.02" mass="0.3"/>
+    </body>
+  </worldbody>
+  <equality>
+    <weld name="arm_box" body1="boxA" body2="L2" anchor="0.05 0 0" torquescale="0.5"/>
+    <weld name="world_box" body1="boxW" solref="0.02 1" solimp="0.8 0.95 0.002 0.5 2"/>
+  </equality>
+</mujoco>

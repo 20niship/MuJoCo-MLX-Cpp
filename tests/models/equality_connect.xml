@@ -1,0 +1,30 @@
+<mujoco model="equality connect (4-bar loop + ball to world)">
+  <option timestep="0.002" gravity="0 0 -9.81" solver="Newton" iterations="50" tolerance="1e-10"/>
+  <default><geom contype="0" conaffinity="0"/></default>
+  <worldbody>
+    <!-- 衝突ペアを1つ作ってGPUソルバ経路を有効にするための遠い床(接触は発生しない) -->
+    <geom type="plane" pos="0 0 -5" size="5 5 0.1" contype="1" conaffinity="1"/>
+    <!-- 平行四辺形の4節リンク: A(左)とC(右)は固定点まわりのヒンジ、B(連結棒)はAの先端にヒンジ。Bの右端をCの先端へconnectで閉じる -->
+    <body name="A" pos="0 0 1">
+      <joint name="jA" type="hinge" axis="0 1 0" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.015" mass="0.5"/>
+      <body name="B" pos="0 0 -0.3">
+        <joint name="jB" type="hinge" axis="0 1 0" damping="0.05"/>
+        <geom type="capsule" fromto="0 0 0 0.4 0 0" size="0.015" mass="0.5"/>
+      </body>
+    </body>
+    <body name="C" pos="0.4 0 1">
+      <joint name="jC" type="hinge" axis="0 1 0" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.015" mass="0.5"/>
+    </body>
+    <!-- 自由ボディをワールドの1点にconnect(球面振り子)。body2省略=world。solref/solimpを既定から変える -->
+    <body name="ball" pos="1 0 1">
+      <freejoint/>
+      <geom type="box" contype="1" conaffinity="1" size="0.2 0.12 0.08" mass="0.5"/>
+    </body>
+  </worldbody>
+  <equality>
+    <connect name="loop" body1="B" body2="C" anchor="0.4 0 0"/>
+    <connect name="pend" body1="ball" anchor="0.2 0 0" solref="0.01 1" solimp="0.8 0.95 0.002 0.5 2"/>
+  </equality>
+</mujoco>
