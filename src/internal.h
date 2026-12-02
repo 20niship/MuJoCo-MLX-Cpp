@@ -258,6 +258,7 @@ struct Model {
     mx::array pair_solimp = mx::array({});
 
     // Equality constraint properties
+    std::vector<int> eq_active0;  // MJCF <equality active=...>の初期値(neq個)。実行中の切替は未対応
     mx::array eq_type = mx::array({});
     mx::array eq_obj1id = mx::array({});
     mx::array eq_obj2id = mx::array({});
@@ -566,6 +567,19 @@ struct Data {
 
 struct SensorCtx;  // sensor.cpp。モデルにsensorがあるときだけ確保する
 
+// env別の物理ランダム化(MjmlxBatchedConfig::domain_rand=1の時だけ作る)。ホスト側はenv主(AoS)、GPU側はカーネルが読むSoA(成分*B+env)。
+struct EnvRand {
+    int B = 0, nb = 0, nu = 0;
+    // 自由関節ボール等の二乗空気抵抗: F=-k|v|v を自由関節の並進DOFへ掛ける。drag(B,nfree)は[N s^2/m^2]で既定0(抵抗なし)。free_dofは各自由関節の先頭DOF。
+    int nfree = 0;
+    std::vector<int> free_dof;
+    std::vector<float> drag;
+    mx::array drag_a = mx::array({});
+    std::vector<float> mass, com, fric, gain;  // (B,nb) 質量スケール / (B,nb,3) body座標系のCOMずれ[m] / (B) 摩擦スケール / (B,nu) アクチュエータ出力スケール
+    mx::array mass_a = mx::array({}), com_a = mx::array({}), fric_a = mx::array({}), gain_a = mx::array({});
+    void upload();
+};
+
 struct BatchedSim {
     const Model* model;
     int num_envs;
@@ -597,6 +611,13 @@ struct BatchedSim {
     mx::array con_data = mx::array({});
     mx::array con_cnt = mx::array({});
     mx::array con_fn = mx::array({});
+
+    // env別の物理ランダム化。nullptrならカーネルにバッファを足さない(従来と同一のシェーダ)
+    std::shared_ptr<EnvRand> env_rand;
+
+    // actuatorのactivation(B, na)。act_stepはna>0かつ動力学ありのactuatorがある時だけ設定され、{ctrl, act}から{forwardに渡すctrl, 次のact}を返す
+    mx::array act = mx::array({});
+    std::function<std::vector<mx::array>(const mx::array&, const mx::array&)> act_step;
 };
 
 // sensor.cpp
@@ -662,7 +683,8 @@ Data rne_post_constraint(const Model& m, Data d);
 // batched.cpp
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
-                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr);
+                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr,
+                  std::shared_ptr<EnvRand> env_rand = nullptr);
 
 // ── Vmap-compatible functions (pure MLX graph, no eval/data) ──
 
@@ -714,6 +736,7 @@ struct MjmlxBatchedSim {
     std::vector<mjData*> cpu_datas;
     mutable std::vector<float> sensordata_buf;  // get_sensordataの返却用
     std::shared_ptr<void> pack;                 // mjmlx_batched_set_pack_specのGPUカーネルと配置(batched.cpp内のPackSpec)
+    std::shared_ptr<void> ray;                  // mjmlx_batched_raycastのGPUカーネル(batched.cpp内のRaySpec)
 
     ~MjmlxBatchedSim() {
         for (auto* d : cpu_datas) if (d) mj_deleteData(d);

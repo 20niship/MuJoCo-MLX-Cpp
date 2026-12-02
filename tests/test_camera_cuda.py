@@ -10,6 +10,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, sys.argv[1])
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
+sys.path.insert(0, os.path.join(HERE, "..", "scripts", "examples", "go2"))
 os.environ["MJMLX_GO2_XML_SUBST"] = (
     '<camera name="track" pos="0.846 -1.465 0.916" xyaxes="0.866 0.500 0.000 -0.171 0.296 0.940" mode="trackcom"/>->'
     '<camera name="front" pos="0.4 0 0.15" xyaxes="0 -1 0 0 0 1" fovy="47.5"/>;'
@@ -24,13 +25,13 @@ try:
 except Exception as e:
     print("skip: torch+cuda unavailable:", e)
     sys.exit(77)
-import _mjmlx_rl_native as native
+import vkmujoco
 from mjmlx_camera_cuda import CudaCamera
 from mjmlx_go2_env import MjmlxGo2Env
 
-env = MjmlxGo2Env(native, 8, cmd_vel_min=0.2, cmd_vel_max=1.0, use_gpu=True, seed=0, terrain_seed=0, flat_terrain=True)
+env = MjmlxGo2Env(8, cmd_vel_min=0.2, cmd_vel_max=1.0, use_gpu=True, seed=0, terrain_seed=0, flat_terrain=True)
 env.reset()
-cam = native.create_camera(env._sim, 64, 48)
+cam = vkmujoco.create_camera(env._sim, 64, 48)
 g = CudaCamera.try_create(cam)
 if g is None:
     print("skip: CUDA interop unsupported")

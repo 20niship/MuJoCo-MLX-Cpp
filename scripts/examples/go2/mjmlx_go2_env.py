@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 
 import numpy as np
 import torch
+import vkmujoco
 from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
-from go2_terrain import CORRIDOR_WIDTH, StairsTerrain
-from mjmlx_sensors import ContactSensor, Imu, SensorHub
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [_HERE, os.path.dirname(_HERE), os.path.dirname(os.path.dirname(_HERE))]  # このディレクトリ、examples/(common.py)、scripts/(mjmlx_sensors.py等)
+
+from common import _projected_gravity_t, _quat_rotate_inverse_t, _yaw_to_quat  # noqa: E402
+from go2_terrain import CORRIDOR_WIDTH, StairsTerrain  # noqa: E402
+from mjmlx_sensors import ContactSensor, Imu, SensorHub  # noqa: E402
 
 PHYSICS_DT = 0.005  # Isaac LabのGo2と同じdt(0.005s x decimation 4)。0.01以上ではPD(kp=50,armature=0.01)が陽的積分で不安定
 DECIMATION = 4  # 4*0.005 = 0.02s -> 50Hz制御
@@ -22,23 +28,20 @@ MAX_EPISODE_STEPS = int(EPISODE_LENGTH_S / CONTROL_DT)
 
 ACTION_SCALE = 0.25  # rough_env_cfgでのgo2上書き値(base既定は0.5)
 # IsaacLabのUNITREE_GO2_CFG.init_state.joint_pos(FL,FR,RL,RRの順): hip=左0.1/右-0.1、thigh=前0.8/後1.0、calf=-1.5
-DEFAULT_JOINT_POS = np.array(
-    [0.1, 0.8, -1.5, -0.1, 0.8, -1.5, 0.1, 1.0, -1.5, -0.1, 1.0, -1.5], dtype=np.float32
-)
+DEFAULT_JOINT_POS = np.array([0.1, 0.8, -1.5, -0.1, 0.8, -1.5, 0.1, 1.0, -1.5, -0.1, 1.0, -1.5], dtype=np.float32)
 CTRL_LOW = np.array([-0.9472, -1.4, -2.6227] * 4, dtype=np.float32)
 CTRL_HIGH = np.array([0.9472, 2.5, -0.84776] * 4, dtype=np.float32)
 FOOT_BODY_IDX = np.array([4, 7, 10, 13])  # FL,FR,RL,RR の calf(=foot)ボディ
 BASE_BODY_IDX = 1
+DR_FRICTION, DR_BASE_MASS_ADD, DR_BASE_COM, DR_GAIN = (0.5, 1.25), (-1.0, 3.0), 0.05, (0.9, 1.1)  # --domain-rand時のランダム化範囲
 
 # reward weights (velocity_env_cfg.RewardsCfg + go2 rough_env_cfg の上書き)
 W_TRACK_LIN = 1.5
 W_TRACK_ANG = 0.75
 # 報酬重みとreset乱数のプリセット。relaxed=罰則を弱めた従来設定、isaac_flat=IsaacLabのUnitreeGo2FlatEnvCfg準拠
 PRESETS = {
-    "relaxed": dict(lin_vel_z=-0.4, ang_vel_xy=-0.02, torque=-5e-6, dof_acc=-1e-7, action_rate=-0.003, feet_air_time=0.01,
-                    flat_orientation=0.0, joint_reset_scale=(0.5, 1.5), reset_vel=0.5),
-    "isaac_flat": dict(lin_vel_z=-2.0, ang_vel_xy=-0.05, torque=-2e-4, dof_acc=-2.5e-7, action_rate=-0.01, feet_air_time=0.25,
-                       flat_orientation=-2.5, joint_reset_scale=(1.0, 1.0), reset_vel=0.0),
+    "relaxed": dict(lin_vel_z=-0.4, ang_vel_xy=-0.02, torque=-5e-6, dof_acc=-1e-7, action_rate=-0.003, feet_air_time=0.01, flat_orientation=0.0, joint_reset_scale=(0.5, 1.5), reset_vel=0.5),
+    "isaac_flat": dict(lin_vel_z=-2.0, ang_vel_xy=-0.05, torque=-2e-4, dof_acc=-2.5e-7, action_rate=-0.01, feet_air_time=0.25, flat_orientation=-2.5, joint_reset_scale=(1.0, 1.0), reset_vel=0.0),
 }
 FEET_AIR_TIME_TARGET = 0.5
 TRACK_STD_SQ = 0.25
@@ -76,26 +79,11 @@ def _rowdot(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.einsum("ij,ij->i", a, b)
 
 
-def _quat_rotate_inverse_t(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """ワールド座標系のvをbody座標系へ(qの逆回転)。q: (N,4)wxyz, v: (N,3)。"""
-    w, xyz = q[:, :1], q[:, 1:]
-    t = 2.0 * torch.cross(-xyz, v, dim=1)
-    return v + w * t + torch.cross(-xyz, t, dim=1)
-
-
-def _projected_gravity_t(q: torch.Tensor) -> torch.Tensor:
-    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
-    return torch.stack([2.0 * (w * y - x * z), -2.0 * (y * z + w * x), 2.0 * (x * x + y * y) - 1.0], dim=1)
-
-
-def _yaw_to_quat(yaw: np.ndarray) -> np.ndarray:
-    half = yaw / 2.0
-    return np.stack([np.cos(half), np.zeros_like(yaw), np.zeros_like(yaw), np.sin(half)], axis=1).astype(np.float32)
-
-
 def _go2_xml_path() -> str:
     return os.path.join(
         os.path.dirname(__file__),
+        "..",
+        "..",
         "..",
         "benchmarks",
         "models",
@@ -116,7 +104,7 @@ def build_terrain_model_xml(terrain: StairsTerrain, out_path: str) -> None:
     if 'timestep="' in xml:
         xml = re.sub(r'timestep="[^"]*"', f'timestep="{PHYSICS_DT}"', xml, count=1)
     else:
-        xml = xml.replace('<option ', f'<option timestep="{PHYSICS_DT}" ', 1)
+        xml = xml.replace("<option ", f'<option timestep="{PHYSICS_DT}" ', 1)
     for kv in filter(None, os.environ.get("MJMLX_GO2_XML_SUBST", "").split(";")):  # 切り分け用: 'old->new;old2->new2' をXMLに文字列置換する
         old, new = kv.split("->", 1)
         xml = xml.replace(old, new)
@@ -124,8 +112,8 @@ def build_terrain_model_xml(terrain: StairsTerrain, out_path: str) -> None:
         if 'integrator="' in xml:
             xml = re.sub(r'integrator="[^"]*"', f'integrator="{INTEGRATOR}"', xml, count=1)
         else:
-            xml = xml.replace('<option ', f'<option integrator="{INTEGRATOR}" ', 1)
-    terrain_geoms = f"<body name=\"terrain\">\n    {terrain.to_mjcf_bodies()}\n  </body>\n</worldbody>"
+            xml = xml.replace("<option ", f'<option integrator="{INTEGRATOR}" ', 1)
+    terrain_geoms = f'<body name="terrain">\n    {terrain.to_mjcf_bodies()}\n  </body>\n</worldbody>'
     xml = xml.replace("</worldbody>", terrain_geoms)
     with open(out_path, "w") as f:
         f.write(xml)
@@ -133,9 +121,23 @@ def build_terrain_model_xml(terrain: StairsTerrain, out_path: str) -> None:
 
 TERM_NAMES = ["track_lin", "track_ang", "lin_vel_z", "ang_vel_xy", "dof_acc", "action_rate", "feet_air_time", "torque", "flat_orientation"]
 METRIC_NAMES = [f"Reward/{k}" for k in TERM_NAMES] + [
-    "Metrics/lin_vel_error", "Metrics/ang_vel_error", "Metrics/cmd_speed", "Metrics/base_height", "Metrics/action_abs", "Metrics/action_rate_abs",
-    "Metrics/ctrl_saturated_frac", "Metrics/joint_vel_abs", "Metrics/joint_pos_dev", "Metrics/base_tilt", "Metrics/feet_air_time",
-    "Metrics/joint_torque_abs", "Metrics/foot_contact_frac", "Termination/base_contact", "Termination/blew_up", "Termination/out_of_terrain", "Termination/time_out",
+    "Metrics/lin_vel_error",
+    "Metrics/ang_vel_error",
+    "Metrics/cmd_speed",
+    "Metrics/base_height",
+    "Metrics/action_abs",
+    "Metrics/action_rate_abs",
+    "Metrics/ctrl_saturated_frac",
+    "Metrics/joint_vel_abs",
+    "Metrics/joint_pos_dev",
+    "Metrics/base_tilt",
+    "Metrics/feet_air_time",
+    "Metrics/joint_torque_abs",
+    "Metrics/foot_contact_frac",
+    "Termination/base_contact",
+    "Termination/blew_up",
+    "Termination/out_of_terrain",
+    "Termination/time_out",
 ]
 
 
@@ -147,7 +149,26 @@ def _make_step_fns(w: dict, terrain_length: float, default_pos: torch.Tensor, ct
         ctrl = torch.minimum(torch.maximum(ctrl_target, ctrl_low), ctrl_high)
         return ctrl, (ctrl_target != ctrl).float().mean()
 
-    def core(qpos, qvel, contact_force, torque_sq, torque_abs_mean, ctrl_sat, action, last_action, prev_joint_vel, feet_air, last_foot_contact, commands, truncated, ov_base, ov_foot, ov_lin, ov_ang, ov_grav):
+    def core(
+        qpos,
+        qvel,
+        contact_force,
+        torque_sq,
+        torque_abs_mean,
+        ctrl_sat,
+        action,
+        last_action,
+        prev_joint_vel,
+        feet_air,
+        last_foot_contact,
+        commands,
+        truncated,
+        ov_base,
+        ov_foot,
+        ov_lin,
+        ov_ang,
+        ov_grav,
+    ):
         blew_up = ~(torch.cat([qpos, qvel], dim=1).abs().amax(dim=1) <= 1000.0)  # NaN/infはamaxがNaN/infで比較がFalseになる
         base_contact = (contact_force[:, 0] > BASE_CONTACT_FORCE_THRESHOLD) if ov_base is None else ov_base
         foot_contact = (contact_force[:, 1:] > BASE_CONTACT_FORCE_THRESHOLD) if ov_foot is None else ov_foot
@@ -187,11 +208,28 @@ def _make_step_fns(w: dict, terrain_length: float, default_pos: torch.Tensor, ct
         dones = truncated | base_contact | blew_up | out_of_terrain
         obs = torch.cat([base_lin_vel, base_ang_vel, projected_gravity, cmd, qpos[:, 7:19] - default_pos, qvel[:, 6:18], last_action], dim=1)
         f = lambda x: x.float().mean()
-        metrics = torch.stack(list(terms.mean(dim=1)) + [
-            lin_err.sqrt().mean(), ang_err.sqrt().mean(), cmd.norm(dim=1).mean(), qpos[:, 2].mean(), action.abs().mean(), d_act.abs().mean(),
-            ctrl_sat, joint_vel.abs().mean(), (qpos[:, 7:19] - default_pos).abs().mean(), tilt2.sqrt().mean(), feet_air.mean(),
-            torch.as_tensor(torque_abs_mean, dtype=torch.float32, device=qpos.device), f(foot_contact), f(base_contact), f(blew_up), f(out_of_terrain), f(truncated),
-        ])
+        metrics = torch.stack(
+            list(terms.mean(dim=1))
+            + [
+                lin_err.sqrt().mean(),
+                ang_err.sqrt().mean(),
+                cmd.norm(dim=1).mean(),
+                qpos[:, 2].mean(),
+                action.abs().mean(),
+                d_act.abs().mean(),
+                ctrl_sat,
+                joint_vel.abs().mean(),
+                (qpos[:, 7:19] - default_pos).abs().mean(),
+                tilt2.sqrt().mean(),
+                feet_air.mean(),
+                torch.as_tensor(torque_abs_mean, dtype=torch.float32, device=qpos.device),
+                f(foot_contact),
+                f(base_contact),
+                f(blew_up),
+                f(out_of_terrain),
+                f(truncated),
+            ]
+        )
         return obs, rewards, dones, terms, feet_air_new, foot_contact, metrics, joint_vel.clone(), action.clone()
 
     if os.environ.get("MJMLX_ENV_COMPILE", "1") != "0" and default_pos.is_cuda:
@@ -205,7 +243,6 @@ def _make_step_fns(w: dict, terrain_length: float, default_pos: torch.Tensor, ct
 class MjmlxGo2Env(VecEnv):
     def __init__(
         self,
-        native_module,
         num_envs: int,
         cmd_vel_min: float,
         cmd_vel_max: float,
@@ -219,15 +256,15 @@ class MjmlxGo2Env(VecEnv):
         use_sensors: bool = False,
         self_collision: bool = True,
         max_condim: int = 0,
+        domain_rand: bool = False,
     ):
-        self._native = native_module
         self._w = PRESETS[reward_preset]
         self.terrain = StairsTerrain(seed=terrain_seed, flat=flat_terrain)
         build_terrain_model_xml(self.terrain, generated_xml_path)
 
         # self_collision=False/max_condim>0は読み込み時にモデルへ適用する簡略化オプション(MJCFファイルは変更しない。精度への影響はREADME参照)
-        self._model = native_module.load_model(generated_xml_path, self_collision=self_collision, max_condim=max_condim)
-        self._sim = native_module.create_batched(self._model, num_envs, frame_skip=1, use_gpu=use_gpu, solver_iterations=SOLVER_ITERATIONS)
+        self._model = vkmujoco.load_model(generated_xml_path, self_collision=self_collision, max_condim=max_condim)
+        self._sim = vkmujoco.create_batched(self._model, num_envs, frame_skip=1, use_gpu=use_gpu, solver_iterations=SOLVER_ITERATIONS, domain_rand=domain_rand)
         self.nq = self._model.nq
         self.nv = self._model.nv
         self.nu = self._model.nu
@@ -263,6 +300,8 @@ class MjmlxGo2Env(VecEnv):
         self.cmd_vel_min = cmd_vel_min
         self.cmd_vel_max = cmd_vel_max
         self._rng = np.random.default_rng(seed)
+        if domain_rand:
+            self._randomize_physics(num_envs)
         self._elapsed = np.zeros(num_envs, dtype=np.int64)
         dev = self.device
         self._default_pos = torch.from_numpy(DEFAULT_JOINT_POS).to(dev)
@@ -281,6 +320,22 @@ class MjmlxGo2Env(VecEnv):
         qpos, qvel = qpos.copy(), qvel.copy()
         self._reset_envs(all_mask, qpos, qvel)
         self._sim.set_state(qpos, qvel)
+
+    def _randomize_physics(self, n: int) -> None:
+        """起動時に1回、env別の物理パラメータをサンプルする(Isaac Labのstartupイベント相当)。範囲: 摩擦倍率U(0.5,1.25)(legged_gym)、base質量に加える量U(-1,3)kg(Isaac Labのadd_base_mass)、
+        base COMずれ±0.05m、アクチュエータ出力倍率U(0.9,1.1)。"""
+        nb = self._model.nbody
+        base_m = self._model.body_mass(BASE_BODY_IDX)
+        mass = np.ones((n, nb), np.float32)
+        mass[:, BASE_BODY_IDX] = 1.0 + self._rng.uniform(*DR_BASE_MASS_ADD, size=n) / base_m
+        com = np.zeros((n, nb, 3), np.float32)
+        com[:, BASE_BODY_IDX] = self._rng.uniform(-DR_BASE_COM, DR_BASE_COM, size=(n, 3))
+        self._sim.set_env_params(
+            mass_scale=mass,
+            com_delta=com,
+            friction_scale=self._rng.uniform(*DR_FRICTION, size=n).astype(np.float32),
+            gain_scale=self._rng.uniform(*DR_GAIN, size=(n, self.nu)).astype(np.float32),
+        )
 
     @property
     def episode_length_buf(self) -> torch.Tensor:
@@ -388,9 +443,9 @@ class MjmlxGo2Env(VecEnv):
             self._sim.read_pack_into(self._pk_np)  # ピン留めバッファへ直接読む
             pk = self._pk_np
             pk_t = self._pk_pin.to(self.device, non_blocking=True)
-            qpos_h, qvel_h = pk[:, :nq], pk[:, nq:nq + nv]
-            qpos, qvel = pk_t[:, :nq], pk_t[:, nq:nq + nv]
-            contact_force = pk_t[:, nq + nv:nq + nv + 5]  # [base, FL, FR, RL, RR]の力ノルム
+            qpos_h, qvel_h = pk[:, :nq], pk[:, nq : nq + nv]
+            qpos, qvel = pk_t[:, :nq], pk_t[:, nq : nq + nv]
+            contact_force = pk_t[:, nq + nv : nq + nv + 5]  # [base, FL, FR, RL, RR]の力ノルム
             torque_sq, torque_abs_mean = pk_t[:, nq + nv + 5], pk_t[:, nq + nv + 6].sum() / (N * 12)
         else:
             qpos_h, qvel_h = self._sim.state()
@@ -413,8 +468,25 @@ class MjmlxGo2Env(VecEnv):
         self._elapsed += 1
         truncated = self._to_dev(self._elapsed >= MAX_EPISODE_STEPS)
         obs, rewards, dones, terms, feet_air, foot_contact, metrics, joint_vel, last_action = self._core(
-            qpos, qvel, contact_force, torque_sq, torque_abs_mean, ctrl_sat, action, self._last_action, self._prev_joint_vel, self._feet_air_time,
-            self._last_foot_contact, self._commands, truncated, ov_base, ov_foot, ov_lin, ov_ang, ov_grav)
+            qpos,
+            qvel,
+            contact_force,
+            torque_sq,
+            torque_abs_mean,
+            ctrl_sat,
+            action,
+            self._last_action,
+            self._prev_joint_vel,
+            self._feet_air_time,
+            self._last_foot_contact,
+            self._commands,
+            truncated,
+            ov_base,
+            ov_foot,
+            ov_lin,
+            ov_ang,
+            ov_grav,
+        )
         self.last_reward_terms = dict(zip(TERM_NAMES, terms))
         self._feet_air_time, self._last_foot_contact = feet_air, foot_contact
         self._last_action, self._prev_joint_vel = last_action, joint_vel

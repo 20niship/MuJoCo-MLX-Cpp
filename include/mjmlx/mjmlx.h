@@ -220,13 +220,38 @@ MJMLX_API const float* mjmlx_batched_get_cfrc_ext(const MjmlxBatchedSim* sim, in
 MJMLX_API int mjmlx_batched_nsensordata(const MjmlxBatchedSim* sim);
 MJMLX_API const float* mjmlx_batched_get_sensordata(const MjmlxBatchedSim* sim, int* n_out);
 
+// actuatorのactivation(mjData.act)。num_actはFILTER/FILTEREXACT/INTEGRATORを持つモデルのna(無ければ0)。
+// get/setはfloat[num_envs * num_act]。resetでmask対象envのactは0に戻る。
+MJMLX_API int mjmlx_batched_num_act(const MjmlxBatchedSim* sim);
+MJMLX_API void mjmlx_batched_get_act(const MjmlxBatchedSim* sim, float* act_out);
+MJMLX_API void mjmlx_batched_set_act(MjmlxBatchedSim* sim, const float* act);
+
 // Per-env state setters (for custom RSI resets with noise).
 MJMLX_API void mjmlx_batched_set_env_qpos(MjmlxBatchedSim* sim, int env_idx, const float* qpos, int nq);
 MJMLX_API void mjmlx_batched_set_env_qvel(MjmlxBatchedSim* sim, int env_idx, const float* qvel, int nv);
 
+// env別の物理ランダム化(MjmlxBatchedConfig.domain_rand=1の時のみ。初期値は恒等)。env_idx[n]の各envに対し、NULLでない引数だけ更新する(env_idx=NULLならn=num_envsで全env)。
+//   mass_scale[n*nbody]: bodyごとの質量と慣性の倍率(MuJoCoでbody_mass/body_inertiaを倍するのと同じ)
+//   com_delta[n*nbody*3]: body座標系のCOM位置(body_ipos)に足すずれ[m]
+//   friction_scale[n]: 全geomの摩擦係数(滑り/ねじり/転がり)の倍率
+//   gain_scale[n*nu]: アクチュエータ出力(gain*ctrl+bias)の倍率(位置アクチュエータのkpとkvを同時に倍する)
+// 戻り値: 0=OK, -1=ハンドル不正/domain_randが無効/CPUモード/n不正, -2=env_idxが範囲外。
+MJMLX_API int mjmlx_batched_set_env_params(MjmlxBatchedSim* sim, const int* env_idx, int n, const float* mass_scale, const float* com_delta, const float* friction_scale, const float* gain_scale);
+
+// 自由関節(ボール等)の二乗空気抵抗 F=-k|v|v [N s^2/m^2] をenv別に設定する。drag_kは(n, 自由関節数)で、自由関節はMJCFの出現順。既定は0(抵抗なし)。
+// domain_rand=1のGPUシムのみ。戻り値: 0=OK, -1=ハンドル不正/domain_randが無効/CPUモード/n不正, -2=env_idxが範囲外, -3=自由関節が無い。
+MJMLX_API int mjmlx_batched_set_free_drag(MjmlxBatchedSim* sim, const int* env_idx, int n, const float* drag_k);
+MJMLX_API int mjmlx_batched_num_free_joints(const MjmlxBatchedSim* sim);
+
 // ホスト読み戻しは配列ごとに遅い(ステージングが非キャッシュ)ので、[qpos, qvel, 指定bodyの接触力ノルム, 指定dof範囲のqfrc_actuatorの二乗和と絶対値和]を1転送にまとめる。set_pack_specはstrideを返す(失敗-1)。
 MJMLX_API int mjmlx_batched_set_pack_spec(MjmlxBatchedSim* sim, const int* body_ids, int nbody_sel, int dof_lo, int ndof);
 MJMLX_API int mjmlx_batched_get_pack(MjmlxBatchedSim* sim, float* out);
+
+// レイキャスト(mj_ray相当)。全env x nray本を1回のGPU dispatchで解く(GPU batchedのみ、stepの直後の姿勢に対する結果)。
+// pnt/vec: [B*nray*3](vecは単位ベクトル。distはvec長単位)。dist_out: [B*nray](当たらなければ-1)、geomid_out: [B*nray](当たらなければ-1)。
+// bodyexclude: このbodyのgeomは無視(無効は-1)。geomgroup: 6要素のフラグ(NULLで全group)。flg_static=0で静的body(world固定)のgeomを無視。
+// 対応形状: plane / sphere / capsule / ellipsoid / cylinder / box。mesh / hfield / sdf は当たらない。成功0、失敗-1。
+MJMLX_API int mjmlx_batched_raycast(MjmlxBatchedSim* sim, const float* pnt, const float* vec, int nray, int bodyexclude, const unsigned char* geomgroup, int flg_static, float* dist_out, int* geomid_out);
 
 // Evaluate qpos + qvel in a single GPU fence. Call before get_qpos/get_qvel to
 // avoid two sequential GPU syncs.
