@@ -39,7 +39,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 
 | Feature | Status | Notes |
 |---|---|---|
-| Joint limits | Partial | hinge/slide only; ball joint limits are skipped (warns at load) |
+| Joint limits (hinge/slide, ball cone limit `range[1]`) | Yes | `ball_limit` (ball は GPU batched ソルバのみ。CPU 経路は未対応) |
 | DOF friction loss | Yes | |
 | Fixed tendons (length, Jacobian, spring/damper, limits, friction loss) | Yes | |
 | Spatial tendons (sites, pulleys, sphere/cylinder wrap, sidesites) | Yes | `gpu_vs_cpu_tendon_sphere/_pulley` |
@@ -78,4 +78,4 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 
 ## Silent-failure checks
 
-`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4`, `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms, limited ball joints, non-zero `opt.wind/density/viscosity`). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
+`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4`, `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms, limited non-zero `opt.wind/density/viscosity`). Treat any such warning as "results are not MuJoCo-equivalent for this feature".

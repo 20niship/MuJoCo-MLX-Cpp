@@ -562,11 +562,6 @@ static void validate_model(const mjModel* m) {
         fprintf(stderr, "[mjmlx WARNING] cone=elliptic -- the batched GPU solver builds only normal rows (no friction rows), so contact friction is ignored; use cone=pyramidal.\n");
     if (has_hfield)
         fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms -- the batched GPU collision kernel ignores them (no contacts; cameras still render them).\n");
-    for (int j = 0; j < m->njnt; j++)
-        if (m->jnt_type[j] == mjJNT_BALL && m->jnt_limited[j]) {
-            fprintf(stderr, "[mjmlx WARNING] Model has limited ball joints -- ball joint limits are skipped (only hinge/slide limits are enforced).\n");
-            break;
-        }
     if (m->opt.density != 0 || m->opt.viscosity != 0 || m->opt.wind[0] != 0 || m->opt.wind[1] != 0 || m->opt.wind[2] != 0)
         fprintf(stderr, "[mjmlx WARNING] opt.wind/density/viscosity are non-zero -- fluid forces are not computed (ignored).\n");
 
