@@ -553,7 +553,17 @@ static void validate_model(const mjModel* m) {
             fprintf(stderr, "[mjmlx WARNING] Model has spatial tendons (site/geom wrapping) -- supported only in the batched GPU path (use_gpu=1); the scalar/vmap paths handle fixed (joint) tendons only.\n");
     }
 
-    // Integrator types: Euler, RK4, Implicit, ImplicitFast all supported
+    // batched GPU経路が無視する機能。いずれもモデルは読めるが結果はMuJoCoと一致しない。
+    // integratorはEuler/implicit/implicitfastのみ(RK4はスカラー経路のみ。batchedではEulerとして積分される)。
+    if (m->opt.integrator == mjINT_RK4)
+        fprintf(stderr, "[mjmlx WARNING] integrator=RK4 -- the batched GPU path integrates with Euler instead (RK4 only in the scalar path).\n");
+    // elliptic coneはbatched GPUソルバが法線行のみ(摩擦行なし)で解くため、摩擦が効かない。
+    if (m->opt.cone == mjCONE_ELLIPTIC)
+        fprintf(stderr, "[mjmlx WARNING] cone=elliptic -- the batched GPU solver builds only normal rows (no friction rows), so contact friction is ignored; use cone=pyramidal.\n");
+    if (has_hfield)
+        fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms -- the batched GPU collision kernel ignores them (no contacts; cameras still render them).\n");
+    if (m->opt.density != 0 || m->opt.viscosity != 0 || m->opt.wind[0] != 0 || m->opt.wind[1] != 0 || m->opt.wind[2] != 0)
+        fprintf(stderr, "[mjmlx WARNING] opt.wind/density/viscosity are non-zero -- fluid forces are not computed (ignored).\n");
 
     // sensorはbatched経路(mjmlx_batched_get_sensordata)のみ対応。単体経路では計算しない。
     if (m->nsensor > 0)

@@ -93,6 +93,7 @@ struct ForwardHostConsts {
     // AFFINE gain/bias(length/velocity項)算出用。JOINT/JOINTINPARENT伝達のみ対応、他はgear=0でlength=0扱い。
     std::vector<float> act_gain1, act_gain2, act_bias1, act_bias2, act_gear;
     std::vector<int> act_qposadr, act_dofadr;
+    mkx_kernels::ActLimits act_lim;
     std::vector<int> dof_jtype, dof_rotaxis, dof_jid;
     std::vector<std::vector<int>> body_dofs;
     int jnt_dofadr0 = 0;
@@ -212,6 +213,25 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
             k.act_bias0[i] = bp[i * ncol];
             if (ncol > 1) { k.act_gain1[i] = gp[i * ncol + 1]; k.act_bias1[i] = bp[i * ncol + 1]; }
             if (ncol > 2) { k.act_gain2[i] = gp[i * ncol + 2]; k.act_bias2[i] = bp[i * ncol + 2]; }
+        }
+    }
+
+    {
+        // ctrlrange/forcerangeクランプ(MuJoCo mj_fwdActuation相当)。CLAMPCTRL無効時はctrl側を出さない。
+        auto& L = k.act_lim;
+        L.ctrl_lo.assign(std::max(nu, 1), -1e30f); L.ctrl_hi.assign(std::max(nu, 1), 1e30f);
+        L.force_lo = L.ctrl_lo; L.force_hi = L.ctrl_hi;
+        if (nu > 0 && m.actuator_ctrllimited.size() > 0 && m.actuator_forcelimited.size() > 0) {
+            mx::eval(m.actuator_ctrllimited, m.actuator_ctrlrange, m.actuator_forcelimited, m.actuator_forcerange);
+            auto cl = m.actuator_ctrllimited.data<int>();
+            auto cr = m.actuator_ctrlrange.data<float>();
+            auto fl = m.actuator_forcelimited.data<int>();
+            auto fr = m.actuator_forcerange.data<float>();
+            bool clamp_ctrl = !(m.opt.disableflags & DisableBit::CLAMPCTRL);
+            for (int i = 0; i < nu; i++) {
+                if (clamp_ctrl && cl[i]) { L.ctrl = true; L.ctrl_lo[i] = cr[i * 2]; L.ctrl_hi[i] = cr[i * 2 + 1]; }
+                if (fl[i]) { L.force = true; L.force_lo[i] = fr[i * 2]; L.force_hi[i] = fr[i * 2 + 1]; }
+            }
         }
     }
 
@@ -785,7 +805,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
             fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.body_dofs, fc.jnt_dofadr0,
             fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
-            fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er != nullptr, er ? er->free_dof : std::vector<int>{});
+            fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er != nullptr, er ? er->free_dof : std::vector<int>{}, &fc.act_lim);
         ctx->uses_gpu_forward = true;
     }
 
