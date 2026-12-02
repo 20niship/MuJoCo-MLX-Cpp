@@ -39,7 +39,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 
 | Feature | Status | Notes |
 |---|---|---|
-| Joint limits | Yes | |
+| Joint limits (hinge/slide, ball cone limit `range[1]`) | Yes | `ball_limit` (ball は GPU batched ソルバのみ。CPU 経路は未対応) |
 | DOF friction loss | Yes | |
 | Fixed tendons (length, Jacobian, spring/damper, limits, friction loss) | Yes | |
 | Spatial tendons (sites, pulleys, sphere/cylinder wrap, sidesites) | Yes | `gpu_vs_cpu_tendon_sphere/_pulley` |
