@@ -598,6 +598,9 @@ struct BatchedSim {
     mx::array qfrc_actuator = mx::array({}); // (B, nv)
     mx::array cfrc_ext = mx::array({});      // (B, nbody, 6)
 
+    // 前stepのsolver qacc(SoA, B*nv)。warmstartの初期値候補。reset/set_stateで0に戻す(0なら従来の0始点と同じ)
+    mx::array qacc_prev = mx::zeros({1});
+
     // Compiled+vmapped step function
     std::function<std::vector<mx::array>(const std::vector<mx::array>&)> compiled_step;
 

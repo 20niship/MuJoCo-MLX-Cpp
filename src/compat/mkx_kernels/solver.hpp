@@ -36,8 +36,9 @@ inline int solver_max_efc_for(int nv) { return solver_use_shared(nv) ? std::min(
 inline int solver_h_floats(int nv) { return std::max(nv * nv, 3 * nv); }
 inline int solver_scratch_floats(int nv, int max_efc) { return solver_h_floats(nv) + max_efc * nv + 7 * max_efc + 5 * nv + 3 * nv * nv; }
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false, bool warmstart = false) {
   using namespace detail_solver;
+  if(warmstart) export_qacc = true;  // warmstartは毎step qacc_outを次stepの初期値に使うので、拘束が無いenvでも必ず書く
   const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : 1e-6f;
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : 1e-10f;  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効
   const float newton_tol = getenv("MJMLX_NTOL") ? (float)atof(getenv("MJMLX_NTOL")) : 1e-4f;  // Newton減少量(g.s)がtrace(M)のこの倍未満なら収束とみなす(CPUとの差は1e-4でも変わらない)。0で無効
@@ -95,6 +96,7 @@ shared float tg_rr;
 shared float tg_pAp;
 )GLSL";
 
+  if(warmstart) header += "shared int tg_ws;\n";
   if(use_shared) {
     std::ostringstream sh;
     // sh_Hは構築中(cdof/subtree_com)・直線探索中(sh_red)の作業領域も兼ねる。占有メモリが減るとワークグループの同時実行数が増え、レイテンシ律速のsolverがほぼ比例して速くなる。
@@ -589,7 +591,10 @@ barrier(); memoryBarrierBuffer(); memoryBarrierShared();
 int nefc = tg_nefc;
 SABL1
 
-qacc(int(tid)) = 0.0f;
+)GLSL";
+  if(warmstart) ss << "qacc(int(tid)) = qacc_prev_in[uint(int(tid))*NBATCH+bid];\n";
+  else ss << "qacc(int(tid)) = 0.0f;\n";
+  ss << R"GLSL(
 barrier(); memoryBarrierBuffer();
 
 if (nefc == 0 && !EXPORT_QACC) {
@@ -598,17 +603,42 @@ if (nefc == 0 && !EXPORT_QACC) {
     return;
 }
 
+)GLSL";
+  if(warmstart) ss << R"GLSL(
+// warmstart(MuJoCoのmj_warmstart相当): 前stepのqaccと qacc=0 のうちコスト(Gauss+拘束)が小さい方を初期値にする。NaN/悪化なら0に戻る。
+{ float s = 0.0f; for (int j = 0; j < NV; j++) s += QMV(int(tid)*NV + j)*qacc(j); Ma(int(tid)) = s; }
+for (int r2 = int(tid); r2 < nefc; r2 += NV) { float s = 0.0f; for (int j = 0; j < NV; j++) s += J(r2,j)*qacc(j); Jaref(r2) = s - efc_aref(r2); }
+barrier(); memoryBarrierBuffer(); memoryBarrierShared();
+if (tid == 0u) {
+    float cw = 0.0f, c0 = 0.0f;
+    for (int i = 0; i < NV; i++) cw += (0.5f*Ma(i) - QFS(i))*qacc(i);
+    for (int r2 = 0; r2 < nefc; r2++) { cw += efc_cost(efc_D(r2), Jaref(r2), efc_floss(r2)); c0 += efc_cost(efc_D(r2), -efc_aref(r2), efc_floss(r2)); }
+    tg_ws = (cw < c0) ? 1 : 0;
+}
+barrier(); memoryBarrierBuffer(); memoryBarrierShared();
+if (tg_ws == 0) {
+    qacc(int(tid)) = 0.0f; Ma(int(tid)) = 0.0f;
+    for (int r2 = int(tid); r2 < nefc; r2 += NV) Jaref(r2) = -efc_aref(r2);
+}
+for (int r2 = int(tid); r2 < nefc; r2 += NV) EFC_REFRESH(r2);
+barrier(); memoryBarrierBuffer();
+)GLSL";
+  else ss << R"GLSL(
 // qacc=0から始めるので M*qacc=0、J*qacc=0(Jaref=-aref)。行ごとに独立なので全スレッドで並列に更新する。
 Ma(int(tid)) = 0.0f;
 for (int r2 = int(tid); r2 < nefc; r2 += NV) { Jaref(r2) = -efc_aref(r2); EFC_REFRESH(r2); }
 barrier(); memoryBarrierBuffer();
+)GLSL";
+  ss << R"GLSL(
 
 { float s; JTF(s);
   grad(int(tid)) = Ma(int(tid)) - QFS(int(tid)) - s; }
 barrier(); memoryBarrierBuffer();
 
 SABL2
-if (tid == 0u) { float gn = 0.0f; for (int i = 0; i < NV; i++) gn += grad(i)*grad(i); tg_g0 = gn; tg_done = 0;
+if (tid == 0u) { float gn = 0.0f; for (int i = 0; i < NV; i++) gn += grad(i)*grad(i);
+  WS_G0
+  tg_g0 = gn; tg_done = 0;
   float tr = 0.0f; for (int i = 0; i < NV; i++) tr += QMV(i*NV+i); tg_ntol = NEWTON_TOL * tr; }
 barrier(); memoryBarrierBuffer(); memoryBarrierShared();
 for (int iter = 0; iter < NSOLVE; iter++) {
@@ -855,6 +885,11 @@ if (tid == 0u) {
   {
     static const int sabl = getenv("MJMLX_SABL") ? atoi(getenv("MJMLX_SABL")) : 0;  // 計測用: 1=拘束構築直後、2=初期勾配直後でqfrc_constraint=0を書いて終了
     std::string body = ss.str();
+    {  // warmstart時は初期勾配が小さいので、GTOL_RELの基準を |qfrc_smooth|^2(拘束なしの初期勾配)以上にする。無効時は空
+      const std::string key = "WS_G0";
+      const std::string with = warmstart ? "{ float q2_ = 0.0f; for (int i = 0; i < NV; i++) q2_ += QFS(i)*QFS(i); gn = max(gn, q2_); }" : "";
+      for(size_t q = body.find(key); q != std::string::npos; q = body.find(key, q)) body.replace(q, key.size(), with);
+    }
     // tendonの拘束行があるモデルは早期打ち切り(break)を出さない。早期打ち切りがワークグループの一部のスレッドだけ抜けるとlavapipeで発散する(原因未特定、全反復を回せば厳密解と一致する)。tendonが無いモデルのGLSLは従来どおり。
     {
       const std::string tgb = "TG_BREAK";
@@ -875,7 +910,18 @@ if (tid == 0u) {
     {
       size_t b0 = body.find("LS_BEGIN\n"), e0 = body.find("LS_END\n");
       if(b0 != std::string::npos && e0 != std::string::npos) {
-        if(use_shared) body.replace(b0, e0 + 7 - b0, kLineSearchParallel);
+        if(use_shared) {
+          std::string ls = kLineSearchParallel;
+          if(warmstart) {
+            // warmstart時は最適解の近くから始まり、1反復のコスト改善がfloat32の絶対コストの丸め(総和の桁)より小さい。候補ごとの総コストを比べると改善が検出できず(ba=0)収束前に打ち切るため、行ごとにコスト差(新-現)を足して比べる。
+            auto rp = [&](const std::string& a, const std::string& b) { size_t q = ls.find(a); if(q == std::string::npos) throw std::logic_error("mjmlx solver: warmstart用の直線探索置換が見つからない: " + a); ls.replace(q, a.size(), b); };
+            rp("cc_p += efc_cost(Dd, jr, fl);", "float c_r = efc_cost(Dd, jr, fl); cc_p += c_r;");
+            for(int k = 0; k < 5; k++) { std::string t = "efc_cost(Dd, jr + als[" + std::to_string(k) + "]*jv, fl);"; rp(t, "efc_cost(Dd, jr + als[" + std::to_string(k) + "]*jv, fl) - c_r;"); }
+            rp("float bc = cc2 + cg, ba_local = 0.0f;", "float bc = 0.0f, ba_local = 0.0f;");
+            rp("float tt = tcs[ai] + cg + a*lg", "float tt = tcs[ai] + a*lg");
+          }
+          body.replace(b0, e0 + 7 - b0, ls);
+        }
         else { body.erase(e0, 7); body.erase(b0, 9); }
       }
     }
@@ -898,6 +944,7 @@ if (tid == 0u) {
   std::vector<std::string> in_names = {"qM_in", "qfrc_smooth_in", "cdof_in", "subtree_com_in", "qvel_in", "contact_data_in", "contact_count_in", "pair_props", "body_dof_masks_buf", "body_rootid_buf", "qpos_in", "lim_tab", "fric_tab", "eq_tab"};
   if(ntlim + ntfl + nteq > 0) { in_names.push_back("ten_in"); in_names.push_back("tlim_tab"); in_names.push_back("tfric_tab"); }
   if(rand) in_names.push_back("fric_scale");
+  if(warmstart) in_names.push_back("qacc_prev_in");
   return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out"}, ss.str(), header);
 }
 

@@ -627,6 +627,7 @@ struct BatchedStepContext {
     std::optional<KernelFn> solver_kernel;
     std::optional<KernelFn> cfrc_ext_kernel;
     bool uses_gpu_solver = false;
+    bool solver_warmstart = false;  // 前stepのqaccをsolverの初期値候補にする(生成時にGLSLへ反映)
     mx::array solver_pair_props = mx::zeros({1});
     mx::array solver_body_dof_masks = mx::zeros({1});
     mx::array solver_body_rootid = mx::zeros({1});
@@ -848,8 +849,10 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
 
         bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL);
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
+        // 既定は無効(MJMLX_SOLVER_WARMSTART=1で有効)。接触の衝突直後などで有効にするとCPUとの差が増えるケースがあるため(PR参照)。DisableBit::WARMSTARTが立っていれば有効にしても使わない。
+        ctx->solver_warmstart = !(m.opt.disableflags & DisableBit::WARMSTART) && getenv("MJMLX_SOLVER_WARMSTART") && atoi(getenv("MJMLX_SOLVER_WARMSTART")) != 0;
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, ctx->solver_warmstart);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_ext_kernel = mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
         ctx->uses_gpu_solver = true;
     }
@@ -1130,6 +1133,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                                  ctx->solver_limit_tab, ctx->solver_fric_tab, ctx->solver_eq_tab};
                             if (ctx->solver_ntlim + ctx->solver_ntfl + ctx->solver_nteq > 0) { solver_in.push_back(fwd[8]); solver_in.push_back(ctx->ten_lim_tab); solver_in.push_back(ctx->ten_fric_tab); }
                             if (ctx->er) solver_in.push_back(ctx->er->fric_a);
+                            if (ctx->solver_warmstart) solver_in.push_back((state.size() > 3 && state[3].size() == static_cast<int64_t>(B) * nv) ? mx::astype(mx::flatten(state[3]), mx::float32) : mx::zeros({B * nv}));
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
                                 mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV}, {B * nv}}),
@@ -1224,7 +1228,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
 
             return {new_qpos, new_qvel, xpos_out, xquat_out,
                     subtree_com_out, cinert_out, cvel_out,
-                    qfrc_actuator_out, cfrc_ext_out};
+                    qfrc_actuator_out, cfrc_ext_out, have_solver_qacc ? solver_qacc : mx::zeros({B * nv})};
         };
 
         // mx::compile fuses ops (reshape, astype, etc.) in the computation graph.
@@ -1490,7 +1494,7 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
 
     for (int i = 0; i < n; i++) {
         if (s.sensor) mjmlx::sensor_before_step(*s.sensor, s);
-        auto results = s.compiled_step({s.qpos, s.qvel, ctrl});
+        auto results = s.compiled_step({s.qpos, s.qvel, ctrl, s.qacc_prev});
         s.qpos = results[0];
         s.qvel = results[1];
         if (results.size() > 2) s.xpos = results[2];
@@ -1500,6 +1504,7 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
         if (results.size() > 6) s.cvel = results[6];
         if (results.size() > 7) s.qfrc_actuator = results[7];
         if (results.size() > 8) s.cfrc_ext = results[8];
+        if (results.size() > 9) s.qacc_prev = results[9];
     }
 }
 
@@ -1580,6 +1585,7 @@ MJMLX_API void mjmlx_batched_set_state(MjmlxBatchedSim* sim, const float* qpos, 
 
     auto& s = sim->sim;
     int B = s.num_envs;
+    s.qacc_prev = mx::zeros({B * s.model->nv});  // warmstartを捨てる
     if (qpos) s.qpos = mx::reshape(mx::array(qpos, {B * s.model->nq}, mx::float32), {B, s.model->nq});
     if (qvel) s.qvel = mx::reshape(mx::array(qvel, {B * s.model->nv}, mx::float32), {B, s.model->nv});
 }
@@ -1914,6 +1920,7 @@ MJMLX_API void mjmlx_batched_reset(MjmlxBatchedSim* sim, const int* reset_mask) 
     int B = s.num_envs;
     int nq = s.model->nq, nv = s.model->nv;
     if (s.sensor) mjmlx::sensor_mark_reset(*s.sensor, reset_mask, B);
+    s.qacc_prev = mx::zeros({B * nv});  // warmstartを捨てる(全env。次stepだけ0始点に戻る)
 
     mx::eval(s.qpos, s.qvel);
     std::vector<float> qp(s.qpos.data<float>(), s.qpos.data<float>() + B * nq);
@@ -1950,6 +1957,7 @@ MJMLX_API void mjmlx_batched_set_env_qpos(MjmlxBatchedSim* sim, int env_idx,
     int model_nq = s.model->nq;
     if (nq != model_nq) return;
 
+    s.qacc_prev = mx::zeros({B * s.model->nv});
     mx::eval(s.qpos);
     std::vector<float> qp(s.qpos.data<float>(), s.qpos.data<float>() + B * model_nq);
     std::memcpy(&qp[env_idx * model_nq], qpos, model_nq * sizeof(float));
@@ -1973,6 +1981,7 @@ MJMLX_API void mjmlx_batched_set_env_qvel(MjmlxBatchedSim* sim, int env_idx,
     int model_nv = s.model->nv;
     if (nv != model_nv) return;
 
+    s.qacc_prev = mx::zeros({B * model_nv});
     mx::eval(s.qvel);
     std::vector<float> qv(s.qvel.data<float>(), s.qvel.data<float>() + B * model_nv);
     std::memcpy(&qv[env_idx * model_nv], qvel, model_nv * sizeof(float));
