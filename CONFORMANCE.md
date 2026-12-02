@@ -14,8 +14,8 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Gravity compensation (`body_gravcomp`) | Yes | |
 | Euler integrator | Yes | fused with solver output (`qacc`) |
 | implicit / implicitfast | Partial | damping folded into the explicit kernel the way MuJoCo's actuator velocity derivative does; no full dense implicit solve |
-| RK4 | No | |
-| Actuators: position/velocity/motor (stateless), gear, ctrl/force limits | Yes | |
+| RK4 | No | the batched path integrates with Euler instead (warns at load); RK4 exists only in the scalar path |
+| Actuators: position/velocity/motor (stateless), gear, ctrl/force limits | Yes | `ctrlrange` (honours `clampctrl` disable) and `forcerange` clamps are compile-time `#define`s in the forward kernel (zero cost without limits); `test_actuator_limits`. `actrange` is not supported |
 | Actuator activation dynamics (FILTER/FILTEREXACT/INTEGRATOR), act limits | No | `act` is not integrated |
 | MUSCLE | No | warns at load |
 | Transmission: JOINT, TENDON, SITE | Yes | `gpu_vs_cpu_tendon_*` |
@@ -31,7 +31,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | sphere/capsule vs box | Yes | analytic closest point |
 | convex pairs (box, cylinder, ellipsoid, mesh) | Yes | GJK/EPA |
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
-| Heightfield contacts | No | cameras do render hfields |
+| Heightfield contacts | No | ignored by the batched collision kernel (warns at load); cameras do render hfields |
 | Contacts per env | Partial | solver rows are capped (72 for `nv <= 32`, else 256); surplus contacts are dropped |
 | External contact force `cfrc_ext` | Partial | normal force aggregated per body, torque 0 |
 
@@ -39,7 +39,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 
 | Feature | Status | Notes |
 |---|---|---|
-| Joint limits | Yes | |
+| Joint limits | Partial | hinge/slide only; ball joint limits are skipped (warns at load) |
 | DOF friction loss | Yes | |
 | Fixed tendons (length, Jacobian, spring/damper, limits, friction loss) | Yes | |
 | Spatial tendons (sites, pulleys, sphere/cylinder wrap, sidesites) | Yes | `gpu_vs_cpu_tendon_sphere/_pulley` |
@@ -78,4 +78,4 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 
 ## Silent-failure checks
 
-`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
+`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4`, `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms, limited ball joints, non-zero `opt.wind/density/viscosity`). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
