@@ -314,6 +314,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_actuator_activation tests/test_actuator_activation.cpp)
+    target_link_libraries(test_actuator_activation PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_actuator_activation PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_env_rand tests/test_env_rand.cpp)
     target_link_libraries(test_env_rand PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_env_rand PRIVATE
@@ -395,6 +402,10 @@ if(MJMLX_BUILD_TESTS)
     # ball関節のlimit(range[1]=最大角のcone制約)のGPUバッチ vs MuJoCo C。limit無効のCPUとも違うこと。
     add_test(NAME ball_limit COMMAND test_ball_limit ${_M}/ball_limit.xml)
     set_tests_properties(ball_limit PROPERTIES LABELS "correctness")
+
+    # actuatorのactivation動力学(FILTER/FILTEREXACT/INTEGRATOR+actrange)のGPUバッチ vs MuJoCo C(mj_step)。
+    add_test(NAME actuator_activation COMMAND test_actuator_activation ${_M}/actuator_activation.xml ${_M}/stiff_springs.xml)
+    set_tests_properties(actuator_activation PROPERTIES LABELS "correctness")
 
     # tendon(固定/空間)のGPUバッチ vs MuJoCo C。arm26はcylinder wrap+sidesite+2geom、sphereは球wrap+sidesite+spring、pulleyは滑車+limit+frictionloss+tendon駆動actuator。
     # MJCF <equality>(joint / tendon)のGPUソルバ vs MuJoCo C。connect/weldはGPUソルバ非対応(実装予定なし)。
