@@ -32,7 +32,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | convex pairs (box, cylinder, ellipsoid, mesh) | Yes | GJK/EPA |
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
 | Heightfield contacts | No | ignored by the batched collision kernel (warns at load); cameras do render hfields |
-| Contacts per env | Partial | solver rows are capped (72 for `nv <= 32`, else 256); surplus contacts are dropped |
+| Contacts per env | Partial | collision buffer holds 128 contacts/env and solver rows are capped (72 for `nv <= 32`, else 256; `MJMLX_MAX_EFC` lowers it). Surplus contacts are dropped **shallowest penetration first** (equality/frictionloss/limit rows are always kept before contacts); MuJoCo C keeps all. Dropped counts per env: `mjmlx_batched_get_contact_overflow`; `MJMLX_WARN_OVERFLOW=1` prints a one-time `[mjmlx WARNING]` (syncs every step). `MJMLX_OVERFLOW_PRIORITY=0` restores the old index-order truncation. `test_contact_overflow` |
 | External contact force `cfrc_ext` | Partial | normal force aggregated per body, torque 0 |
 
 ## Constraints
