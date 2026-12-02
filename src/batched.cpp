@@ -435,14 +435,13 @@ static std::vector<float> build_solver_limit_table(const Model& m, int& n_out, i
 }
 
 // joint型の等式拘束テーブル(1本あたり20float): dof1, dof2(-1=なし), qposadr1, qposadr2, qpos0_1, qpos0_2, polycoef(5), solref(2), solimp(5), invweight, is_tendon。
-// tendon型はdof1/dof2をtendon番号、qpos0_*をtendon_length0として同じ表に載せる。connect/weld型はGPUソルバ未対応(警告して無視)。
+// tendon型はdof1/dof2をtendon番号、qpos0_*をtendon_length0として同じ表に載せる。connect/weld型はbuild_solver_cw_specsが別に扱う。
 static std::vector<float> build_solver_equality_table(const Model& m, int& n_out, int& nten_out) {
     std::vector<float> tab;
     n_out = 0; nten_out = 0;
     if ((m.opt.disableflags & DisableBit::EQUALITY) || m.cache.equality_cache.empty()) return tab;
     mx::eval(m.jnt_qposadr);
     auto jqa = m.jnt_qposadr.data<int>();
-    bool warned = false;
     for (const auto& e : m.cache.equality_cache) {
         if (e.type == 3) {
             mx::eval(m.tendon_length0, m.tendon_invweight0);
@@ -459,11 +458,7 @@ static std::vector<float> build_solver_equality_table(const Model& m, int& n_out
             n_out++; nten_out++;
             continue;
         }
-        if (e.type != 2) {
-            if (!warned) fprintf(stderr, "[mjmlx WARNING] GPUソルバは等式拘束のconnect/weldに未対応のため無視します\n");
-            warned = true;
-            continue;
-        }
+        if (e.type != 2) continue;  // connect/weld
         tab.push_back((float)e.da1);
         tab.push_back((float)e.da2);
         tab.push_back((float)jqa[e.id1]);
@@ -478,6 +473,46 @@ static std::vector<float> build_solver_equality_table(const Model& m, int& n_out
         n_out++;
     }
     return tab;
+}
+
+// connect/weld型の等式拘束(1本あたり3行/6行)の静的な構造とfloat表(1本24float)。表の並びはmkx_kernels::gen_cw_blockが読む:
+// a1(3: body1側アンカー), a2(3: body2側アンカー), relquat(4), torquescale, solref(2), solimp(5), invweight並進, invweight回転, 予備4。
+// MuJoCoのmjModel.eq_dataはconnectが[body1アンカー, body2アンカー]、weldが[body2アンカー, body1アンカー, relpose(pos3+quat4), torquescale]の並び(weldは入れ替わる)。
+static std::vector<mkx_kernels::EqCwSpec> build_solver_cw_specs(const Model& m, std::vector<float>& tab) {
+    std::vector<mkx_kernels::EqCwSpec> specs;
+    tab.clear();
+    if ((m.opt.disableflags & DisableBit::EQUALITY) || m.cache.equality_cache.empty()) return specs;
+    m.init_cache();
+    mx::eval(m.body_invweight0);
+    const float* biw = m.body_invweight0.data<float>();
+    for (const auto& e : m.cache.equality_cache) {
+        if (e.type != 0 && e.type != 1) continue;
+        mkx_kernels::EqCwSpec s;
+        s.weld = e.type == 1;
+        s.b1 = e.id1; s.b2 = e.id2 < 0 ? 0 : e.id2;
+        for (int side = 0; side < 2; side++) {
+            const int b = side == 0 ? s.b1 : s.b2;
+            if (b == 0) continue;
+            mx::eval(m.cache.body_dof_masks[b]);
+            const float* mk = m.cache.body_dof_masks[b].data<float>();
+            auto& dl = side == 0 ? s.dofs1 : s.dofs2;
+            for (int d = 0; d < m.nv; d++) if (mk[d] > 0.5f) dl.push_back(d);
+            (side == 0 ? s.rid1 : s.rid2) = m.cache.body_rootid_vec[b];
+        }
+        float row[mkx_kernels::EQ_CW_STRIDE] = {};
+        const float* a_b1 = s.weld ? &e.data[3] : &e.data[0];
+        const float* a_b2 = s.weld ? &e.data[0] : &e.data[3];
+        for (int k = 0; k < 3; k++) { row[k] = a_b1[k]; row[3 + k] = a_b2[k]; }
+        for (int k = 0; k < 4; k++) row[6 + k] = s.weld ? e.data[6 + k] : (k == 0 ? 1.0f : 0.0f);
+        row[10] = s.weld ? e.data[10] : 1.0f;
+        row[11] = e.solref[0]; row[12] = e.solref[1];
+        for (int k = 0; k < 5; k++) row[13 + k] = e.solimp[k];
+        row[18] = biw[s.b1 * 2] + biw[s.b2 * 2];
+        row[19] = biw[s.b1 * 2 + 1] + biw[s.b2 * 2 + 1];
+        tab.insert(tab.end(), row, row + mkx_kernels::EQ_CW_STRIDE);
+        specs.push_back(std::move(s));
+    }
+    return specs;
 }
 
 // DOF摩擦損失(frictionloss)拘束の静的テーブル(1dofあたり10float): dof, frictionloss, solref(2), solimp(5), invweight。
@@ -635,6 +670,8 @@ struct BatchedStepContext {
     int solver_ntlim = 0, solver_ntfl = 0;
     mx::array solver_eq_tab = mx::zeros({1});
     int solver_neq = 0, solver_nteq = 0;
+    std::vector<mkx_kernels::EqCwSpec> solver_cw;  // connect/weld(無ければ空: 生成GLSLは従来と同一)
+    mx::array solver_cw_tab = mx::zeros({1});
 
     // Collision kernel
     std::optional<KernelFn> collision_kernel;
@@ -858,6 +895,9 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             if (et.empty()) et.push_back(0.0f);
             ctx->solver_eq_tab = mx::array(et.data(), {(int)et.size()}, mx::float32);
             mx::eval(ctx->solver_eq_tab);
+            std::vector<float> cwt;
+            ctx->solver_cw = build_solver_cw_specs(m, cwt);
+            if (!cwt.empty()) { ctx->solver_cw_tab = mx::array(cwt.data(), {(int)cwt.size()}, mx::float32); mx::eval(ctx->solver_cw_tab); }
         }
         int raw_si = (solver_iters_override > 0) ? solver_iters_override : std::max(m.opt.iterations, 1);
         // モデル既定のiterations(CPU厳密Cholesky向けに100等)はGPUのCGソルバでは過大なので3で頭打ちにする。呼び出し側がsolver_iterationsで明示した値は尊重する(接触が複数重なると3回では収束せず速度が発散する場合がある)。
@@ -876,7 +916,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL);
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_ext_kernel = mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
         ctx->uses_gpu_solver = true;
     }
@@ -1156,6 +1196,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                                  mx::astype(mx::flatten(qpos_batch), mx::float32),
                                  ctx->solver_limit_tab, ctx->solver_fric_tab, ctx->solver_eq_tab};
                             if (ctx->solver_ntlim + ctx->solver_ntfl + ctx->solver_nteq > 0) { solver_in.push_back(fwd[8]); solver_in.push_back(ctx->ten_lim_tab); solver_in.push_back(ctx->ten_fric_tab); }
+                            if (!ctx->solver_cw.empty()) { solver_in.push_back(ctx->solver_cw_tab); solver_in.push_back(mx::flatten(kin[0])); solver_in.push_back(mx::flatten(kin[2])); solver_in.push_back(mx::flatten(kin[1])); }
                             if (ctx->er) solver_in.push_back(ctx->er->fric_a);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
