@@ -537,6 +537,8 @@ static void validate_model(const mjModel* m) {
         fprintf(stderr, "[mjmlx WARNING] Model has SITE transmission but no sites -- actuator will produce zero force.\n");
     if (has_muscle)
         fprintf(stderr, "[mjmlx WARNING] Model has MUSCLE actuators -- act_dot not computed, activation stays at zero.\n");
+    for (int i = 0; i < m->nu; i++)
+        if (m->actuator_actearly[i]) { fprintf(stderr, "[mjmlx WARNING] Model has actearly actuators -- the batched path applies the force with the pre-step activation.\n"); break; }
 
     // Check for spatial tendons (wrapping geometry types other than JOINT)
     if (m->nwrap > 0) {

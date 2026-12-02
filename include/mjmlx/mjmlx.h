@@ -220,6 +220,12 @@ MJMLX_API const float* mjmlx_batched_get_cfrc_ext(const MjmlxBatchedSim* sim, in
 MJMLX_API int mjmlx_batched_nsensordata(const MjmlxBatchedSim* sim);
 MJMLX_API const float* mjmlx_batched_get_sensordata(const MjmlxBatchedSim* sim, int* n_out);
 
+// actuatorのactivation(mjData.act)。num_actはFILTER/FILTEREXACT/INTEGRATORを持つモデルのna(無ければ0)。
+// get/setはfloat[num_envs * num_act]。resetでmask対象envのactは0に戻る。
+MJMLX_API int mjmlx_batched_num_act(const MjmlxBatchedSim* sim);
+MJMLX_API void mjmlx_batched_get_act(const MjmlxBatchedSim* sim, float* act_out);
+MJMLX_API void mjmlx_batched_set_act(MjmlxBatchedSim* sim, const float* act);
+
 // Per-env state setters (for custom RSI resets with noise).
 MJMLX_API void mjmlx_batched_set_env_qpos(MjmlxBatchedSim* sim, int env_idx, const float* qpos, int nq);
 MJMLX_API void mjmlx_batched_set_env_qvel(MjmlxBatchedSim* sim, int env_idx, const float* qvel, int nv);

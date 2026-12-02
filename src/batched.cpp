@@ -59,6 +59,7 @@ static uint32_t env_threadgroup(int B, const char* kernel = "", uint32_t def = 6
 #include "compat/mkx_kernels/euler.hpp"
 #include "compat/mkx_kernels/euler_devmem.hpp"
 #include "compat/mkx_kernels/forward.hpp"
+#include "compat/mkx_kernels/activation.hpp"
 #include "compat/mkx_kernels/collision.hpp"
 #include "compat/mkx_kernels/solver.hpp"
 #if defined(__APPLE__)
@@ -1379,6 +1380,40 @@ void EnvRand::upload() {
     mx::eval(mass_a, com_a, fric_a, gain_a);
     if (nfree > 0) mx::eval(drag_a);
 }
+
+// FILTER/FILTEREXACT/INTEGRATORのactuatorがあればactivationカーネルを作ってsim.act/act_stepを設定する。無ければ何もしない(追加コスト0)。
+static void setup_activation(BatchedSim& sim, const Model& m) {
+    if (m.nu == 0 || m.na == 0 || m.actuator_dyntype.size() == 0 || m.actuator_actadr.size() == 0) return;
+    mx::eval(m.actuator_dyntype, m.actuator_dynprm, m.actuator_actadr, m.actuator_actlimited, m.actuator_actrange, m.actuator_ctrllimited, m.actuator_ctrlrange);
+    const int* dyn = m.actuator_dyntype.data<int>();
+    const float* prm = m.actuator_dynprm.data<float>();
+    const int* adr = m.actuator_actadr.data<int>();
+    const int* alim = m.actuator_actlimited.data<int>();
+    const float* arange = m.actuator_actrange.data<float>();
+    const int* clim = m.actuator_ctrllimited.data<int>();
+    const float* crange = m.actuator_ctrlrange.data<float>();
+    const bool clamp_ctrl = !(m.opt.disableflags & DisableBit::CLAMPCTRL);
+    std::vector<mkx_kernels::ActuatorDyn> acts(m.nu);
+    bool any = false;
+    for (int i = 0; i < m.nu; i++) {
+        auto& a = acts[i];
+        a.dyntype = dyn[i]; a.adr = adr[i]; a.tau = prm[i * 10];
+        a.ctrllimited = clamp_ctrl && clim[i]; a.actlimited = alim[i] != 0;
+        a.ctrlrange[0] = crange[i * 2]; a.ctrlrange[1] = crange[i * 2 + 1];
+        a.actrange[0] = arange[i * 2]; a.actrange[1] = arange[i * 2 + 1];
+        if (a.adr >= 0 && a.dyntype >= 1 && a.dyntype <= 3) any = true;
+    }
+    if (!any) return;
+    const int B = sim.num_envs, nu = m.nu, na = m.na;
+    auto kernel = std::make_shared<KernelFn>(mkx_kernels::make_activation_kernel(nu, na, m.opt.timestep, acts));
+    sim.act = mx::zeros({B, na});
+    sim.act_step = [kernel, B, nu, na](const mx::array& ctrl, const mx::array& act) {
+        auto raw = (*kernel)(mx::fast::kernel_inputs({mx::flatten(ctrl), mx::flatten(act)}),
+            mx::fast::kernel_shapes({mx::Shape{B * nu}, mx::Shape{B * na}}),
+            std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "ACT", 64u), 1, 1});
+        return mx::fast::kernel_outputs(raw);
+    };
+}
 } // namespace mjmlx
 
 // ── C API ────────────────────────────────────────────────────────────────────
@@ -1477,6 +1512,7 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand);
             handle->mj_model = model->mj_model;
             handle->sim.sensor = mjmlx::make_sensor_ctx(model->mj_model, B);
+            mjmlx::setup_activation(handle->sim, model->model);
         }
 
         return handle;
@@ -1510,7 +1546,13 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
 
     for (int i = 0; i < n; i++) {
         if (s.sensor) mjmlx::sensor_before_step(*s.sensor, s);
-        auto results = s.compiled_step({s.qpos, s.qvel, ctrl});
+        mx::array ctrl_eff = ctrl;
+        if (s.act_step) {
+            auto ar = s.act_step(ctrl, s.act);
+            ctrl_eff = ar[0];
+            s.act = ar[1];
+        }
+        auto results = s.compiled_step({s.qpos, s.qvel, ctrl_eff});
         s.qpos = results[0];
         s.qvel = results[1];
         if (results.size() > 2) s.xpos = results[2];
@@ -1951,6 +1993,44 @@ MJMLX_API void mjmlx_batched_reset(MjmlxBatchedSim* sim, const int* reset_mask) 
 
     s.qpos = mx::reshape(mx::array(qp.data(), {B * nq}, mx::float32), {B, nq});
     s.qvel = mx::reshape(mx::array(qv.data(), {B * nv}, mx::float32), {B, nv});
+    if (s.act_step) {
+        int na = s.model->na;
+        mx::eval(s.act);
+        std::vector<float> ac(s.act.data<float>(), s.act.data<float>() + B * na);
+        for (int i = 0; i < B; i++)
+            if (reset_mask[i]) std::fill(ac.begin() + i * na, ac.begin() + (i + 1) * na, 0.0f);
+        s.act = mx::reshape(mx::array(ac.data(), {B * na}, mx::float32), {B, na});
+    }
+}
+
+MJMLX_API int mjmlx_batched_num_act(const MjmlxBatchedSim* sim) {
+    if (!sim) return 0;
+    return sim->cpu_mode ? sim->cpu_model->na : (sim->sim.act_step ? sim->sim.model->na : 0);
+}
+
+MJMLX_API void mjmlx_batched_get_act(const MjmlxBatchedSim* sim, float* act_out) {
+    int na = mjmlx_batched_num_act(sim);
+    if (na == 0 || !act_out) return;
+    int B = sim->sim.num_envs;
+    if (sim->cpu_mode) {
+        for (int i = 0; i < B; i++)
+            for (int j = 0; j < na; j++) act_out[i * na + j] = (float)sim->cpu_datas[i]->act[j];
+        return;
+    }
+    mx::eval(sim->sim.act);
+    std::memcpy(act_out, sim->sim.act.data<float>(), (size_t)B * na * sizeof(float));
+}
+
+MJMLX_API void mjmlx_batched_set_act(MjmlxBatchedSim* sim, const float* act) {
+    int na = mjmlx_batched_num_act(sim);
+    if (na == 0 || !act) return;
+    int B = sim->sim.num_envs;
+    if (sim->cpu_mode) {
+        for (int i = 0; i < B; i++)
+            for (int j = 0; j < na; j++) sim->cpu_datas[i]->act[j] = (double)act[i * na + j];
+        return;
+    }
+    sim->sim.act = mx::reshape(mx::array(act, {B * na}, mx::float32), {B, na});
 }
 
 MJMLX_API void mjmlx_batched_set_env_qpos(MjmlxBatchedSim* sim, int env_idx,
