@@ -45,6 +45,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Spatial tendons (sites, pulleys, sphere/cylinder wrap, sidesites) | Yes | `gpu_vs_cpu_tendon_sphere/_pulley` |
 | Equality constraints (connect/weld/joint/tendon) | Partial | joint / tendon (polycoef) run in the GPU solver (`gpu_vs_cpu_equality_joint/_tendon`, piper/openarm gripper mimic). connect/weld exist only in the vmap path and are ignored by the GPU solver (not planned). `active="false"` is honoured at load time; runtime toggling is not supported |
 | Newton solver with exact line search | Yes | direction by shared-memory Cholesky |
+| Solver warmstart | Partial (opt-in) | the previous step's `qacc` is used as the Newton start when its cost (Gauss + constraint) is lower than starting from `qacc=0` (MuJoCo C compares against `qacc_smooth` instead, which the GPU solver does not compute). Off by default; `MJMLX_SOLVER_WARMSTART=1` enables it (ignored when `DisableBit::WARMSTART` is set; decided at kernel generation, the GLSL is unchanged when off); reset/set_state clear it. it reaches CPU accuracy faster on resting stacks (`solver_warmstart_stack`) but drifts further from CPU after stiff impacts (`ball_after_arm`), hence opt-in. `solver_warmstart_*` |
 | CG solver | Partial | `MJMLX_SOLVER_CG=1` uses CG for the Newton direction; no separate PGS/CG solver types |
 | noslip, islands, sleep | No | |
 
