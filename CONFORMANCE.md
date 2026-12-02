@@ -16,7 +16,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | implicit / implicitfast | Partial | damping folded into the explicit kernel the way MuJoCo's actuator velocity derivative does; no full dense implicit solve |
 | RK4 | No | |
 | Actuators: position/velocity/motor (stateless), gear, ctrl/force limits | Yes | |
-| Actuator activation dynamics (FILTER/FILTEREXACT/INTEGRATOR), act limits | No | `act` is not integrated |
+| Actuator activation dynamics (FILTER/FILTEREXACT/INTEGRATOR), actrange | Yes (batched GPU) | `act` is integrated per substep by a generated kernel (per-actuator dyntype expanded at kernel build time; zero cost when `na==0`); `mjmlx_batched_get_act/set_act/num_act`, reset zeroes it; validated vs `mj_step` in `test_actuator_activation`. Not supported: `actearly`, MUSCLE/USER dyntype, `actnum>1` (a warning is printed for `actearly`/MUSCLE) |
 | MUSCLE | No | warns at load |
 | Transmission: JOINT, TENDON, SITE | Yes | `gpu_vs_cpu_tendon_*` |
 
