@@ -314,6 +314,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_actuator_limits tests/test_actuator_limits.cpp)
+    target_link_libraries(test_actuator_limits PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_actuator_limits PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     if(MJMLX_BUILD_CAMERA)
     add_executable(bench_camera tests/bench_camera.cpp)
     target_link_libraries(bench_camera PRIVATE mjmlx)
@@ -367,6 +374,8 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME batched_collision_primitives COMMAND test_batched_collision_primitives)
     add_test(NAME env_rand COMMAND test_env_rand)
     set_tests_properties(env_rand PROPERTIES LABELS "correctness")
+    add_test(NAME actuator_limits COMMAND test_actuator_limits ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/actuator_limits.xml ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/actuator_limits_noclamp.xml)
+    set_tests_properties(actuator_limits PROPERTIES LABELS "correctness")
     if(MJMLX_BUILD_CAMERA)
         add_test(NAME camera COMMAND test_camera)
         add_test(NAME camera_tendon COMMAND test_camera_tendon)
