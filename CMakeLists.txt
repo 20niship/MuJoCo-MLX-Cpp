@@ -670,6 +670,9 @@ if(MJMLX_BUILD_TESTS)
     set_tests_properties(sensors_force_air sensors_force_contact PROPERTIES LABELS "correctness")
     set_tests_properties(sensors_air sensors_contact sensors_extra_air sensors_extra_contact PROPERTIES LABELS "correctness")
 
+    add_test(NAME sensors_ref COMMAND test_sensors ${_M}/sensors_ref.xml 60 1e-4)
+    set_tests_properties(sensors_ref sensors_air sensors_contact sensors_extra_air sensors_extra_contact PROPERTIES LABELS "correctness")
+
     # mesh付き実ロボットMJCFの軌道比較(関節角・body位置/姿勢のCPU-GPU差)。モデルは `just fetch-models` で benchmarks/models/external/ に取得(git管理外)。
     # 未取得なら登録しない。LABELS=modelsなのでCIの `just check-ci` には含まれず、`just check-models` で実行する。
     # 閾値は実測(NVIDIA)の約2倍。接触(着地)を含む脚ロボットはCPU/GPUの接触解の差で発散するため、自由落下(接触前)は厳しく、着地後は現状値を少し超える緩い閾値で回帰検知のみ行う(乖離を直したら締める)。
