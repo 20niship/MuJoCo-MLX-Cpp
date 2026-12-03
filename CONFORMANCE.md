@@ -27,9 +27,10 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Pyramidal friction, condim 3 / 4 / 6 | Yes | torsion and rolling rows |
 | margin / gap, solref/solimp, impratio, refsafe | Yes | |
 | contype/conaffinity, exclude, parent-child filtering | Yes | |
-| plane vs sphere / capsule / box / cylinder / ellipsoid / mesh | Yes | generic GJK/EPA support functions |
+| plane vs sphere / capsule / box / cylinder / ellipsoid / mesh | Partial | generic GJK/EPA support functions の1ペア1接触 (MuJoCo C は box 最大4 / capsule 最大2 / cylinder 最大3点) |
 | sphere/capsule vs box | Yes | analytic closest point |
-| convex pairs (box, cylinder, ellipsoid, mesh) | Yes | GJK/EPA |
+| sphere-sphere, sphere-capsule, capsule-capsule | Yes | analytic (MuJoCo `mjc_SphereSphere` 等相当)。`test_contact_compare` で接触数・法線(geom1→geom2)・dist を MuJoCo C と比較。平行カプセルは重なり区間の両端の最大2点 (MuJoCo C は部分重なりで端点を斜めに結ぶ癖があり位置が異なる) |
+| convex pairs (box, cylinder, ellipsoid, mesh) | Partial | GJK/EPA の1ペア1接触 (MuJoCo C の `mjc_BoxBox` 等は複数点)。分離側(margin内)の法線は geom1→geom2 |
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
 | Heightfield contacts | No | ignored by the batched collision kernel (warns at load); cameras do render hfields |
 | Contacts per env | Partial | solver rows are capped (72 for `nv <= 32`, else 256); surplus contacts are dropped |
