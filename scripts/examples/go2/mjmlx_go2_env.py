@@ -16,7 +16,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [_HERE, os.path.dirname(_HERE), os.path.dirname(os.path.dirname(_HERE))]  # このディレクトリ、examples/(common.py)、scripts/(mjmlx_sensors.py等)
 
 from common import _projected_gravity_t, _quat_rotate_inverse_t, _yaw_to_quat  # noqa: E402
-from go2_terrain import CORRIDOR_WIDTH, StairsTerrain  # noqa: E402
+from go2_terrain import CORRIDOR_WIDTH, StairsCurriculumTerrain, StairsTerrain  # noqa: E402
 from mjmlx_sensors import ContactSensor, Imu, SensorHub  # noqa: E402
 
 PHYSICS_DT = 0.005  # Isaac LabのGo2と同じdt(0.005s x decimation 4)。0.01以上ではPD(kp=50,armature=0.01)が陽的積分で不安定
@@ -168,6 +168,7 @@ def _make_step_fns(w: dict, terrain_length: float, default_pos: torch.Tensor, ct
         ov_lin,
         ov_ang,
         ov_grav,
+        lane_y,
     ):
         blew_up = ~(torch.cat([qpos, qvel], dim=1).abs().amax(dim=1) <= 1000.0)  # NaN/infはamaxがNaN/infで比較がFalseになる
         base_contact = (contact_force[:, 0] > BASE_CONTACT_FORCE_THRESHOLD) if ov_base is None else ov_base
@@ -204,7 +205,7 @@ def _make_step_fns(w: dict, terrain_length: float, default_pos: torch.Tensor, ct
         # 未知の接触イベント等でどれかの項が想定外に暴れてもvalue関数の発散を防ぐ最終防衛ライン
         rewards = torch.where(blew_up, torch.zeros_like(rewards), rewards.clamp(-50.0, 50.0))
         # 通路の外へ出たら地形が無いので落下して学習に使えない: 終了にする
-        out_of_terrain = (qpos[:, 1].abs() > CORRIDOR_WIDTH / 2) | (qpos[:, 0] < 0.0) | (qpos[:, 0] > terrain_length)
+        out_of_terrain = ((qpos[:, 1] - lane_y).abs() > CORRIDOR_WIDTH / 2) | (qpos[:, 0] < 0.0) | (qpos[:, 0] > terrain_length)
         dones = truncated | base_contact | blew_up | out_of_terrain
         obs = torch.cat([base_lin_vel, base_ang_vel, projected_gravity, cmd, qpos[:, 7:19] - default_pos, qvel[:, 6:18], last_action], dim=1)
         f = lambda x: x.float().mean()
@@ -257,9 +258,14 @@ class MjmlxGo2Env(VecEnv):
         self_collision: bool = True,
         max_condim: int = 0,
         domain_rand: bool = False,
+        terrain_curriculum: bool = False,
+        num_levels: int = 4,
+        curriculum_max_init_level: int | None = None,
     ):
         self._w = PRESETS[reward_preset]
-        self.terrain = StairsTerrain(seed=terrain_seed, flat=flat_terrain)
+        self._curr = terrain_curriculum
+        # terrain_curriculum: 段差の高さが違う通路をnum_levels本並べ、envごとに通路(レベル)を割り当てる。レベルはエピソード終了時に歩いた距離で上下する(Isaac Labの`terrain_levels_vel`)
+        self.terrain = StairsCurriculumTerrain(terrain_seed, num_levels) if terrain_curriculum else StairsTerrain(seed=terrain_seed, flat=flat_terrain)
         build_terrain_model_xml(self.terrain, generated_xml_path)
 
         # self_collision=False/max_condim>0は読み込み時にモデルへ適用する簡略化オプション(MJCFファイルは変更しない。精度への影響はREADME参照)
@@ -304,6 +310,11 @@ class MjmlxGo2Env(VecEnv):
             self._randomize_physics(num_envs)
         self._elapsed = np.zeros(num_envs, dtype=np.int64)
         dev = self.device
+        self._level = np.zeros(num_envs, dtype=np.int64)  # カリキュラム: envごとの難度レベル(通路番号)
+        self._max_init_level = num_levels // 2 if curriculum_max_init_level is None else curriculum_max_init_level
+        self._origin_xy = np.zeros((num_envs, 2))  # 今のエピソードのスポーン位置(歩いた距離の基準)
+        self._lane_y = torch.zeros(num_envs, device=dev)  # 通路の中心y(通路外の終了判定用)
+        self._initialized = False
         self._default_pos = torch.from_numpy(DEFAULT_JOINT_POS).to(dev)
         self._ctrl_low = torch.from_numpy(CTRL_LOW).to(dev)
         self._ctrl_high = torch.from_numpy(CTRL_HIGH).to(dev)
@@ -319,7 +330,19 @@ class MjmlxGo2Env(VecEnv):
         qpos, qvel = self._sim.state()
         qpos, qvel = qpos.copy(), qvel.copy()
         self._reset_envs(all_mask, qpos, qvel)
+        self._initialized = True
         self._sim.set_state(qpos, qvel)
+
+    def _update_levels(self, idx: np.ndarray, xy_end: np.ndarray) -> None:
+        """`terrain_levels_vel`: 歩いた距離がレーン長の半分を超えたら+1、指令速度で歩ける距離の半分に満たなければ-1(上がった場合は下げない)。最大を超えたらランダムなレベルに振り直し、最小は0。"""
+        dist = np.linalg.norm(xy_end - self._origin_xy[idx], axis=1)
+        cmd = self._commands[torch.from_numpy(idx).to(self.device)][:, 0:2].norm(dim=1).cpu().numpy()
+        up = dist > self.terrain.total_length / 2.0
+        down = (dist < cmd * EPISODE_LENGTH_S * 0.5) & ~up
+        lv = self._level[idx] + up.astype(np.int64) - down.astype(np.int64)
+        over = lv >= self.terrain.num_levels
+        lv[over] = self._rng.integers(0, self.terrain.num_levels, size=int(over.sum()))
+        self._level[idx] = np.maximum(lv, 0)
 
     def _randomize_physics(self, n: int) -> None:
         """起動時に1回、env別の物理パラメータをサンプルする(Isaac Labのstartupイベント相当)。範囲: 摩擦倍率U(0.5,1.25)(legged_gym)、base質量に加える量U(-1,3)kg(Isaac Labのadd_base_mass)、
@@ -374,8 +397,17 @@ class MjmlxGo2Env(VecEnv):
         if self._hub is not None:
             self._sim.reset(mask)  # センサ側の「リセット直後」フラグを立てる
 
-        x, y = self.terrain.sample_spawn_xy(self._rng, n)
-        z = self.terrain.max_height_within(x, SPAWN_FOOTPRINT_RADIUS) + 0.40  # 脚が張り出す範囲の最高地形の上に置く。 IsaacLabのUNITREE_GO2_CFG.init_state.pos[2]
+        if self._curr:
+            if not self._initialized:  # 最初のスポーンだけ0..max_init_levelへ一様に割り当てる(以降は_update_levelsが更新)
+                self._level[idx] = self._rng.integers(0, self._max_init_level + 1, size=n)
+            lv = self._level[idx]
+            x, y = self.terrain.sample_spawn_xy(self._rng, lv)
+            z = self.terrain.max_height_within(x, SPAWN_FOOTPRINT_RADIUS, lv) + 0.40
+            self._origin_xy[idx] = np.stack([x, y], axis=1)
+            self._lane_y[torch.from_numpy(idx).to(self.device)] = torch.from_numpy(self.terrain.lane_y(lv).astype(np.float32)).to(self.device)
+        else:
+            x, y = self.terrain.sample_spawn_xy(self._rng, n)
+            z = self.terrain.max_height_within(x, SPAWN_FOOTPRINT_RADIUS) + 0.40  # 脚が張り出す範囲の最高地形の上に置く。 IsaacLabのUNITREE_GO2_CFG.init_state.pos[2]
         yaw = self._rng.uniform(-np.pi, np.pi, size=n)
         qpos[idx, 0] = x
         qpos[idx, 1] = y
@@ -486,6 +518,7 @@ class MjmlxGo2Env(VecEnv):
             ov_lin,
             ov_ang,
             ov_grav,
+            self._lane_y,
         )
         self.last_reward_terms = dict(zip(TERM_NAMES, terms))
         self._feet_air_time, self._last_foot_contact = feet_air, foot_contact
@@ -501,6 +534,8 @@ class MjmlxGo2Env(VecEnv):
                 qvel2[pidx, 0:2] += self._rng.uniform(-0.5, 0.5, size=(len(pidx), 2))
                 self._next_push_step[pidx] = self._elapsed[pidx] + self._rng.integers(*PUSH_INTERVAL_STEPS, size=len(pidx))
             if len(done_idx) > 0:
+                if self._curr:
+                    self._update_levels(done_idx, qpos2[done_idx, 0:2])
                 self._reset_envs(dones_h.astype(np.int32), qpos2, qvel2)
                 if self._hub is not None:
                     self._feet_contact_sensor.reset(torch.from_numpy(dones_h))
@@ -511,6 +546,8 @@ class MjmlxGo2Env(VecEnv):
 
         # rsl_rl が iteration ごとに平均して tensorboard/標準出力へ書く。報酬は項ごとのstep平均(重み込み)、Metricsは追従誤差など
         log = dict(zip(METRIC_NAMES, metrics.tolist()))
+        if self._curr:
+            log["Curriculum/terrain_level"] = float(self._level.mean())
         extras = {"time_outs": truncated, "log": log}
         return self._obs_tensordict(obs), rewards, dones.long(), extras
 
