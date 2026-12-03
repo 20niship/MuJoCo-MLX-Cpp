@@ -74,6 +74,15 @@ struct RlBatchedSim {
     void set_env_qpos(int env_idx, FloatArray qpos_row) { mjmlx_batched_set_env_qpos(handle, env_idx, qpos_row.data(), static_cast<int>(qpos_row.shape(0))); }
     void set_env_qvel(int env_idx, FloatArray qvel_row) { mjmlx_batched_set_env_qvel(handle, env_idx, qvel_row.data(), static_cast<int>(qvel_row.shape(0))); }
 
+    // inverse dynamics: 現在のqpos/qvelとqacc(num_envs, nv)から qfrc_inverse(num_envs, nv) を返す(自由空間のみ。接触/limit/等式の拘束力は含まない)
+    FloatArray inverse(FloatArray qacc) {
+        if (qacc.ndim() != 2 || static_cast<int>(qacc.shape(0)) != num_envs || static_cast<int>(qacc.shape(1)) != nv)
+            throw std::runtime_error("mjmlx_rl: qacc must have shape (num_envs, nv)");
+        std::vector<float> out(static_cast<size_t>(num_envs) * nv);
+        mjmlx_batched_inverse(handle, qacc.data(), out.data());
+        return copy_out(out.data(), static_cast<int>(out.size()), num_envs);
+    }
+
     void set_state(FloatArray qpos_full, FloatArray qvel_full) {
         if (static_cast<int>(qpos_full.shape(0)) != num_envs || static_cast<int>(qpos_full.shape(1)) != nq)
             throw std::runtime_error("mjmlx_rl: qpos must have shape (num_envs, nq)");
@@ -248,6 +257,7 @@ NB_MODULE(vkmujoco, m) {
         .def_prop_ro("nv", [](const RlBatchedSim& s) { return s.nv; })
         .def_prop_ro("nu", [](const RlBatchedSim& s) { return s.nu; })
         .def("step", &RlBatchedSim::step, nb::arg("ctrl"), nb::arg("n") = 1)
+        .def("inverse", &RlBatchedSim::inverse, nb::arg("qacc"))
         .def("reset", &RlBatchedSim::reset, nb::arg("mask"))
         .def("set_env_qpos", &RlBatchedSim::set_env_qpos, nb::arg("env_idx"), nb::arg("qpos"))
         .def("set_env_qvel", &RlBatchedSim::set_env_qvel, nb::arg("env_idx"), nb::arg("qvel"))
