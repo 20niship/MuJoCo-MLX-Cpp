@@ -312,6 +312,11 @@ MJB_API const float* mjb_model_hfield_data(const MjbModel* model, int* n_out) {
     return m->hfield_data;
 }
 
+// 単体envのMLXパイプラインは削除済み。MLXバックエンドでは何もせずstderrに出す(extern "C"越しに例外は投げない)。
+static void mlx_single_env_removed(const char* fn) {
+    fprintf(stderr, "[mjb] %s: single-env MLX pipeline removed; use mjb_batched_* (batch of 1 is fine)\n", fn);
+}
+
 // ── Data lifecycle ──────────────────────────────────────────────────────
 
 MJB_API MjbData* mjb_make_data(MjbModel* model) {
@@ -352,31 +357,31 @@ MJB_API void mjb_reset_data(MjbModel* model, MjbData* data) {
 MJB_API void mjb_step(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_step(model->mj, data->mj);
-    else mjmlx_step(model->gpu, data->gpu);
+    else mlx_single_env_removed("mjb_step");
 }
 
 MJB_API void mjb_forward(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_forward(model->mj, data->mj);
-    else mjmlx_forward(model->gpu, data->gpu);
+    else mlx_single_env_removed("mjb_forward");
 }
 
 MJB_API void mjb_step1(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_step1(model->mj, data->mj);
-    else mjmlx_step1(model->gpu, data->gpu);
+    else mlx_single_env_removed("mjb_step1");
 }
 
 MJB_API void mjb_step2(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_step2(model->mj, data->mj);
-    else mjmlx_step2(model->gpu, data->gpu);
+    else mlx_single_env_removed("mjb_step2");
 }
 
 MJB_API void mjb_kinematics(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_kinematics(model->mj, data->mj);
-    else mjmlx_kinematics(model->gpu, data->gpu);
+    else mlx_single_env_removed("mjb_kinematics");
 }
 
 MJB_API void mjb_rne_post_constraint(MjbModel* model, MjbData* data) {
@@ -384,7 +389,7 @@ MJB_API void mjb_rne_post_constraint(MjbModel* model, MjbData* data) {
     if (data->type == MJB_BACKEND_CPU) {
         mj_rnePostConstraint(model->mj, data->mj);
     } else {
-        mjmlx_rne_post_constraint(model->gpu, data->gpu);
+        mlx_single_env_removed("mjb_rne_post_constraint");
     }
 }
 
@@ -1033,9 +1038,7 @@ MJB_API void mjb_batched_eval_state(const MjbBatchedSim* sim) {
 
 MJB_API int mjb_grad_step(MjbModel* model, MjbData* data, float* grad_out) {
     if (!model || !data || !grad_out) return -1;
-    if (model->type == MJB_BACKEND_CPU) return -1;  // CPU doesn't support grad
-    mjmlx_grad_step(model->gpu, data->gpu, grad_out);
-    return 0;
+    return -1;  // 微分可能物理は未実装(CPU/MLXとも)
 }
 
 }  // extern "C"
