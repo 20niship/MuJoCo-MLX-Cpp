@@ -1731,7 +1731,7 @@ Data vmap_make_constraint(const Model& m, Data d) {
 
     // ── Contact constraints ──
     if (!(m.opt.disableflags & DisableBit::CONTACT) && d.ncon > 0) {
-        bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL);
+        bool use_pyramidal = true;  // 楕円錐のモデルもこのパスではピラミッド錐で近似する(楕円錐はbatched GPUソルバのみ対応)
 
         for (int ci = 0; ci < d.ncon; ci++) {
             auto& cp = c.collision_pairs[ci];
