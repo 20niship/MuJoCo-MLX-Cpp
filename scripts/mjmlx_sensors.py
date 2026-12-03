@@ -211,11 +211,17 @@ class RayCaster:
         self.ray_hits_w = torch.full((n, self.num_rays, 3), float("inf"), device=device)
         self.geom_ids = torch.full((n, self.num_rays), -1, dtype=torch.int32, device=device)
 
-    def update(self) -> None:
-        """最新姿勢からレイを作ってraycastし、ray_hits_w / distances / geom_idsを更新する。外れは距離inf・命中点inf。"""
+    def update(self, pos=None, quat=None) -> None:
+        """最新姿勢からレイを作ってraycastし、ray_hits_w / distances / geom_idsを更新する。外れは距離inf・命中点inf。
+
+        pos(N,3)/quat(N,4 wxyz)を渡すとsimのxpos/xquatの代わりにそのbody姿勢を使う(リセット直後でxposが古いときや、自由関節のbaseでqposから直接渡すとき)。
+        """
         n, b = self.pos_w.shape[0], self.body_id
-        xpos = torch.from_numpy(np.ascontiguousarray(self._sim.xpos().reshape(n, -1, 3)[:, b])).to(self.device)
-        quat = torch.from_numpy(np.ascontiguousarray(self._sim.xquat().reshape(n, -1, 4)[:, b])).to(self.device)
+        if pos is None:
+            xpos = torch.from_numpy(np.ascontiguousarray(self._sim.xpos().reshape(n, -1, 3)[:, b])).to(self.device)
+            quat = torch.from_numpy(np.ascontiguousarray(self._sim.xquat().reshape(n, -1, 4)[:, b])).to(self.device)
+        else:
+            xpos, quat = pos.to(self.device).float(), quat.to(self.device).float()
         starts = (self._starts + self._offset).expand(n, -1, -1)
         dirs = self._dirs.expand(n, -1, -1)
         if self.alignment != "world":

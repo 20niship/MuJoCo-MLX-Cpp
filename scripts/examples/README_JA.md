@@ -47,7 +47,9 @@ tensorboard --logdir runs/
 
 アクチュエータモデル(`scripts/mjmlx_actuators.py`、numpy/torch対応): Isaac Labの`ActuatorBase`系に相当する`IdealPDActuator`、`DCMotor`(速度-トルクの直線飽和: スタールトルクと無負荷速度)、`DelayedPDActuator`(指令遅延のランダム化)、`ActuatorNetMLP`(位置誤差・速度の履歴から学習済みMLPでトルクを推定)。`MjmlxGo2Env(actuator_model="ideal"|"dc"|"net", actuator_net=...)`、学習は`train_go2_ppo.py --actuator-model {ideal,dc,net} [--actuator-net net.pt]`。既定の`ideal`はXMLのpositionアクチュエータのまま(従来と同一結果)。`dc`/`net`はXMLのアクチュエータをトルク直接入力にし、物理stepごとに`qpos/qvel`からトルクを計算する(`step(ctrl, 1)`をdecimation回呼ぶので`ideal`より遅い)。`dc`はkp 50 / kd 0.5、Isaac LabのGo2の飽和トルク23.5Nm・無負荷速度30rad/sを使う。学習済みactuator netは同梱しない(自作のtorchscriptを渡す)。
 
-Isaac Lab版からの簡略化: height_scannerなし(盲目方策)、env別ドメインランダマイズは`--domain-rand`のみ(起動時に1回サンプル)、地形カリキュラムは`--terrain-curriculum`のときのみ(既定は固定難度)、`cmd_vel`はheading方式でなく`||cmd_vel||`範囲の直接サンプリング。
+height scan(`MjmlxGo2Env(height_scan=True)` / `train_go2_ppo.py --height-scan`、既定オフ): Isaac Labの`Isaac-Velocity-Rough-Unitree-Go2-v0`のheight scannerに相当。1.6 x 1.0mを0.1m間隔(17 x 11 = 187本、yaw整列)のグリッドで、baseの20m上から下向きに`scripts/mjmlx_sensors.RayCaster`で撃ち(当たるのは地形geom=`geomgroup` 0のみ)、`clip(base_z - 命中点z - 0.5, -1, 1)`(地形に当たらないレイは-1)を観測の末尾に足す。観測は48次元から235次元になる。base姿勢は(リセット直後に古い)`xpos`ではなく`qpos`から取るので、リセットしたenvのscanも正しい。他の観測と同様、一様センサノイズ(+-0.1)は付けない。値は`tests/test_go2_height_scan.py`(`ctest -R go2_height_scan`)で地形の解析的な期待値と比較している。スモークのみで、scan付きの長時間学習は未実施。
+
+Isaac Lab版からの簡略化: 既定ではheight_scannerなし(盲目方策。`--height-scan`で追加)、env別ドメインランダマイズは`--domain-rand`のみ(起動時に1回サンプル)、地形カリキュラムは`--terrain-curriculum`のときのみ(既定は固定難度)、`cmd_vel`はheading方式でなく`||cmd_vel||`範囲の直接サンプリング。
 
 学習済み方策の再生(Go2、平地、`isaac_flat`、500 iteration、前後左右に0.5 m/sで指令。後退・左・右は追従するが前進だけ静止するので途中経過):
 

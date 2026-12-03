@@ -37,6 +37,7 @@ def main() -> None:
         "--actuator-model", default="ideal", choices=["ideal", "dc", "net"], help="ideal=XMLのpositionアクチュエータ(既定)、dc=DCMotor(速度-トルク飽和)、net=ActuatorNetMLP(--actuator-netが必要)"
     )
     parser.add_argument("--actuator-net", default=None, help="actuator_model=netで使うtorchscript(.pt)のパス")
+    parser.add_argument("--height-scan", action="store_true", help="観測にheight scan(1.6x1.0m、0.1m間隔の187本)を足す(Isaac LabのGo2 rough相当。観測48->235次元)")
     parser.add_argument("--cmd-vel-min", type=float, default=0.2, help="||cmd_vel||の下限[m/s or rad/s]")
     parser.add_argument("--cmd-vel-max", type=float, default=1.0, help="||cmd_vel||の上限[m/s or rad/s]")
     args = parser.parse_args()
@@ -61,6 +62,7 @@ def main() -> None:
         num_levels=args.num_levels,
         actuator_model=args.actuator_model,
         actuator_net=args.actuator_net,
+        height_scan=args.height_scan,
     )
 
     train_cfg = make_train_cfg(args.seed, args.max_iterations)
