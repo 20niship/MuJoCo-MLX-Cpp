@@ -9,10 +9,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if len(sys.argv) > 1:
     sys.path.insert(0, sys.argv[1])
 sys.path[:0] = [os.path.join(HERE, "..", "scripts", "examples", "h1")]
+import mjmlx_h1_env as E  # noqa: E402
 import numpy as np
 import torch
-
-import mjmlx_h1_env as E  # noqa: E402
 
 if not E.h1_available():
     print("unitree_h1 model not found: skip")

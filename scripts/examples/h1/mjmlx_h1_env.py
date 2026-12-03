@@ -135,9 +135,7 @@ def build_h1_xml(out_path: str, floor_friction: float = 0.8, kp: np.ndarray = KP
         return g if name and name.group(1) in KEEP_COLLISION_GEOMS else g.replace("<geom ", '<geom contype="0" conaffinity="0" ', 1)
 
     xml = re.sub(r'<geom\b[^>]*class="collision"[^>]*/>', collision, xml)
-    act = "\n".join(
-        f'    <position class="h1" name="{j}" joint="{j}" kp="{kp[i]:g}" kv="{kv[i]:g}" forcerange="-{EFFORT[i]:g} {EFFORT[i]:g}"/>' for i, j in enumerate(JOINTS)
-    )
+    act = "\n".join(f'    <position class="h1" name="{j}" joint="{j}" kp="{kp[i]:g}" kv="{kv[i]:g}" forcerange="-{EFFORT[i]:g} {EFFORT[i]:g}"/>' for i, j in enumerate(JOINTS))
     xml = re.sub(r"<actuator>.*?</actuator>", f"<actuator>\n{act}\n  </actuator>", xml, flags=re.S)
     sens = "\n".join(f'    <framelinvel name="{b}_linvel" objtype="body" objname="{b}"/>' for b in FOOT_BODIES)  # feet_slideの足速度
     xml = xml.replace("</mujoco>", f"  <sensor>\n{sens}\n  </sensor>\n</mujoco>")
@@ -392,7 +390,26 @@ class MjmlxH1Env(VecEnv):
             "joint_deviation_arms": dev[:, G_ARMS].sum(dim=1),
             "joint_deviation_torso": dev[:, G_TORSO].sum(dim=1),
         }
-        wts = [self._w[k] for k in ("termination", "track_lin", "track_ang", "lin_vel_z", "ang_vel_xy", "dof_torques", "dof_acc", "action_rate", "feet_air_time", "feet_slide", "flat_orientation", "dof_pos_limits", "joint_deviation_hip", "joint_deviation_arms", "joint_deviation_torso")]
+        wts = [
+            self._w[k]
+            for k in (
+                "termination",
+                "track_lin",
+                "track_ang",
+                "lin_vel_z",
+                "ang_vel_xy",
+                "dof_torques",
+                "dof_acc",
+                "action_rate",
+                "feet_air_time",
+                "feet_slide",
+                "flat_orientation",
+                "dof_pos_limits",
+                "joint_deviation_hip",
+                "joint_deviation_arms",
+                "joint_deviation_torso",
+            )
+        ]
         terms = torch.stack([wt * raw[k] * CONTROL_DT for wt, k in zip(wts, TERM_NAMES)])
         rewards = torch.where(blew_up, torch.zeros_like(terms[0]), terms.sum(dim=0).clamp(-50.0, 50.0))  # 発散時のvalue爆発防止(Go2/G1と同じ最終防衛線)
         self.last_reward_terms = dict(zip(TERM_NAMES, terms))
