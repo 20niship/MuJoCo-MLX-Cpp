@@ -665,6 +665,9 @@ if(MJMLX_BUILD_TESTS)
     # touch/rangefinder/camprojection。接触力(touch)はsolverの収束に依存するのでsolver_iters=50で比べる(既定はNewton 3回で数%ずれる)
     add_test(NAME sensors_extra_air COMMAND test_sensors ${_M}/sensors_extra.xml 40 1e-3 0 0.02 0.3 0 0.2 50 0.05)
     add_test(NAME sensors_extra_contact COMMAND test_sensors ${_M}/sensors_extra.xml 40 1e-3 0 0.02 0.3 -0.195 0.2 50 0.05)
+    add_test(NAME sensors_force_air COMMAND test_sensors ${_M}/sensors_force.xml 40 1e-3 0 0.02 0.3 0.1 0.2 0 1e-3 1 5e-3)
+    add_test(NAME sensors_force_contact COMMAND test_sensors ${_M}/sensors_force.xml 60 1e-3 0 0.02 0.3 -0.43 0.2 50 1e-3 1 0.05)
+    set_tests_properties(sensors_force_air sensors_force_contact PROPERTIES LABELS "correctness")
     set_tests_properties(sensors_air sensors_contact sensors_extra_air sensors_extra_contact PROPERTIES LABELS "correctness")
 
     # mesh付き実ロボットMJCFの軌道比較(関節角・body位置/姿勢のCPU-GPU差)。モデルは `just fetch-models` で benchmarks/models/external/ に取得(git管理外)。
