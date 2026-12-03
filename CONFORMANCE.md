@@ -33,7 +33,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | sphere-sphere, sphere-capsule, capsule-capsule | Yes | analytic (MuJoCo `mjc_SphereSphere` 等相当)。`test_contact_compare` で接触数・法線(geom1→geom2)・dist を MuJoCo C と比較。平行カプセルは重なり区間の両端の最大2点 (MuJoCo C は部分重なりで端点を斜めに結ぶ癖があり位置が異なる) |
 | convex pairs (box, cylinder, ellipsoid, mesh) | Partial | GJK/EPA の1ペア1接触 (MuJoCo C の `mjc_BoxBox` 等は複数点)。分離側(margin内)の法線は geom1→geom2 |
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
-| Heightfield contacts | No | ignored by the batched collision kernel (warns at load); cameras do render hfields |
+| Heightfield contacts | Partial | hfield vs sphere / capsule / box (`test_hfield_contact`, per-triangle-prism GJK, up to 50 contacts per pair like MuJoCo). hfield vs ellipsoid / cylinder / mesh gives no contacts (warns at load); cameras render hfields |
 | Contacts per env | Partial | solver rows are capped (72 for `nv <= 32`, else 256); surplus contacts are dropped |
 | External contact force `cfrc_ext` | Partial | normal force aggregated per body, torque 0 |
 
@@ -81,4 +81,4 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 
 ## Silent-failure checks
 
-`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4`, `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms, limited non-zero `opt.wind/density/viscosity`). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
+`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4`, `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms that can collide with ellipsoid/cylinder/mesh, limited non-zero `opt.wind/density/viscosity`). Treat any such warning as "results are not MuJoCo-equivalent for this feature".

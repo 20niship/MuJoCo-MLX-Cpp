@@ -11,8 +11,94 @@
 
 namespace mjmlx::mkx_kernels {
 
+// pairsは対応するペア(sphere/capsule/box)のみ。それ以外のhfieldペアは汎用ペアループからも外れて接触しない。
+struct HfPair { int g1, g2, t2, pair_id, hid; float margin; };
+struct HfieldHost {
+  std::vector<int> nrow, ncol, adr;  // hfieldごと
+  std::vector<float> size;           // hfieldごと(x半幅, y半幅, 最大高さ, 底の深さ)
+  std::vector<HfPair> pairs;
+};
+
+inline std::string hfield_float_lit(float v) {
+  std::ostringstream f; f.precision(9); f << v; std::string t = f.str();
+  if (t.find('.') == std::string::npos && t.find('e') == std::string::npos) t += ".0";
+  return t + "f";
+}
+
+// MuJoCo mjc_ConvexHFieldと同様に三角柱ごとのGJKで最大50接触。geom型はHFTリテラルでコンパイル時に確定させる(gjk_srcはメイン本体のGJK断片)。
+inline std::string make_hfield_function(int t2, int max_con, const std::string& gjk_src) {
+  std::ostringstream o;
+  o << "#define HFT " << t2 << "\n"
+    << "int mjmlx_hf_T" << t2 << "(uint bid, uint NBATCH, int g1, int g2, float pair_margin, float pid, int ncon, int hid) {\n"
+    << "  const int MAX_CON = " << max_con << ";\n"
+    << "  uint con_off = bid * uint(MAX_CON) * 8u;\n"
+    << R"GLSL(
+  vec3 hp = vec3(geom_xpos[uint(g1*3)*NBATCH+bid], geom_xpos[uint(g1*3+1)*NBATCH+bid], geom_xpos[uint(g1*3+2)*NBATCH+bid]);
+  vec3 wp2 = vec3(geom_xpos[uint(g2*3)*NBATCH+bid], geom_xpos[uint(g2*3+1)*NBATCH+bid], geom_xpos[uint(g2*3+2)*NBATCH+bid]);
+  float HR[9], W2[9];
+  for (int k = 0; k < 9; k++) { HR[k] = geom_xmat[uint(g1*9+k)*NBATCH+bid]; W2[k] = geom_xmat[uint(g2*9+k)*NBATCH+bid]; }
+  // geom2をhfield局所へ: pos = HR^T (wp2-hp), R = HR^T W2
+  vec3 dw = wp2 - hp;
+  vec3 pos2 = vec3(HR[0]*dw.x+HR[3]*dw.y+HR[6]*dw.z, HR[1]*dw.x+HR[4]*dw.y+HR[7]*dw.z, HR[2]*dw.x+HR[5]*dw.y+HR[8]*dw.z);
+  float R2[9];
+  for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R2[i*3+j] = HR[0*3+i]*W2[0*3+j] + HR[1*3+i]*W2[1*3+j] + HR[2*3+i]*W2[2*3+j];
+  vec3 size2 = vec3(geom_size_buf[g2*3], geom_size_buf[g2*3+1], geom_size_buf[g2*3+2]);
+  int nrow = HF_NROW[hid], ncol = HF_NCOL[hid], hadr = HF_ADR[hid];
+  float sx = HF_SIZE[hid*4], sy = HF_SIZE[hid*4+1], sz = HF_SIZE[hid*4+2], sb = HF_SIZE[hid*4+3];
+  // geom2のAABB(hfield局所)
+  vec3 lo, hi;
+  lo.x = mjmlx_support(HFT, pos2, R2, size2, 0, 0, vec3(-1,0,0)).x; hi.x = mjmlx_support(HFT, pos2, R2, size2, 0, 0, vec3(1,0,0)).x;
+  lo.y = mjmlx_support(HFT, pos2, R2, size2, 0, 0, vec3(0,-1,0)).y; hi.y = mjmlx_support(HFT, pos2, R2, size2, 0, 0, vec3(0,1,0)).y;
+  lo.z = mjmlx_support(HFT, pos2, R2, size2, 0, 0, vec3(0,0,-1)).z; hi.z = mjmlx_support(HFT, pos2, R2, size2, 0, 0, vec3(0,0,1)).z;
+  if (lo.z > sz + pair_margin || hi.z < -sb - pair_margin) return ncon;
+  float dx = 2.0 * sx / float(ncol - 1), dy = 2.0 * sy / float(nrow - 1);
+  int c0 = max(0, int(floor((lo.x - pair_margin + sx) / dx))), c1 = min(ncol - 2, int(floor((hi.x + pair_margin + sx) / dx)));
+  int r0 = max(0, int(floor((lo.y - pair_margin + sy) / dy))), r1 = min(nrow - 2, int(floor((hi.y + pair_margin + sy) / dy)));
+  int nloc = 0;
+  for (int r = r0; r <= r1; r++) for (int c = c0; c <= c1; c++) for (int tri = 0; tri < 2; tri++) {
+    if (nloc >= 50 || ncon >= MAX_CON) return ncon;
+    // 三角形: tri0=(c,r),(c+1,r),(c+1,r+1) / tri1=(c,r),(c,r+1),(c+1,r+1)  (MuJoCoと同じ対角)
+    int rc[3] = int[](r, r + tri, r + 1);
+    int cc[3] = int[](c, c + 1 - tri, c + 1);
+    vec3 PV[6];
+    float tzmax = -1e30;
+    for (int k = 0; k < 3; k++) {
+      float h = hf_data[hadr + rc[k] * ncol + cc[k]] * sz;
+      float px = -sx + float(cc[k]) * dx, py = -sy + float(rc[k]) * dy;
+      PV[k] = vec3(px, py, h); PV[k+3] = vec3(px, py, -sb);
+      tzmax = max(tzmax, h);
+    }
+    if (lo.z > tzmax + pair_margin) continue;
+    vec3 pos1 = (PV[0] + PV[1] + PV[2]) / 3.0;
+    float c_pos[3], c_norm[3], c_dist;
+    bool has_contact = false;
+    #define SUPPORT1(DIR) mjmlx_hf_prism_support(PV, DIR)
+    #define SUPPORT2(DIR) mjmlx_support(HFT, pos2, R2, size2, 0, 0, DIR)
+)GLSL" << gjk_src << R"GLSL(
+    #undef SUPPORT1
+    #undef SUPPORT2
+    if (has_contact) {
+      vec3 cl = vec3(c_pos[0], c_pos[1], c_pos[2]), nl = vec3(c_norm[0], c_norm[1], c_norm[2]);
+      vec3 cw = vec3(HR[0]*cl.x+HR[1]*cl.y+HR[2]*cl.z, HR[3]*cl.x+HR[4]*cl.y+HR[5]*cl.z, HR[6]*cl.x+HR[7]*cl.y+HR[8]*cl.z) + hp;
+      vec3 nw = vec3(HR[0]*nl.x+HR[1]*nl.y+HR[2]*nl.z, HR[3]*nl.x+HR[4]*nl.y+HR[5]*nl.z, HR[6]*nl.x+HR[7]*nl.y+HR[8]*nl.z);
+      int idx = int(con_off) + ncon * 8;
+      contact_data[idx+0]=cw.x; contact_data[idx+1]=cw.y; contact_data[idx+2]=cw.z;
+      contact_data[idx+3]=nw.x; contact_data[idx+4]=nw.y; contact_data[idx+5]=nw.z;
+      contact_data[idx+6]=c_dist;
+      contact_data[idx+7]=pid;
+      ncon++; nloc++;
+    }
+  }
+  return ncon;
+}
+#undef HFT
+)GLSL";
+  return o.str();
+}
+
 inline mkx::fast::Kernel<> make_collision_kernel(int ng, int npairs, int max_contacts_per_env = 128,
-                                                int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr) {
+                                                int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr,
+                                                const HfieldHost* hf = nullptr) {
   const int contact_stride = 8;
 
   std::string header = R"GLSL(
@@ -212,11 +298,17 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
 }
 )GLSL");
 
+  // hfieldを含むペアは専用経路(hf_src)で処理するので汎用ペアループから外す(keepは元のペア番号)
+  std::vector<int> keep;
+  for(int p = 0; p < npairs; p++)
+    if(!hf || !pair_data_host || (int(pair_data_host[p * 6 + 2]) != 1 && int(pair_data_host[p * 6 + 3]) != 1)) keep.push_back(p);
+  const int nloop = (int)keep.size();
+
   std::ostringstream ss;
   ss << "uint bid = gl_GlobalInvocationID.x;\n"
      << "uint NBATCH = gl_NumWorkGroups.x * gl_WorkGroupSize.x;\n"
      << "const int NG = " << ng << ";\n"
-     << "const int NUM_PAIRS = " << npairs << ";\n"
+     << "const int NUM_PAIRS = " << nloop << ";\n"
      << "const int MAX_CON = " << max_contacts_per_env << ";\n"
      << "const int STRIDE = " << contact_stride << ";\n"
      << "const int SDF_INITPOINTS = " << sdf_initpoints << ";\n"
@@ -501,6 +593,7 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         #define SUPPORT1(DIR) mjmlx_support(t1, pos1, R1, size1, adr1, nv1, DIR)
         #define SUPPORT2(DIR) mjmlx_support(t2, pos2, R2, size2, adr2, nv2, DIR)
 
+        //GJK_BEGIN
         vec3 dir = pos2 - pos1;
         if (msl_len(dir) < 1e-12f) dir = vec3(1,0,0);
 
@@ -571,6 +664,7 @@ for (int p = 0; p < NUM_PAIRS; p++) {
                 float w=msl_dot(pa-pb,d);
                 if(w<bw){bw=w;bn=d;bpa=pa;bpb=pb;}
             }
+            //GJK_EXTRA
             for (int fi=0;fi<4&&sn>=3;fi++) {
                 vec3 e1,e2;
                 if(fi==0){e1=sdiff[1]-sdiff[0];e2=sdiff[2]-sdiff[0];}
@@ -593,6 +687,7 @@ for (int p = 0; p < NUM_PAIRS; p++) {
             c_norm[0]=bn.x;c_norm[1]=bn.y;c_norm[2]=bn.z;
             c_dist=-pen; has_contact=true;
         }
+        //GJK_END
         #undef SUPPORT1
         #undef SUPPORT2
         }
@@ -610,17 +705,76 @@ contact_count[bid] = float(ncon);
   // ペア表(geom id・型・margin・半径和)はモデル定数なのでシェーダのconst配列に焼き込み、ペアごとのグローバル読み込みをなくす。
   std::string body = ss.str();
   std::string pair_load = "int g1 = int(pair_data[pd+0]), g2 = int(pair_data[pd+1]);\n    int t1 = int(pair_data[pd+2]), t2 = int(pair_data[pd+3]);\n    float pair_margin = pair_data[pd+4];\n    float rbound_sum = pair_data[pd+5];";
-  if(pair_data_host && !getenv("MJMLX_COLL_GENERIC")) {
+  const int gen_n = std::max(nloop, 1);  // GLSLに長さ0の配列は作れない
+  if(pair_data_host && (hf || !getenv("MJMLX_COLL_GENERIC"))) {
     std::ostringstream pc;
     pc.precision(9);
-    auto arr_i = [&](const char* name, int k) { pc << "const int " << name << "[" << npairs << "] = int[]("; for(int p = 0; p < npairs; p++) pc << int(pair_data_host[p * 6 + k]) << (p + 1 < npairs ? "," : ""); pc << ");\n"; };
-    auto arr_f = [&](const char* name, int k) { pc << "const float " << name << "[" << npairs << "] = float[]("; for(int p = 0; p < npairs; p++) { std::ostringstream f; f.precision(9); f << pair_data_host[p * 6 + k]; std::string t = f.str(); if(t.find('.') == std::string::npos && t.find('e') == std::string::npos) t += ".0"; pc << t << "f" << (p + 1 < npairs ? "," : ""); } pc << ");\n"; };
+    auto arr_i = [&](const char* name, int k) { pc << "const int " << name << "[" << gen_n << "] = int[]("; for(int i = 0; i < gen_n; i++) pc << (nloop ? int(pair_data_host[keep[i] * 6 + k]) : 0) << (i + 1 < gen_n ? "," : ""); pc << ");\n"; };
+    auto arr_f = [&](const char* name, int k) { pc << "const float " << name << "[" << gen_n << "] = float[]("; for(int i = 0; i < gen_n; i++) { std::ostringstream f; f.precision(9); f << (nloop ? pair_data_host[keep[i] * 6 + k] : 0.0f); std::string t = f.str(); if(t.find('.') == std::string::npos && t.find('e') == std::string::npos) t += ".0"; pc << t << "f" << (i + 1 < gen_n ? "," : ""); } pc << ");\n"; };
     arr_i("PD_G1", 0); arr_i("PD_G2", 1); arr_i("PD_T1", 2); arr_i("PD_T2", 3); arr_f("PD_M", 4); arr_f("PD_R", 5);
+    if(hf) { pc << "const int PD_ID[" << gen_n << "] = int[]("; for(int i = 0; i < gen_n; i++) pc << (nloop ? keep[i] : 0) << (i + 1 < gen_n ? "," : ""); pc << ");\n"; }
     header += pc.str();
     pair_load = "int g1 = PD_G1[p], g2 = PD_G2[p];\n    int t1 = PD_T1[p], t2 = PD_T2[p];\n    float pair_margin = PD_M[p];\n    float rbound_sum = PD_R[p];";
   }
   { size_t q = body.find("PAIR_LOAD"); if(q != std::string::npos) body.replace(q, 9, pair_load); }
-  return mkx::fast::compute_kernel("mjmlx_collision", {"geom_xpos", "geom_xmat", "mesh_verts", "pair_data", "mesh_vertadr_buf", "mesh_vertnum_buf", "geom_dataid_buf", "geom_size_buf", "sdf_info", "sdf_grid"}, {"contact_data", "contact_count"}, body, header);
+
+  // GJK断片(マーカ間)を取り出し、マーカ行は(hfieldの有無によらず)本体から除く。
+  const std::string kB = "        //GJK_BEGIN\n", kE = "        //GJK_END\n", kX = "            //GJK_EXTRA\n";
+  size_t gb = body.find(kB), ge = body.find(kE);
+  std::string gjk = body.substr(gb + kB.size(), ge - gb - kB.size());
+  for(const std::string& mk : {kB, kE, kX}) { size_t q = body.find(mk); body.erase(q, mk.size()); }
+  std::vector<std::string> inputs = {"geom_xpos", "geom_xmat", "mesh_verts", "pair_data", "mesh_vertadr_buf", "mesh_vertnum_buf", "geom_dataid_buf", "geom_size_buf", "sdf_info", "sdf_grid"};
+
+  if(hf) {
+    // 汎用ループのペア番号は元の番号に戻す
+    for(size_t q; (q = body.find("float(p)")) != std::string::npos;) body.replace(q, 8, "float(PD_ID[p])");
+    inputs.push_back("hf_data");
+    std::ostringstream hc;
+    auto ints = [&](const char* name, const std::vector<int>& v) { hc << "const int " << name << "[" << v.size() << "] = int[]("; for(size_t i = 0; i < v.size(); i++) hc << v[i] << (i + 1 < v.size() ? "," : ""); hc << ");\n"; };
+    ints("HF_NROW", hf->nrow); ints("HF_NCOL", hf->ncol); ints("HF_ADR", hf->adr);
+    hc << "const float HF_SIZE[" << hf->size.size() << "] = float[](";
+    for(size_t i = 0; i < hf->size.size(); i++) hc << hfield_float_lit(hf->size[i]) << (i + 1 < hf->size.size() ? "," : "");
+    hc << ");\n";
+    hc << R"GLSL(
+vec3 mjmlx_hf_prism_support(vec3 PV[6], vec3 d) {
+    vec3 b = PV[0]; float bd = dot(PV[0], d);
+    for (int k = 1; k < 6; k++) { float dd = dot(PV[k], d); if (dd > bd) { bd = dd; b = PV[k]; } }
+    return b;
+}
+)GLSL";
+    // 非重なり側の法線はhfield->geom向き、貫入側の接触点はgeom側の最深点と面の中点(球の真下に置く)にする。さらに貫入方向の候補に三角柱の面法線(上面・底面・側面)を足す。
+    std::string g = gjk;
+    auto rep = [&](const std::string& a, const std::string& b) { size_t q = g.find(a); g.replace(q, a.size(), b); };
+    rep("vec3 n=msl_norm(wa-wb);", "vec3 n=msl_norm(wb-wa);");
+    rep("vec3 cp=(bpa+bpb)*0.5f;", "vec3 cp=bpb+bn*(pen*0.5f);");
+    rep("            //GJK_EXTRA\n", R"GLSL(
+            {
+                vec3 nt = msl_norm(msl_cross(PV[1]-PV[0], PV[2]-PV[0]));
+                if (nt.z < 0.0) nt = -nt;
+                vec3 fc[5];
+                fc[0] = nt; fc[1] = vec3(0.0, 0.0, -1.0);
+                for (int k = 0; k < 3; k++) { vec3 e = PV[(k+1)%3] - PV[k]; fc[2+k] = msl_norm(vec3(e.y, -e.x, 0.0)); }
+                for (int fi=0; fi<5; fi++) for (int s=-1; s<=1; s+=2) {
+                    vec3 d=fc[fi]*float(s);
+                    vec3 pa=SUPPORT1(d), pb=SUPPORT2(-d);
+                    float w=msl_dot(pa-pb,d);
+                    if(w<bw){bw=w;bn=d;bpa=pa;bpb=pb;}
+                }
+            }
+)GLSL");
+    hc << "\n";
+    std::set<int> types;
+    for(const auto& hp : hf->pairs) types.insert(hp.t2);
+    for(int t : types) hc << make_hfield_function(t, max_contacts_per_env, g);
+    header += hc.str();
+    // ペアごとの呼び出し(型・番号・margin・hfield idはリテラル)。メインループの後ろに足す。
+    std::ostringstream call;
+    for(const auto& hp : hf->pairs)
+      call << "ncon = mjmlx_hf_T" << hp.t2 << "(bid, NBATCH, " << hp.g1 << ", " << hp.g2 << ", " << hfield_float_lit(hp.margin) << ", " << hfield_float_lit((float)hp.pair_id) << ", ncon, " << hp.hid << ");\n";
+    size_t q = body.find("contact_count[bid] = float(ncon);");
+    body.insert(q, call.str());
+  }
+  return mkx::fast::compute_kernel("mjmlx_collision", inputs, {"contact_data", "contact_count"}, body, header);
 }
 
 } // namespace mjmlx::mkx_kernels
