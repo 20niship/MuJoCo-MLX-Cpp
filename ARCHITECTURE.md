@@ -81,6 +81,7 @@ Subtle pitfall: per-thread early-exit decisions must be uniform across the workg
 - Physics and rendering share one `VkQueue` and both are GPU-bound, so an async pipeline would only hide the render share (2 of 11 ms for front 64 px) at the cost of observation lag; not implemented. Re-running kinematics before rendering costs 0.2-0.3 ms at 4096 envs, so reusing physics outputs was also dropped.
 - The camera Vulkan device is injected into mkx at model load (`MJMLX_CAMERA_DEVICE=0` disables). `MJMLX_BUILD_CAMERA=OFF` swaps in `camera_stub.cpp`.
 - Spatial tendons are drawn as cylinders from per-(env, tendon) paths computed on the GPU.
+- Shadows: only for active directional lights with `castshadow` (spot/point lights are lit but cast no shadow). Only such models build the extra pieces (`SHADOWS` define, shadow pipeline, atlas): a depth-only pass renders every real geom (LOD0, tendons excluded) per (env, shadow light) tile of an atlas, in an orthographic frame covering `stat.center` +/- `stat.extent * shadowclip`; the atlas is copied to a storage buffer and the main fragment shader does 3x3 PCF with a world-space bias and a normal offset, only on diffuse/specular. The tile edge is `shadowsize` capped at 1024 and shrunk to fit a ~512 MB budget / device limits (shadows are disabled with a message if even 128 px does not fit). The light direction is the one at qpos0. `MJMLX_CAM_SHADOWS=0` turns shadows off. Fixed cost is about 2 ms (16 envs) to 7 ms (256 envs) per render, models without shadow lights pay nothing.
 
 ## Sensors
 
