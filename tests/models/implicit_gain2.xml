@@ -1,0 +1,18 @@
+<!-- implicitfast: gain2(速度依存ゲイン)付きgeneral actuator。force=(g0+g2*vel)*ctrl なので d/dvel = g2*ctrl(ctrl依存)。ctrlは正で使う。 -->
+<mujoco model="implicit_gain2">
+  <option timestep="0.02" integrator="implicitfast" gravity="0 0 -9.81"/>
+  <worldbody>
+    <body>
+      <joint name="j1" type="hinge" axis="0 1 0" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1"/>
+      <body pos="0.3 0 0">
+        <joint name="j2" type="hinge" axis="0 1 0" damping="0.05"/>
+        <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <general name="g1" joint="j1" gaintype="affine" gainprm="5 0 -40" biastype="none"/>
+    <general name="g2" joint="j2" gaintype="affine" gainprm="5 0 -40" biastype="affine" biasprm="0 0 -3" gear="1.5"/>
+  </actuator>
+</mujoco>

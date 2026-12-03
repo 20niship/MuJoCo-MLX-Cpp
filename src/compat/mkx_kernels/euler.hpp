@@ -9,6 +9,8 @@
 
 #include <mkx/ops/fast_kernel.hpp>
 
+#include "rand_flags.hpp"
+
 // MuJoCo-MLX-Cpp make_euler_source(nv<=80版)の逐語GLSL移植: 質量行列をコレスキー分解してqacc=solve(qM,qfrc)、半陰的Euler積分でqvel/qposを更新。joint種別ごとの更新式はホスト側ループでGLSLソースへ展開(モデルごとにソース自体が変わる)。GLSLは配列初期化子がfloat[](...)構文限定な点に注意。
 
 namespace mjmlx::mkx_kernels {
@@ -23,7 +25,9 @@ inline std::string euler_fmt_float(float x) {
 }
 
 // qacc[]からqvel/qposを積分するコード(qacc, qvel_in, qpos_in, voff, qoffが定義済みの前提)。コレスキー版とqacc直接版で共有する。
-inline void emit_euler_integrate(std::ostringstream& ss, int n, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints) {
+inline void emit_euler_integrate(std::ostringstream& ss, int n, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, bool rk4 = false) {
+  // rk4: qaccは重み付き平均加速度、vdir_in[voff+i]は重み付き平均速度。qposはqvelではなくvdirで進める(mj_integratePos)。Eulerでは新しいqvelで進める(従来通り)。
+  const std::string pv = rk4 ? "pvel" : "new_qvel";
   std::string dt_str = euler_fmt_float(dt);
   ss
      << "float new_qvel[" << n << "];\n"
@@ -32,7 +36,9 @@ inline void emit_euler_integrate(std::ostringstream& ss, int n, int nq, float dt
      << "  new_qvel[i] = clamp(v, -1e4f, 1e4f);\n"
      << "}\n"
 
-     << "float new_qpos[" << nq << "];\n";
+     ;
+  if(rk4) ss << "float pvel[" << n << "];\nfor (uint i = 0u; i < n; i++) pvel[i] = vdir_in[i];\n";
+  ss << "float new_qpos[" << nq << "];\n";
 
   std::set<int> touched;
   for(int qa : simple_qa) touched.insert(qa);
@@ -49,15 +55,15 @@ inline void emit_euler_integrate(std::ostringstream& ss, int n, int nq, float dt
   }
 
   for(size_t i = 0; i < simple_qa.size(); i++) {
-    ss << "new_qpos[" << simple_qa[i] << "] = qpos_in[qoff + " << simple_qa[i] << "] + " << dt << "f * new_qvel[" << simple_da[i] << "];\n";
+    ss << "new_qpos[" << simple_qa[i] << "] = qpos_in[qoff + " << simple_qa[i] << "] + " << dt << "f * " << pv << "[" << simple_da[i] << "];\n";
   }
 
   for(auto& [qa, da] : free_joints) {
-    ss << "new_qpos[" << qa << "] = qpos_in[qoff+" << qa << "] + " << dt_str << "f * new_qvel[" << da << "];\n"
-       << "new_qpos[" << qa + 1 << "] = qpos_in[qoff+" << qa + 1 << "] + " << dt_str << "f * new_qvel[" << da + 1 << "];\n"
-       << "new_qpos[" << qa + 2 << "] = qpos_in[qoff+" << qa + 2 << "] + " << dt_str << "f * new_qvel[" << da + 2 << "];\n"
+    ss << "new_qpos[" << qa << "] = qpos_in[qoff+" << qa << "] + " << dt_str << "f * " << pv << "[" << da << "];\n"
+       << "new_qpos[" << qa + 1 << "] = qpos_in[qoff+" << qa + 1 << "] + " << dt_str << "f * " << pv << "[" << da + 1 << "];\n"
+       << "new_qpos[" << qa + 2 << "] = qpos_in[qoff+" << qa + 2 << "] + " << dt_str << "f * " << pv << "[" << da + 2 << "];\n"
        << "{\n"
-       << "  float w[3] = float[](new_qvel[" << da + 3 << "], new_qvel[" << da + 4 << "], new_qvel[" << da + 5 << "]);\n"
+       << "  float w[3] = float[](" << pv << "[" << da + 3 << "], " << pv << "[" << da + 4 << "], " << pv << "[" << da + 5 << "]);\n"
        << "  float wnorm = sqrt(w[0]*w[0]+w[1]*w[1]+w[2]*w[2]);\n"
        << "  float angle = " << dt_str << "f * wnorm;\n"
        << "  float ha = angle * 0.5f;\n"
@@ -81,7 +87,7 @@ inline void emit_euler_integrate(std::ostringstream& ss, int n, int nq, float dt
 
   for(auto& [qa, da] : ball_joints) {
     ss << "{\n"
-       << "  float w[3] = float[](new_qvel[" << da << "], new_qvel[" << da + 1 << "], new_qvel[" << da + 2 << "]);\n"
+       << "  float w[3] = float[](" << pv << "[" << da << "], " << pv << "[" << da + 1 << "], " << pv << "[" << da + 2 << "]);\n"
        << "  float wnorm = sqrt(w[0]*w[0]+w[1]*w[1]+w[2]*w[2]);\n"
        << "  float angle = " << dt_str << "f * wnorm;\n"
        << "  float ha = angle * 0.5f;\n"
@@ -109,7 +115,69 @@ inline void emit_euler_integrate(std::ostringstream& ss, int n, int nq, float dt
 
 }
 
-inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals) {
+// implicit/implicitfastで D=d(qfrc_smooth)/d(qvel) が対角(関節dampingとJOINT transmissionのactuator)だけで表せない分。対角分は従来どおりdof_damping値に畳み込む。
+// A = M - h*D に足すのは tendon t について h*c*J_t J_t^T (c = c0 + sum k*ctrl[ai]。c0にはtendon damperとactuatorのbias_velを含む)、および対角への h*sum k*ctrl[ai](gain2のJOINT actuator)。
+// tendonのヤコビアンJ_tはforwardカーネルが出すten_out(SoA、[length, velocity, J(nv)] x nten)から読む。内容はモデルで固定なので生成時にGLSLへ展開する(実行時の分岐なし)。
+struct ImplicitDense {
+  struct Ten {
+    int t = 0;
+    float c0 = 0.0f;
+    std::vector<std::pair<int, float>> ck;  // (actuator, k)
+    std::vector<int> dofs;                  // J_tの非零になりうるdof(固定tendon)。空なら全dof(空間tendon)
+  };
+  struct Diag {
+    int dof = 0;
+    std::vector<std::pair<int, float>> ck;
+  };
+  std::vector<Ten> tens;
+  std::vector<Diag> diags;
+  int nu = 0, nten = 0;
+  std::vector<float> ctrl_lo, ctrl_hi;  // (nu) ctrllimitedなら範囲、そうでなければ+-inf相当(clampを出さない)
+  std::vector<char> ctrl_limited;       // (nu)
+  bool empty() const { return tens.empty() && diags.empty(); }
+  bool uses_ctrl() const {
+    for(auto& t : tens) if(!t.ck.empty()) return true;
+    for(auto& d : diags) if(!d.ck.empty()) return true;
+    return false;
+  }
+  bool uses_ten() const { return !tens.empty(); }
+};
+
+// Aの下三角(i>=j)へ加算するGLSL。acc(i,j)は添字式(文字列)からAの要素のGLSL式を返す。qvelの陰的項はコレスキーが下三角しか読まないので下三角だけ更新する。
+template <class Acc>
+inline void emit_implicit_dense(std::ostringstream& ss, const ImplicitDense& dd, int n, float dt, Acc acc) {
+  const std::string h = euler_fmt_float(dt) + "f";
+  auto ctrl = [&](int ai) {
+    std::string u = "ctrl_in[batch_idx*" + std::to_string(dd.nu) + "u+" + std::to_string(ai) + "u]";
+    if(dd.ctrl_limited[static_cast<size_t>(ai)]) u = "clamp(" + u + ", " + euler_fmt_float(dd.ctrl_lo[static_cast<size_t>(ai)]) + "f, " + euler_fmt_float(dd.ctrl_hi[static_cast<size_t>(ai)]) + "f)";
+    return u;
+  };
+  auto coef = [&](float c0, const std::vector<std::pair<int, float>>& ck) {
+    std::string c = euler_fmt_float(c0) + "f";
+    for(auto& [ai, k] : ck) c += " + " + euler_fmt_float(k) + "f*" + ctrl(ai);
+    return c;
+  };
+  for(auto& d : dd.diags) ss << acc(std::to_string(d.dof), std::to_string(d.dof)) << " += " << h << " * (" << coef(0.0f, d.ck) << ");\n";
+  const int row = n + 2;  // tendon_row_floats(nv)
+  for(auto& t : dd.tens) {
+    ss << "{\n"
+       << "  float hc = " << h << " * (" << coef(t.c0, t.ck) << ");\n";
+    const std::string base = std::to_string(t.t * row + 2);
+    if(!t.dofs.empty()) {
+      for(int i : t.dofs) ss << "  float jt" << i << " = hc * ten_in[uint(" << base << "+" << i << ")*NBATCH+batch_idx];\n";
+      for(int i : t.dofs)
+        for(int j : t.dofs)
+          if(j <= i) ss << "  " << acc(std::to_string(i), std::to_string(j)) << " += jt" << i << " * ten_in[uint(" << base << "+" << j << ")*NBATCH+batch_idx];\n";
+    } else {
+      ss << "  float jt[" << n << "];\n"
+         << "  for (uint d = 0u; d < n; d++) jt[d] = ten_in[(uint(" << base << ") + d)*NBATCH+batch_idx];\n"
+         << "  for (uint i = 0u; i < n; i++) for (uint j = 0u; j <= i; j++) " << acc("i", "j") << " += hc * jt[i] * jt[j];\n";
+    }
+    ss << "}\n";
+  }
+}
+
+inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals, const std::vector<float>* damp_joint = nullptr, const ImplicitDense* dd = nullptr) {
   int n              = nv;
   std::string dt_str = euler_fmt_float(dt);
   std::ostringstream ss;
@@ -124,11 +192,21 @@ inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std
      << "float a[" << n << " * " << n << "];\n"
      << "for (uint i = 0u; i < n * n; i++) a[i] = qM[uint(i)*NBATCH+batch_idx];\n";
 
-  for(int i = 0; i < nv; i++) {
+  if(!damp_joint) for(int i = 0; i < nv; i++) {
     if(dof_damping_vals[static_cast<size_t>(i)] != 0.0f) {
       ss << "a[" << i * n + i << "] += " << dt_str << "f * " << euler_fmt_float(dof_damping_vals[static_cast<size_t>(i)]) << "f;\n";
     }
   }
+  // damping倍率をenv別にする場合(damp_joint!=null)は、dof_damping_valsのうち関節damping分(damp_joint)だけにdamp_scale[i*NBATCH+env]を掛ける(actuator速度項などの残りは倍率なし)。
+  if(damp_joint) {
+    for(int i = 0; i < nv; i++) {
+      float rest = dof_damping_vals[static_cast<size_t>(i)] - (*damp_joint)[static_cast<size_t>(i)];
+      if((*damp_joint)[static_cast<size_t>(i)] != 0.0f)
+        ss << "a[" << i * n + i << "] += " << dt_str << "f * " << euler_fmt_float((*damp_joint)[static_cast<size_t>(i)]) << "f * damp_scale[uint(" << i << ")*NBATCH+batch_idx];\n";
+      if(rest != 0.0f) ss << "a[" << i * n + i << "] += " << dt_str << "f * " << euler_fmt_float(rest) << "f;\n";
+    }
+  }
+  if(dd && !dd->empty()) emit_implicit_dense(ss, *dd, n, dt, [&](const std::string& i, const std::string& j) { return "a[(" + i + ")*" + std::to_string(n) + "u+(" + j + ")]"; });
   for(int i = 0; i < n; i++) ss << "a[" << i * n + i << "] += 1e-6f;\n";
 
   ss << "float rhs[" << n << "];\n"
@@ -163,7 +241,11 @@ inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std
      << "}\n";
 
   emit_euler_integrate(ss, n, nq, dt, simple_qa, simple_da, free_joints, ball_joints);
-  return mkx::fast::compute_kernel("mjmlx_euler", {"qM", "qfrc_smooth", "qfrc_constraint", "qvel_in", "qpos_in"}, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
+  std::vector<std::string> in_names = {"qM", "qfrc_smooth", "qfrc_constraint", "qvel_in", "qpos_in"};
+  if(damp_joint) in_names.push_back("damp_scale");
+  if(dd && dd->uses_ten()) in_names.push_back("ten_in");
+  if(dd && dd->uses_ctrl()) in_names.push_back("ctrl_in");
+  return mkx::fast::compute_kernel("mjmlx_euler", in_names, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
 }
 
 // solverが求めたqacc(SoA、成分*B+env)をそのまま積分する。質量行列のコレスキー分解をやり直さないので、nv=18で約390us -> 数十usになる。
@@ -179,6 +261,27 @@ inline mkx::fast::Kernel<> make_euler_from_qacc_kernel(int nv, int nq, float dt,
      << "for (uint i = 0u; i < n; i++) qacc[i] = qacc_in[i*NBATCH+batch_idx];\n";
   emit_euler_integrate(ss, nv, nq, dt, simple_qa, simple_da, free_joints, ball_joints);
   return mkx::fast::compute_kernel("mjmlx_euler_acc", {"qacc_in", "qvel_in", "qpos_in"}, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
+}
+
+// RK4用: qpos=integratePos(qpos0, vdir, h)、qvel=qvel0+h*adir。vdir=sum cv[j]*v_j(v_0=qvel0)、adir=sum ca[j]*a_j(各段の係数A/Bはコンパイル時定数)。
+// 入力はqpos_in,qvel_in(=qvel0),a0..a3,v1..v3(AoS、env*nv+i)。係数0の入力は読まない(呼び出し側はダミーを渡す)。重み付き和をこの1カーネルに畳んで、段間の小さなelementwise dispatchを無くす。
+inline mkx::fast::Kernel<> make_rk4_advance_kernel(int nv, int nq, float dt, const float cv[4], const float ca[4], const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints) {
+  std::ostringstream ss;
+  ss << "uint batch_idx = gl_GlobalInvocationID.x;\n"
+     << "const uint n = " << nv << "u;\n"
+     << "uint voff = batch_idx * n;\n"
+     << "uint qoff = batch_idx * " << nq << "u;\n"
+     << "float qacc[" << nv << "];\nfloat vdir_in[" << nv << "];\n"
+     << "for (uint i = 0u; i < n; i++) {\n  float a = 0.0f, v = 0.0f;\n";
+  const char* an[4] = {"a0_in", "a1_in", "a2_in", "a3_in"};
+  const char* vn[4] = {"qvel_in", "v1_in", "v2_in", "v3_in"};
+  for(int j = 0; j < 4; j++) {
+    if(ca[j] != 0.0f) ss << "  a += " << euler_fmt_float(ca[j]) << "f * " << an[j] << "[voff+i];\n";
+    if(cv[j] != 0.0f) ss << "  v += " << euler_fmt_float(cv[j]) << "f * " << vn[j] << "[voff+i];\n";
+  }
+  ss << "  qacc[i] = a;\n  vdir_in[i] = v;\n}\n";
+  emit_euler_integrate(ss, nv, nq, dt, simple_qa, simple_da, free_joints, ball_joints, true);
+  return mkx::fast::compute_kernel("mjmlx_rk4_advance", {"qpos_in", "qvel_in", "a0_in", "a1_in", "a2_in", "a3_in", "v1_in", "v2_in", "v3_in"}, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
 }
 
 } // namespace mjmlx::mkx_kernels

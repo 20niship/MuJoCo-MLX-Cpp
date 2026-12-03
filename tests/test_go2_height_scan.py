@@ -11,10 +11,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if len(sys.argv) > 1:
     sys.path.insert(0, sys.argv[1])
 sys.path[:0] = [os.path.join(HERE, "..", "scripts", "examples", "go2")]
+import mjmlx_go2_env as E  # noqa: E402
 import numpy as np
 import torch
-
-import mjmlx_go2_env as E  # noqa: E402
 from go2_terrain import CORRIDOR_WIDTH  # noqa: E402
 from mjmlx_sensors import grid_pattern  # noqa: E402
 

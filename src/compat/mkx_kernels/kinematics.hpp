@@ -1,7 +1,9 @@
 #pragma once
 // Vendored from 20niship/mlx-cross-platform tests/mujoco/kinematics.hpp at commit 3202339e12231f3a68f9ee67e0b6085a33c52286.
 
+#include <algorithm>
 #include <string>
+#include <vector>
 
 #include <mkx/ops/fast_kernel.hpp>
 
@@ -9,7 +11,9 @@
 
 namespace mjmlx::mkx_kernels {
 
-inline mkx::fast::Kernel<> make_kinematics_kernel(int nbody, int njnt, int nq, int ngeom) {
+// mocap_body: mocapid順のbody id(空=mocapなし: 生成GLSL・入力は従来と同一)。mocap bodyのxpos/xquatは入力"mocap"(env主AoS: [env][mocapid][pos3,quat4])から作る(MuJoCo mj_kinematicsと同じ)。
+// mocap bodyの位置はXMLから決まる静的な値なので、分岐ではなくbody区間ごとにループを分けて直列コードを挟む(コード生成)。
+inline mkx::fast::Kernel<> make_kinematics_kernel(int nbody, int njnt, int nq, int ngeom, const std::vector<int>& mocap_body = {}) {
   std::string header = R"GLSL(
 int mkx_I(float x) { return int(round(x)); }
 
@@ -76,7 +80,8 @@ float[9] mkx_q2mat(vec4 q) {
 bp[0]=body_pos[0]; bp[1]=body_pos[1]; bp[2]=body_pos[2];
 bq[0]=body_quat[0]; bq[1]=body_quat[1]; bq[2]=body_quat[2]; bq[3]=body_quat[3];
 
-for (uint b = 1u; b < NBCHAIN; b++) {
+)GLSL";
+  const std::string chain_body = R"GLSL(
     int pid = mkx_I(body_parentid[b]);
     vec3 lp = vec3(body_pos[b*3u], body_pos[b*3u+1u], body_pos[b*3u+2u]);
     vec4 pq = vec4(bq[uint(pid)*4u], bq[uint(pid)*4u+1u], bq[uint(pid)*4u+2u], bq[uint(pid)*4u+3u]);
@@ -141,7 +146,31 @@ for (uint b = 1u; b < NBCHAIN; b++) {
     }
     bp[b*3u]=pos.x; bp[b*3u+1u]=pos.y; bp[b*3u+2u]=pos.z;
     bq[b*4u]=quat.x; bq[b*4u+1u]=quat.y; bq[b*4u+2u]=quat.z; bq[b*4u+3u]=quat.w;
-}
+)GLSL";
+  if (mocap_body.empty()) {
+    src += "for (uint b = 1u; b < NBCHAIN; b++) {\n" + chain_body + "}\n";
+  } else {
+    src += "const uint NMOC = " + std::to_string(mocap_body.size()) + "u;\n";
+    int lo = 1;
+    auto emit_range = [&](int hi) {
+      if (hi > lo) src += "for (uint b = " + std::to_string(lo) + "u; b < " + std::to_string(hi) + "u; b++) {\n" + chain_body + "}\n";
+    };
+    std::vector<std::pair<int, int>> mb;  // (body id, mocapid)
+    for (size_t k = 0; k < mocap_body.size(); k++) mb.push_back({mocap_body[k], (int)k});
+    std::sort(mb.begin(), mb.end());
+    for (auto& [bid, k] : mb) {
+      emit_range(bid);
+      const std::string mo = "batch_idx*NMOC*7u+" + std::to_string(k * 7) + "u";
+      const std::string bs = std::to_string(bid);
+      src += "{ uint mo = " + mo + ";\n"
+             "  bp[" + bs + "*3]=mocap[mo]; bp[" + bs + "*3+1]=mocap[mo+1u]; bp[" + bs + "*3+2]=mocap[mo+2u];\n"
+             "  vec4 mq = mkx_qnorm(vec4(mocap[mo+3u],mocap[mo+4u],mocap[mo+5u],mocap[mo+6u]));\n"
+             "  bq[" + bs + "*4]=mq.x; bq[" + bs + "*4+1]=mq.y; bq[" + bs + "*4+2]=mq.z; bq[" + bs + "*4+3]=mq.w; }\n";
+      lo = bid + 1;
+    }
+    emit_range(nbody);
+  }
+  src += R"GLSL(
 
 )GLSL";
   static const int abl = getenv("MJMLX_ABL") ? atoi(getenv("MJMLX_ABL")) : 0;
@@ -183,7 +212,9 @@ for (uint g = 0u; g < NG; g++) {
 }
 )GLSL";
 
-  return mkx::fast::compute_kernel("mjmlx_kin", {"body_parentid", "body_pos", "body_quat", "body_ipos", "body_iquat", "body_jntadr", "body_jntnum", "jnt_type", "jnt_qposadr", "jnt_pos", "jnt_axis", "qpos0", "geom_bodyid", "geom_pos", "geom_quat", "qpos"},
+  std::vector<std::string> in_names = {"body_parentid", "body_pos", "body_quat", "body_ipos", "body_iquat", "body_jntadr", "body_jntnum", "jnt_type", "jnt_qposadr", "jnt_pos", "jnt_axis", "qpos0", "geom_bodyid", "geom_pos", "geom_quat", "qpos"};
+  if (!mocap_body.empty()) in_names.push_back("mocap");
+  return mkx::fast::compute_kernel("mjmlx_kin", in_names,
                                    {"xpos_out", "xquat_out", "xmat_out", "xipos_out", "ximat_out", "xanchor", "xaxis", "geom_xpos_out", "geom_xmat_out"}, src, header);
 }
 

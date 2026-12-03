@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Unified dual-backend implementation.
-// Dispatches to MuJoCo C (CPU) or MuJoCo-MLX (GPU GPU).
+// Dispatches to MuJoCo C (CPU) or the GPU engine (Vulkan).
 
 #include "mjmlx/mjb.h"
 #include "mjmlx/mjmlx.h"
@@ -38,14 +38,14 @@ struct MjbModel {
     MjbBackendType type;
     // CPU backend
     mjModel* mj = nullptr;
-    // MLX backend
-    MjmlxModel* mlx = nullptr;
+    // GPU backend
+    MjmlxModel* gpu = nullptr;
 
     mutable std::vector<float> fbuf;  // double->float conversion buffer
 
     ~MjbModel() {
         if (mj) mj_deleteModel(mj);
-        if (mlx) mjmlx_free_model(mlx);
+        if (gpu) mjmlx_free_model(gpu);
     }
 };
 
@@ -57,12 +57,12 @@ struct MjbData {
     mjData* mj = nullptr;
     mutable std::vector<float> fbuf;  // double->float conversion buffer
 
-    // MLX backend
-    MjmlxData* mlx = nullptr;
+    // GPU backend
+    MjmlxData* gpu = nullptr;
 
     ~MjbData() {
         if (mj) mj_deleteData(mj);
-        if (mlx) mjmlx_free_data(mlx);
+        if (gpu) mjmlx_free_data(gpu);
     }
 };
 
@@ -79,23 +79,23 @@ struct MjbBatchedSim {
     mutable std::vector<float> subtree_com_buf, cinert_buf, cvel_buf;
     mutable std::vector<float> qfrc_actuator_buf, cfrc_ext_buf;
 
-    // MLX backend
-    MjmlxBatchedSim* mlx_sim = nullptr;
+    // GPU backend
+    MjmlxBatchedSim* gpu_sim = nullptr;
 
     ~MjbBatchedSim() {
         for (auto* d : cpu_datas) if (d) mj_deleteData(d);
-        if (mlx_sim) mjmlx_batched_free(mlx_sim);
+        if (gpu_sim) mjmlx_batched_free(gpu_sim);
     }
 };
 
 // ── Internal helpers ────────────────────────────────────────────────────
 
 // Get the underlying C mjModel* regardless of backend.
-// MLX models keep a copy for name/field lookups.
+// GPU models keep a copy for name/field lookups.
 static const mjModel* get_mj_model(const MjbModel* model) {
     if (!model) return nullptr;
     if (model->type == MJB_BACKEND_CPU) return model->mj;
-    return static_cast<const mjModel*>(mjmlx_get_mj_model(model->mlx));
+    return static_cast<const mjModel*>(mjmlx_get_mj_model(model->gpu));
 }
 
 // Convert double array to float buffer, return pointer
@@ -146,8 +146,8 @@ MJB_API MjbModel* mjb_load_model(MjbBackend* b, const char* xml_path) {
                 return nullptr;
             }
         } else {
-            m->mlx = mjmlx_load_model(xml_path);
-            if (!m->mlx) { delete m; return nullptr; }
+            m->gpu = mjmlx_load_model(xml_path);
+            if (!m->gpu) { delete m; return nullptr; }
         }
     } catch (...) {
         delete m;
@@ -175,8 +175,8 @@ MJB_API MjbModel* mjb_load_model_from_string(MjbBackend* b, const char* xml_stri
                 return nullptr;
             }
         } else {
-            m->mlx = mjmlx_load_model_from_string(xml_string);
-            if (!m->mlx) { delete m; return nullptr; }
+            m->gpu = mjmlx_load_model_from_string(xml_string);
+            if (!m->gpu) { delete m; return nullptr; }
         }
     } catch (...) {
         delete m;
@@ -214,13 +214,13 @@ MJB_API MjbModelInfo mjb_model_info(const MjbModel* model) {
 MJB_API float mjb_model_opt_timestep(const MjbModel* model) {
     if (!model) return 0.0f;
     if (model->type == MJB_BACKEND_CPU) return (float)model->mj->opt.timestep;
-    return mjmlx_model_opt_timestep(model->mlx);
+    return mjmlx_model_opt_timestep(model->gpu);
 }
 
 MJB_API void mjb_model_set_opt_timestep(MjbModel* model, float dt) {
     if (!model) return;
     if (model->type == MJB_BACKEND_CPU) model->mj->opt.timestep = dt;
-    else mjmlx_model_set_opt_timestep(model->mlx, dt);
+    else mjmlx_model_set_opt_timestep(model->gpu, dt);
 }
 
 MJB_API float mjb_model_body_mass(const MjbModel* model, int body_id) {
@@ -229,13 +229,13 @@ MJB_API float mjb_model_body_mass(const MjbModel* model, int body_id) {
         if (body_id < 0 || body_id >= model->mj->nbody) return 0.0f;
         return (float)model->mj->body_mass[body_id];
     }
-    return mjmlx_model_body_mass(model->mlx, body_id);
+    return mjmlx_model_body_mass(model->gpu, body_id);
 }
 
 MJB_API int mjb_name2id(const MjbModel* model, int obj_type, const char* name) {
     if (!model || !name) return -1;
     if (model->type == MJB_BACKEND_CPU) return mj_name2id(model->mj, obj_type, name);
-    return mjmlx_name2id(model->mlx, obj_type, name);
+    return mjmlx_name2id(model->gpu, obj_type, name);
 }
 
 MJB_API const char* mjb_id2name(const MjbModel* model, int obj_type, int id) {
@@ -312,6 +312,11 @@ MJB_API const float* mjb_model_hfield_data(const MjbModel* model, int* n_out) {
     return m->hfield_data;
 }
 
+// 単体envのMLXパイプラインは削除済み。MLXバックエンドでは何もせずstderrに出す(extern "C"越しに例外は投げない)。
+static void mlx_single_env_removed(const char* fn) {
+    fprintf(stderr, "[mjb] %s: single-env MLX pipeline removed; use mjb_batched_* (batch of 1 is fine)\n", fn);
+}
+
 // ── Data lifecycle ──────────────────────────────────────────────────────
 
 MJB_API MjbData* mjb_make_data(MjbModel* model) {
@@ -324,8 +329,8 @@ MJB_API MjbData* mjb_make_data(MjbModel* model) {
             d->mj = mj_makeData(model->mj);
             if (!d->mj) { delete d; return nullptr; }
         } else {
-            d->mlx = mjmlx_make_data(model->mlx);
-            if (!d->mlx) { delete d; return nullptr; }
+            d->gpu = mjmlx_make_data(model->gpu);
+            if (!d->gpu) { delete d; return nullptr; }
         }
     } catch (...) {
         delete d;
@@ -343,7 +348,7 @@ MJB_API void mjb_reset_data(MjbModel* model, MjbData* data) {
     if (data->type == MJB_BACKEND_CPU) {
         mj_resetData(model->mj, data->mj);
     } else {
-        mjmlx_reset_data(model->mlx, data->mlx);
+        mjmlx_reset_data(model->gpu, data->gpu);
     }
 }
 
@@ -352,31 +357,31 @@ MJB_API void mjb_reset_data(MjbModel* model, MjbData* data) {
 MJB_API void mjb_step(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_step(model->mj, data->mj);
-    else mjmlx_step(model->mlx, data->mlx);
+    else mlx_single_env_removed("mjb_step");
 }
 
 MJB_API void mjb_forward(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_forward(model->mj, data->mj);
-    else mjmlx_forward(model->mlx, data->mlx);
+    else mlx_single_env_removed("mjb_forward");
 }
 
 MJB_API void mjb_step1(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_step1(model->mj, data->mj);
-    else mjmlx_step1(model->mlx, data->mlx);
+    else mlx_single_env_removed("mjb_step1");
 }
 
 MJB_API void mjb_step2(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_step2(model->mj, data->mj);
-    else mjmlx_step2(model->mlx, data->mlx);
+    else mlx_single_env_removed("mjb_step2");
 }
 
 MJB_API void mjb_kinematics(MjbModel* model, MjbData* data) {
     if (!model || !data) return;
     if (data->type == MJB_BACKEND_CPU) mj_kinematics(model->mj, data->mj);
-    else mjmlx_kinematics(model->mlx, data->mlx);
+    else mlx_single_env_removed("mjb_kinematics");
 }
 
 MJB_API void mjb_rne_post_constraint(MjbModel* model, MjbData* data) {
@@ -384,7 +389,7 @@ MJB_API void mjb_rne_post_constraint(MjbModel* model, MjbData* data) {
     if (data->type == MJB_BACKEND_CPU) {
         mj_rnePostConstraint(model->mj, data->mj);
     } else {
-        mjmlx_rne_post_constraint(model->mlx, data->mlx);
+        mlx_single_env_removed("mjb_rne_post_constraint");
     }
 }
 
@@ -395,7 +400,7 @@ MJB_API void mjb_set_qpos(MjbData* data, const float* qpos, int n) {
     if (data->type == MJB_BACKEND_CPU) {
         for (int i = 0; i < n; i++) data->mj->qpos[i] = qpos[i];
     } else {
-        mjmlx_set_qpos(data->mlx, qpos, n);
+        mjmlx_set_qpos(data->gpu, qpos, n);
     }
 }
 
@@ -404,7 +409,7 @@ MJB_API void mjb_set_qvel(MjbData* data, const float* qvel, int n) {
     if (data->type == MJB_BACKEND_CPU) {
         for (int i = 0; i < n; i++) data->mj->qvel[i] = qvel[i];
     } else {
-        mjmlx_set_qvel(data->mlx, qvel, n);
+        mjmlx_set_qvel(data->gpu, qvel, n);
     }
 }
 
@@ -413,7 +418,7 @@ MJB_API void mjb_set_ctrl(MjbData* data, const float* ctrl, int n) {
     if (data->type == MJB_BACKEND_CPU) {
         for (int i = 0; i < n; i++) data->mj->ctrl[i] = ctrl[i];
     } else {
-        mjmlx_set_ctrl(data->mlx, ctrl, n);
+        mjmlx_set_ctrl(data->gpu, ctrl, n);
     }
 }
 
@@ -421,84 +426,84 @@ MJB_API const float* mjb_get_qpos(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->qpos, data->model_ref->mj->nq, n_out, data->fbuf);
-    return mjmlx_get_qpos(data->mlx, n_out);
+    return mjmlx_get_qpos(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_qvel(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->qvel, data->model_ref->mj->nv, n_out, data->fbuf);
-    return mjmlx_get_qvel(data->mlx, n_out);
+    return mjmlx_get_qvel(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_ctrl(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->ctrl, data->model_ref->mj->nu, n_out, data->fbuf);
-    return mjmlx_get_ctrl(data->mlx, n_out);
+    return mjmlx_get_ctrl(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_xpos(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->xpos, data->model_ref->mj->nbody * 3, n_out, data->fbuf);
-    return mjmlx_get_xpos(data->mlx, n_out);
+    return mjmlx_get_xpos(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_xquat(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->xquat, data->model_ref->mj->nbody * 4, n_out, data->fbuf);
-    return mjmlx_get_xquat(data->mlx, n_out);
+    return mjmlx_get_xquat(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_xipos(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->xipos, data->model_ref->mj->nbody * 3, n_out, data->fbuf);
-    return mjmlx_get_xipos(data->mlx, n_out);
+    return mjmlx_get_xipos(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_cvel(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->cvel, data->model_ref->mj->nbody * 6, n_out, data->fbuf);
-    return mjmlx_get_cvel(data->mlx, n_out);
+    return mjmlx_get_cvel(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_qfrc_actuator(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->qfrc_actuator, data->model_ref->mj->nv, n_out, data->fbuf);
-    return mjmlx_get_qfrc_actuator(data->mlx, n_out);
+    return mjmlx_get_qfrc_actuator(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_subtree_com(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->subtree_com, data->model_ref->mj->nbody * 3, n_out, data->fbuf);
-    return mjmlx_get_subtree_com(data->mlx, n_out);
+    return mjmlx_get_subtree_com(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_cinert(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->cinert, data->model_ref->mj->nbody * 10, n_out, data->fbuf);
-    return mjmlx_get_cinert(data->mlx, n_out);
+    return mjmlx_get_cinert(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_cfrc_ext(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->cfrc_ext, data->model_ref->mj->nbody * 6, n_out, data->fbuf);
-    return mjmlx_get_cfrc_ext(data->mlx, n_out);
+    return mjmlx_get_cfrc_ext(data->gpu, n_out);
 }
 
 MJB_API const float* mjb_get_geom_xpos(const MjbData* data, int* n_out) {
     if (!data) { if (n_out) *n_out = 0; return nullptr; }
     if (data->type == MJB_BACKEND_CPU)
         return cpu_get(data->mj->geom_xpos, data->model_ref->mj->ngeom * 3, n_out, data->fbuf);
-    // MLX: fall back to C model's data (not computed by MLX)
+    // GPU: fall back to C model's data (not computed by the GPU engine)
     return nullptr;
 }
 
@@ -731,7 +736,7 @@ MJB_API void mjb_model_set_hfield_data(MjbModel* model, int offset,
     if (!model || !values || n <= 0 || offset < 0) return;
     mjModel* m = nullptr;
     if (model->type == MJB_BACKEND_CPU) m = model->mj;
-    else m = const_cast<mjModel*>(static_cast<const mjModel*>(mjmlx_get_mj_model(model->mlx)));
+    else m = const_cast<mjModel*>(static_cast<const mjModel*>(mjmlx_get_mj_model(model->gpu)));
     if (!m) return;
     int max_n = (int)m->nhfielddata - offset;
     if (max_n <= 0) return;
@@ -765,10 +770,10 @@ MJB_API MjbBatchedSim* mjb_batched_create(MjbModel* model, const MjbBatchedConfi
             mlx_config.use_gpu = 1;
             mlx_config.solver_iterations = config->solver_iterations;
 
-            sim->mlx_sim = mjmlx_batched_create(model->mlx, &mlx_config);
-            sim->gpu_active = (sim->mlx_sim != nullptr);
+            sim->gpu_sim = mjmlx_batched_create(model->gpu, &mlx_config);
+            sim->gpu_active = (sim->gpu_sim != nullptr);
 
-            if (!sim->mlx_sim) {
+            if (!sim->gpu_sim) {
                 fprintf(stderr, "mjb_batched_create: GPU batched sim failed, "
                         "falling back to CPU batched mode.\n");
                 sim->type = MJB_BACKEND_CPU;
@@ -838,7 +843,7 @@ MJB_API void mjb_batched_step(MjbBatchedSim* sim, const float* ctrl) {
         }
 #endif
     } else {
-        mjmlx_batched_step(sim->mlx_sim, ctrl);
+        mjmlx_batched_step(sim->gpu_sim, ctrl);
     }
 }
 
@@ -854,7 +859,7 @@ MJB_API void mjb_batched_reset(MjbBatchedSim* sim, const int* reset_mask) {
             }
         }
     } else {
-        mjmlx_batched_reset(sim->mlx_sim, reset_mask);
+        mjmlx_batched_reset(sim->gpu_sim, reset_mask);
     }
 }
 
@@ -888,7 +893,7 @@ MJB_API const float* mjb_batched_get_qpos(const MjbBatchedSim* sim, int* n_out) 
         const mjModel* m = get_mj_model(sim->model_ref);
         return CPU_BATCHED_GET(qpos, m->nq);
     }
-    return mjmlx_batched_get_qpos(sim->mlx_sim, n_out);
+    return mjmlx_batched_get_qpos(sim->gpu_sim, n_out);
 }
 
 MJB_API const float* mjb_batched_get_qvel(const MjbBatchedSim* sim, int* n_out) {
@@ -897,7 +902,7 @@ MJB_API const float* mjb_batched_get_qvel(const MjbBatchedSim* sim, int* n_out) 
         const mjModel* m = get_mj_model(sim->model_ref);
         return CPU_BATCHED_GET(qvel, m->nv);
     }
-    return mjmlx_batched_get_qvel(sim->mlx_sim, n_out);
+    return mjmlx_batched_get_qvel(sim->gpu_sim, n_out);
 }
 
 MJB_API const float* mjb_batched_get_xpos(const MjbBatchedSim* sim, int* n_out) {
@@ -906,7 +911,7 @@ MJB_API const float* mjb_batched_get_xpos(const MjbBatchedSim* sim, int* n_out) 
         const mjModel* m = get_mj_model(sim->model_ref);
         return CPU_BATCHED_GET(xpos, m->nbody * 3);
     }
-    return mjmlx_batched_get_xpos(sim->mlx_sim, n_out);
+    return mjmlx_batched_get_xpos(sim->gpu_sim, n_out);
 }
 
 MJB_API const float* mjb_batched_get_xquat(const MjbBatchedSim* sim, int* n_out) {
@@ -915,7 +920,7 @@ MJB_API const float* mjb_batched_get_xquat(const MjbBatchedSim* sim, int* n_out)
         const mjModel* m = get_mj_model(sim->model_ref);
         return CPU_BATCHED_GET(xquat, m->nbody * 4);
     }
-    return mjmlx_batched_get_xquat(sim->mlx_sim, n_out);
+    return mjmlx_batched_get_xquat(sim->gpu_sim, n_out);
 }
 
 MJB_API const float* mjb_batched_get_subtree_com(const MjbBatchedSim* sim, int* n_out) {
@@ -924,7 +929,7 @@ MJB_API const float* mjb_batched_get_subtree_com(const MjbBatchedSim* sim, int* 
         const mjModel* m = get_mj_model(sim->model_ref);
         return CPU_BATCHED_GET(subtree_com, m->nbody * 3);
     }
-    return mjmlx_batched_get_subtree_com(sim->mlx_sim, n_out);
+    return mjmlx_batched_get_subtree_com(sim->gpu_sim, n_out);
 }
 
 MJB_API const float* mjb_batched_get_cinert(const MjbBatchedSim* sim, int* n_out) {
@@ -933,7 +938,7 @@ MJB_API const float* mjb_batched_get_cinert(const MjbBatchedSim* sim, int* n_out
         const mjModel* m = get_mj_model(sim->model_ref);
         return CPU_BATCHED_GET(cinert, m->nbody * 10);
     }
-    return mjmlx_batched_get_cinert(sim->mlx_sim, n_out);
+    return mjmlx_batched_get_cinert(sim->gpu_sim, n_out);
 }
 
 MJB_API const float* mjb_batched_get_cvel(const MjbBatchedSim* sim, int* n_out) {
@@ -942,7 +947,7 @@ MJB_API const float* mjb_batched_get_cvel(const MjbBatchedSim* sim, int* n_out) 
         const mjModel* m = get_mj_model(sim->model_ref);
         return CPU_BATCHED_GET(cvel, m->nbody * 6);
     }
-    return mjmlx_batched_get_cvel(sim->mlx_sim, n_out);
+    return mjmlx_batched_get_cvel(sim->gpu_sim, n_out);
 }
 
 MJB_API const float* mjb_batched_get_qfrc_actuator(const MjbBatchedSim* sim, int* n_out) {
@@ -951,7 +956,7 @@ MJB_API const float* mjb_batched_get_qfrc_actuator(const MjbBatchedSim* sim, int
         const mjModel* m = get_mj_model(sim->model_ref);
         return CPU_BATCHED_GET(qfrc_actuator, m->nv);
     }
-    return mjmlx_batched_get_qfrc_actuator(sim->mlx_sim, n_out);
+    return mjmlx_batched_get_qfrc_actuator(sim->gpu_sim, n_out);
 }
 
 MJB_API const float* mjb_batched_get_cfrc_ext(const MjbBatchedSim* sim, int* n_out) {
@@ -960,7 +965,7 @@ MJB_API const float* mjb_batched_get_cfrc_ext(const MjbBatchedSim* sim, int* n_o
         const mjModel* m = get_mj_model(sim->model_ref);
         return CPU_BATCHED_GET(cfrc_ext, m->nbody * 6);
     }
-    return mjmlx_batched_get_cfrc_ext(sim->mlx_sim, n_out);
+    return mjmlx_batched_get_cfrc_ext(sim->gpu_sim, n_out);
 }
 
 #undef CPU_BATCHED_GET
@@ -973,7 +978,7 @@ MJB_API void mjb_batched_set_env_qpos(MjbBatchedSim* sim, int env_idx,
         mjData* d = sim->cpu_datas[env_idx];
         for (int i = 0; i < nq; i++) d->qpos[i] = (double)qpos[i];
     } else {
-        mjmlx_batched_set_env_qpos(sim->mlx_sim, env_idx, qpos, nq);
+        mjmlx_batched_set_env_qpos(sim->gpu_sim, env_idx, qpos, nq);
     }
 }
 
@@ -985,7 +990,7 @@ MJB_API void mjb_batched_set_env_qvel(MjbBatchedSim* sim, int env_idx,
         mjData* d = sim->cpu_datas[env_idx];
         for (int i = 0; i < nv; i++) d->qvel[i] = (double)qvel[i];
     } else {
-        mjmlx_batched_set_env_qvel(sim->mlx_sim, env_idx, qvel, nv);
+        mjmlx_batched_set_env_qvel(sim->gpu_sim, env_idx, qvel, nv);
     }
 }
 
@@ -1004,7 +1009,7 @@ MJB_API void mjb_batched_get_state(const MjbBatchedSim* sim, float* qpos_out, fl
         }
         return;
     }
-    mjmlx_batched_get_state(sim->mlx_sim, qpos_out, qvel_out, nq_out, nv_out);
+    mjmlx_batched_get_state(sim->gpu_sim, qpos_out, qvel_out, nq_out, nv_out);
 }
 
 MJB_API void mjb_batched_set_state(MjbBatchedSim* sim, const float* qpos, const float* qvel) {
@@ -1019,13 +1024,13 @@ MJB_API void mjb_batched_set_state(MjbBatchedSim* sim, const float* qpos, const 
         }
         return;
     }
-    mjmlx_batched_set_state(sim->mlx_sim, qpos, qvel);
+    mjmlx_batched_set_state(sim->gpu_sim, qpos, qvel);
 }
 
 MJB_API void mjb_batched_eval_state(const MjbBatchedSim* sim) {
     if (!sim) return;
-    if (sim->type != MJB_BACKEND_CPU && sim->mlx_sim)
-        mjmlx_batched_eval_state(sim->mlx_sim);
+    if (sim->type != MJB_BACKEND_CPU && sim->gpu_sim)
+        mjmlx_batched_eval_state(sim->gpu_sim);
     // CPU backend: state arrays are always materialized — no-op
 }
 
@@ -1033,9 +1038,7 @@ MJB_API void mjb_batched_eval_state(const MjbBatchedSim* sim) {
 
 MJB_API int mjb_grad_step(MjbModel* model, MjbData* data, float* grad_out) {
     if (!model || !data || !grad_out) return -1;
-    if (model->type == MJB_BACKEND_CPU) return -1;  // CPU doesn't support grad
-    mjmlx_grad_step(model->mlx, data->mlx, grad_out);
-    return 0;
+    return -1;  // 微分可能物理は未実装(CPU/MLXとも)
 }
 
 }  // extern "C"
