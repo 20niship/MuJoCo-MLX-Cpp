@@ -52,6 +52,12 @@ std::vector<Scn> scenarios() {
         {"plane_ellipsoid", world(fb("0 0 0.045", "0 0 0", ELL))},
         {"box_box_flat", two(fb("0 0 0", "0 0 0", BOX), fb("0.03 0.02 0.115", "0 0 25", BOX))},
         {"box_box_tilt", two(fb("0 0 0", "0 0 0", BOX), fb("0.03 0.02 0.12", "20 10 25", BOX))},
+        {"box_box_edge_face", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0.01 0.12", "0 45 0", BOX))},
+        {"box_box_edge_edge", two(fb("0 0 0", "0 0 0", BOX), fb("0.01 0.02 0.15", "45 0 0", "<geom type='box' size='0.1 0.08 0.06'/>"))},
+        {"box_box_cross_edges", two(fb("0 0 0", "0 0 0", BOX), fb("0.0 0.0 0.14", "45 35 10", BOX))},
+        {"box_box_side", two(fb("0 0 0", "0 0 0", BOX), fb("0.19 0.03 0.0", "5 0 12", BOX))},
+        {"box_box_margin", two(fb("0 0 0", "0 0 0", "<geom type='box' size='0.1 0.08 0.06' margin='0.02'/>"), fb("0.02 0.01 0.135", "0 0 30", BOX))},
+        {"box_box_offcenter", two(fb("0 0 0", "0 0 0", BOX), fb("0.17 0.05 0.11", "2 -3 15", BOX))},
         {"box_capsule", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.1", "0 90 0", CAP))},
         {"box_cylinder", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.15", "0 0 0", CYL))},
         {"cylinder_cylinder", two(fb("0 0 0", "0 0 0", CYL), fb("0.03 0 0.19", "0 0 0", CYL))},
@@ -66,9 +72,7 @@ const char* known_diff(const std::string& n) {
         {"capsule_capsule_parallel", "MuJoCo Cは部分重なりで端点を斜めに結ぶ癖があり、GPUは重なり区間の両端で最大2点"},
         {"capsule_capsule_antiparallel", "同上"},
         {"capsule_capsule_endtoend", "MuJoCo Cは同一接触を2個出す"},
-        
-        
-        {"box_box_flat", "凸-凸 多点化(別PR)"}, {"box_box_tilt", "凸-凸 多点化(別PR)"}, {"box_capsule", "凸-凸 多点化(別PR)"},
+        {"box_capsule", "capsule-box 多点化(別PR)"},
     };
     auto it = k.find(n);
     return it == k.end() ? nullptr : it->second;
@@ -105,8 +109,46 @@ int main(int argc, char** argv) {
                 CHECK(r.nc == r.ng, "contact count equals MuJoCo C");
                 CHECK(r.max_ndeg < 1.0, "contact normal (1->2) matches MuJoCo C");
                 CHECK(r.max_ddist < 1e-3, "contact dist matches MuJoCo C");
+                if (strncmp(s.name, "box_box", 7) == 0) CHECK(r.max_dpos < 1e-3, "box-box contact position matches MuJoCo C");
             }
         }
+        TEST_END();
+        mj_deleteData(d); mj_deleteModel(m); mj_deleteSpec(spec);
+    }
+
+    // box-box ランダム姿勢: 接触数・位置・法線・distがCと全サンプルで一致するか(MuJoCo mjc_BoxBox の移植の網羅確認)。
+    {
+        printf("[box_box_fuzz]\n");
+        std::string xml = two("<geom type='box' size='0.1 0.08 0.06' euler='10 20 30'/>", "<body><freejoint/><geom type='box' size='0.09 0.07 0.05'/></body>");
+        mjSpec* spec = mj_parseXMLString(xml.c_str(), nullptr, nullptr, 0);
+        mjModel* m = mj_compile(spec, nullptr);
+        mjData* d = mj_makeData(m);
+        srand(12345);
+        auto U = [](double a, double b) { return a + (b - a) * (rand() / (double)RAND_MAX); };
+        int nsamp = 0, ncontact = 0, nbad = 0; double wn = 0, wd = 0, wp = 0;
+        for (int it = 0; it < 400; it++) {
+            double q[4] = {U(-1, 1), U(-1, 1), U(-1, 1), U(-1, 1)};
+            double nq = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+            if (nq < 1e-3) continue;
+            double R = it % 2 ? 0.17 : 0.3;
+            d->qpos[0] = U(-R, R); d->qpos[1] = U(-R, R); d->qpos[2] = U(-R, R);
+            for (int i = 0; i < 4; i++) d->qpos[3 + i] = q[i] / nq;
+            mj_forward(m, d);
+            auto C = cc::c_contacts(m, d); auto G = cc::gpu_contacts(m, d);
+            if (C.empty() && G.empty()) continue;
+            nsamp++; ncontact += (int)C.size();
+            for (auto& r : cc::compare(C, G)) {
+                wn = std::max(wn, r.max_ndeg); wd = std::max(wd, r.max_ddist); wp = std::max(wp, r.max_dpos);
+                if (r.nc != r.ng) { nbad++; if (getenv("CC_VERBOSE")) printf("  it=%d nC=%d nG=%d\n", it, r.nc, r.ng); }
+            }
+        }
+        printf("  samples=%d C_contacts=%d count_mismatch=%d max_normal=%.3fdeg max_dist=%.2e max_pos=%.2e\n", nsamp, ncontact, nbad, wn, wd, wp);
+        TEST_BEGIN("box_box_fuzz");
+        CHECK(nsamp > 100, "enough overlapping samples");
+        CHECK(nbad <= nsamp / 100, "contact count matches MuJoCo C (<=1% mismatch from float32 boundary cases)");
+        CHECK(wn < 1.0, "normal matches MuJoCo C");
+        CHECK(wd < 1e-3, "dist matches MuJoCo C");
+        CHECK(wp < 2e-3, "position matches MuJoCo C");
         TEST_END();
         mj_deleteData(d); mj_deleteModel(m); mj_deleteSpec(spec);
     }

@@ -7,6 +7,8 @@
 
 #include <mkx/ops/fast_kernel.hpp>
 
+#include "collision_boxbox.hpp"
+
 // MuJoCo-MLX-Cpp make_collision_source逐語GLSL移植。元コードもplane-mesh/mesh-meshの2組み合わせしか実装しておらず他のgeom型ペアはhas_contact=falseのまま、本体は形状非依存の固定テンプレートなので次元(NG/NUM_PAIRS)だけホスト側展開にした。
 
 namespace mjmlx::mkx_kernels {
@@ -245,6 +247,11 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
     if ((a == 0 && (b == 3 || b == 5 || b == 6)) || (b == 0 && (a == 3 || a == 5 || a == 6))) has_plane_multi = true;
   }
   if (has_plane_multi) ss << "#define MJMLX_HAS_PLANE_MULTI\n";
+  // box-box の多点接触(MuJoCo mjc_BoxBox相当)。
+  bool has_boxbox = pair_data_host == nullptr;
+  for (int p = 0; pair_data_host && p < npairs; p++)
+    if (int(pair_data_host[p * 6 + 2]) == 6 && int(pair_data_host[p * 6 + 3]) == 6) has_boxbox = true;
+  if (has_boxbox) { header += boxbox_glsl(); ss << "#define MJMLX_HAS_BOXBOX\n"; }
 
   ss << R"GLSLBODY(
 #define MJMLX_EMIT(P, N, D) if (ncon < MAX_CON) { int ei_ = int(con_off) + ncon * STRIDE; contact_data[ei_+0]=(P).x; contact_data[ei_+1]=(P).y; contact_data[ei_+2]=(P).z; contact_data[ei_+3]=(N).x; contact_data[ei_+4]=(N).y; contact_data[ei_+5]=(N).z; contact_data[ei_+6]=(D); contact_data[ei_+7]=float(p); ncon++; }
@@ -451,6 +458,13 @@ for (int p = 0; p < NUM_PAIRS; p++) {
                     MJMLX_EMIT(cp, nn, sd);
                 }
             }
+        } else
+#endif
+#ifdef MJMLX_HAS_BOXBOX
+        if (t1 == 6 && t2 == 6) {
+            vec3 bn; vec3 bp[MJMLX_BB_MAXP]; float bd[MJMLX_BB_MAXP];
+            int nb = mjmlx_boxbox(pos1, R1, size1, pos2, R2, size2, pair_margin, bn, bp, bd);
+            for (int bk = 0; bk < nb; bk++) MJMLX_EMIT(bp[bk], bn, bd[bk]);
         } else
 #endif
         if (sphere_box) {
