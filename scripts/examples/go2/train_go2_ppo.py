@@ -33,6 +33,10 @@ def main() -> None:
         help="地形カリキュラム: 段差の高さが違う通路をenvごとに割り当て、エピソード終了時に歩いた距離でレベルを上下する(Isaac Labのterrain_levels_vel)。--flatと併用不可",
     )
     parser.add_argument("--num-levels", type=int, default=4, help="地形カリキュラムのレベル数(通路の本数。増やすと箱が増えて急に遅くなる)")
+    parser.add_argument(
+        "--actuator-model", default="ideal", choices=["ideal", "dc", "net"], help="ideal=XMLのpositionアクチュエータ(既定)、dc=DCMotor(速度-トルク飽和)、net=ActuatorNetMLP(--actuator-netが必要)"
+    )
+    parser.add_argument("--actuator-net", default=None, help="actuator_model=netで使うtorchscript(.pt)のパス")
     parser.add_argument("--cmd-vel-min", type=float, default=0.2, help="||cmd_vel||の下限[m/s or rad/s]")
     parser.add_argument("--cmd-vel-max", type=float, default=1.0, help="||cmd_vel||の上限[m/s or rad/s]")
     args = parser.parse_args()
@@ -55,6 +59,8 @@ def main() -> None:
         domain_rand=args.domain_rand,
         terrain_curriculum=args.terrain_curriculum,
         num_levels=args.num_levels,
+        actuator_model=args.actuator_model,
+        actuator_net=args.actuator_net,
     )
 
     train_cfg = make_train_cfg(args.seed, args.max_iterations)

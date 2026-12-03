@@ -66,9 +66,9 @@ Height scanner / LiDAR: `scripts/mjmlx_sensors.RayCaster` (Isaac Lab `RayCaster`
 
 | Robot | Status |
 |---|---|
-| Unitree Go2 | training env (`mjmlx_go2_env.py`), flat + stairs; optional terrain curriculum (`terrain_curriculum=True`: per-level stair lanes, Isaac `terrain_levels_vel` criterion, `go2_terrain_curriculum` test) |
+| Unitree Go2 | training env (`mjmlx_go2_env.py`), flat + stairs; `actuator_model="ideal"\|"dc"\|"net"` (`scripts/mjmlx_actuators.py`: Isaac Lab IdealPD/DCMotor/DelayedPD/ActuatorNetMLP equivalents, `ctest -R actuator`); optional terrain curriculum (`terrain_curriculum=True`, per-level stair lanes, Isaac `terrain_levels_vel` criterion, `go2_terrain_curriculum` test) |
 | Unitree G1 (menagerie, 29 DoF) | training env (`mjmlx_g1_env.py`, flat, Isaac Lab `Isaac-Velocity-Flat-G1-v0`); runs on the non-shared solver path (nv=35), about 4-5K env-steps/s |
-| Unitree H1 | CPU/GPU trajectory test only |
+| Unitree H1 (menagerie, 19 DoF) | training env (`mjmlx_h1_env.py`, flat, Isaac Lab `Isaac-Velocity-Flat-H1-v0` equivalent; smoke-tested, convergence not verified; `h1_env`) plus the CPU/GPU trajectory test |
 
 ## Other
 

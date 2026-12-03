@@ -17,6 +17,7 @@ sys.path[:0] = [_HERE, os.path.dirname(_HERE), os.path.dirname(os.path.dirname(_
 
 from common import _projected_gravity_t, _quat_rotate_inverse_t, _yaw_to_quat  # noqa: E402
 from go2_terrain import CORRIDOR_WIDTH, StairsCurriculumTerrain, StairsTerrain  # noqa: E402
+from mjmlx_actuators import ActuatorNetMLP, DCMotor  # noqa: E402
 from mjmlx_sensors import ContactSensor, Imu, SensorHub  # noqa: E402
 
 PHYSICS_DT = 0.005  # Isaac LabのGo2と同じdt(0.005s x decimation 4)。0.01以上ではPD(kp=50,armature=0.01)が陽的積分で不安定
@@ -33,6 +34,8 @@ CTRL_LOW = np.array([-0.9472, -1.4, -2.6227] * 4, dtype=np.float32)
 CTRL_HIGH = np.array([0.9472, 2.5, -0.84776] * 4, dtype=np.float32)
 FOOT_BODY_IDX = np.array([4, 7, 10, 13])  # FL,FR,RL,RR の calf(=foot)ボディ
 BASE_BODY_IDX = 1
+# actuator_model='dc'/'net'のパラメータ: PD係数はgo2_mjx.xmlのposition actuator(kp=50,kd=0.5)、トルク特性はIsaac LabのUnitreeActuatorCfg_Go2HV(saturation=effort=23.5Nm, 無負荷速度30rad/s)
+ACT_KP, ACT_KD, ACT_EFFORT, ACT_VEL_LIMIT = 50.0, 0.5, 23.5, 30.0
 DR_FRICTION, DR_BASE_MASS_ADD, DR_BASE_COM, DR_GAIN = (0.5, 1.25), (-1.0, 3.0), 0.05, (0.9, 1.1)  # --domain-rand時のランダム化範囲
 
 # reward weights (velocity_env_cfg.RewardsCfg + go2 rough_env_cfg の上書き)
@@ -94,7 +97,7 @@ def _go2_xml_path() -> str:
     )
 
 
-def build_terrain_model_xml(terrain: StairsTerrain, out_path: str) -> None:
+def build_terrain_model_xml(terrain: StairsTerrain, out_path: str, torque_mode: bool = False) -> None:
     src_path = os.path.abspath(_go2_xml_path())
     assets_dir = os.path.join(os.path.dirname(src_path), "assets")
     with open(src_path) as f:
@@ -113,6 +116,10 @@ def build_terrain_model_xml(terrain: StairsTerrain, out_path: str) -> None:
             xml = re.sub(r'integrator="[^"]*"', f'integrator="{INTEGRATOR}"', xml, count=1)
         else:
             xml = xml.replace("<option ", f'<option integrator="{INTEGRATOR}" ', 1)
+    if torque_mode:  # ctrlをそのまま関節トルクにする(force = 1*ctrl)。PDはmjmlx_actuators側で計算するのでXMLのkp/kdとctrlrangeを無効化。forcerangeは残る
+        assert 'gainprm="50 0 0" biasprm="0 -50 -0.5"' in xml
+        xml = xml.replace('gainprm="50 0 0" biasprm="0 -50 -0.5"', 'gainprm="1 0 0" biasprm="0 0 0"')
+        xml = re.sub(r'ctrlrange="[^"]*"', 'ctrlrange="-1000 1000"', xml)
     terrain_geoms = f'<body name="terrain">\n    {terrain.to_mjcf_bodies()}\n  </body>\n</worldbody>'
     xml = xml.replace("</worldbody>", terrain_geoms)
     with open(out_path, "w") as f:
@@ -261,12 +268,19 @@ class MjmlxGo2Env(VecEnv):
         terrain_curriculum: bool = False,
         num_levels: int = 4,
         curriculum_max_init_level: int | None = None,
+        actuator_model: str = "ideal",
+        actuator_net=None,
     ):
+        """actuator_model: "ideal"(既定)=XMLのpositionアクチュエータ(従来どおり)、"dc"=DCMotor(速度-トルク飽和)、"net"=ActuatorNetMLP(actuator_net必須: torch.nn.Module/torchscriptのパス/numpy呼び出し可能)。
+        dc/netはXMLをトルク入力にして、物理stepごとにmjmlx_actuatorsでトルクを計算する(decimation回のstep呼び出しになり、idealより遅い)。"""
+        assert actuator_model in ("ideal", "dc", "net"), actuator_model
+        if actuator_model == "net" and actuator_net is None:
+            raise ValueError("actuator_model='net'にはactuator_net(MLP)が必要")
         self._w = PRESETS[reward_preset]
         self._curr = terrain_curriculum
         # terrain_curriculum: 段差の高さが違う通路をnum_levels本並べ、envごとに通路(レベル)を割り当てる。レベルはエピソード終了時に歩いた距離で上下する(Isaac Labの`terrain_levels_vel`)
         self.terrain = StairsCurriculumTerrain(terrain_seed, num_levels) if terrain_curriculum else StairsTerrain(seed=terrain_seed, flat=flat_terrain)
-        build_terrain_model_xml(self.terrain, generated_xml_path)
+        build_terrain_model_xml(self.terrain, generated_xml_path, torque_mode=actuator_model != "ideal")
 
         # self_collision=False/max_condim>0は読み込み時にモデルへ適用する簡略化オプション(MJCFファイルは変更しない。精度への影響はREADME参照)
         self._model = vkmujoco.load_model(generated_xml_path, self_collision=self_collision, max_condim=max_condim)
@@ -293,6 +307,14 @@ class MjmlxGo2Env(VecEnv):
             self._pk_pin = torch.empty((num_envs, self._pack), dtype=torch.float32, pin_memory=torch.cuda.is_available())
             self._pk_np = self._pk_pin.numpy()
         self.num_actions = self.nu
+        self._act = None
+        if actuator_model == "dc":
+            self._act = DCMotor(num_envs, 12, ACT_KP, ACT_KD, ACT_EFFORT, ACT_VEL_LIMIT, ACT_EFFORT)
+        elif actuator_model == "net":
+            net = torch.jit.load(actuator_net, map_location="cpu") if isinstance(actuator_net, str) else actuator_net
+            if isinstance(net, torch.nn.Module):
+                net = (lambda m: lambda x: m(torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32))).detach().numpy())(net)
+            self._act = ActuatorNetMLP(num_envs, 12, net, effort_limit=ACT_EFFORT)
         self.max_episode_length = MAX_EPISODE_STEPS
         self.device = device  # 方策ネットワーク/PPOバッファの置き場。物理はmjmlx側で別途GPU実行
         self.cfg = {
@@ -423,6 +445,8 @@ class MjmlxGo2Env(VecEnv):
         qvel[idx, 6:18] = 0.0
 
         self._elapsed[idx] = 0
+        if self._act is not None:
+            self._act.reset(idx)
         idx_t = torch.from_numpy(idx).to(self.device)
         self._commands[idx_t] = torch.from_numpy(self._sample_commands(n)).to(self.device)
         self._last_action[idx_t] = 0.0
@@ -469,7 +493,14 @@ class MjmlxGo2Env(VecEnv):
         N, nq, nv = self.num_envs, self.nq, self.nv
         action = actions.detach().to(self.device, dtype=torch.float32)  # IsaacLab同様clipしない(関節目標のみ制御範囲へclip)
         ctrl, ctrl_sat = self._ctrl_fn(action)
-        self._sim.step(np.ascontiguousarray(ctrl.cpu().numpy()), DECIMATION)
+        if self._act is None:
+            self._sim.step(np.ascontiguousarray(ctrl.cpu().numpy()), DECIMATION)
+        else:  # dc/net: 目標関節角から物理stepごとにトルクを計算してトルク入力で1stepずつ進める
+            q_des = ctrl.cpu().numpy()
+            for _ in range(DECIMATION):
+                qp, qv = self._sim.state()
+                tau = self._act.compute(q_des, qp[:, 7:19], qv[:, 6:18])
+                self._sim.step(np.ascontiguousarray(tau, dtype=np.float32), 1)
         ov_base = ov_foot = ov_lin = ov_ang = ov_grav = None
         if self._pack is not None:
             self._sim.read_pack_into(self._pk_np)  # ピン留めバッファへ直接読む
