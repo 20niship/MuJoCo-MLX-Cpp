@@ -1,0 +1,21 @@
+<!-- 楕円錐(cone="elliptic")の動摩擦: 重力を傾けた(傾き約19度)平面の上で、mu=0.15 < tan(傾き)=0.35 の球の脚を4本持つ台が滑り落ちる(ピラミッド錐とは差が出る)。
+     脚は球(接触点が1つ)なので、箱-平面の接触点生成の差が入らずソルバの差だけを見られる。台の向きはz回りに回して、滑る方向が接触フレームの接線軸と一致しないようにする。 -->
+<mujoco model="elliptic_slope_slide">
+  <option gravity="3.0 1.5 -9.3" timestep="0.002" cone="elliptic" impratio="1"/>
+  <default>
+    <geom type="sphere" size="0.02" friction="0.15 0.005 0.0001"/>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="10 10 0.1" friction="0.15 0.005 0.0001"/>
+    <body name="table" pos="0 0 0.0195" euler="0 0 35">
+      <freejoint/>
+      <inertial pos="0 0 0.005" mass="1" diaginertia="0.01 0.01 0.01"/>
+      <geom pos=" 0.1  0.08 0"/><geom pos=" 0.1 -0.08 0"/><geom pos="-0.1  0.08 0"/><geom pos="-0.1 -0.08 0"/>
+    </body>
+    <body name="table2" pos="0.3 -0.6 0.0195" euler="0 0 -20">
+      <freejoint/>
+      <inertial pos="0 0 0.005" mass="0.5" diaginertia="0.004 0.004 0.004"/>
+      <geom pos=" 0.07  0.07 0"/><geom pos=" 0.07 -0.07 0"/><geom pos="-0.07  0.07 0"/><geom pos="-0.07 -0.07 0"/>
+    </body>
+  </worldbody>
+</mujoco>
