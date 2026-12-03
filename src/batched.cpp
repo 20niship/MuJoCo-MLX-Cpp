@@ -287,6 +287,31 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
         }
     }
 
+    // MUSCLE gain/bias: gainprm/biasprmの先頭3要素をAFFINEとして誤読しないよう0にし、muscle用の不変値をact_lim.muscleへ集める。
+    if (nu > 0 && m.actuator_gaintype.size() > 0 && m.actuator_lengthrange.size() > 0) {
+        mx::eval(m.actuator_gaintype, m.actuator_biastype, m.actuator_gainprm, m.actuator_biasprm, m.actuator_lengthrange, m.actuator_acc0, m.actuator_trntype, m.actuator_trnid, m.actuator_gear);
+        auto gt = m.actuator_gaintype.data<int>(); auto bt = m.actuator_biastype.data<int>();
+        auto gp = m.actuator_gainprm.data<float>(); auto bp = m.actuator_biasprm.data<float>();
+        auto lr = m.actuator_lengthrange.data<float>(); auto acc0 = m.actuator_acc0.data<float>();
+        int ncol = (int)m.actuator_gainprm.shape(1);
+        for (int ai = 0; ai < nu; ai++) {
+            const bool g = gt[ai] == (int)GainType::MUSCLE, b = bt[ai] == (int)BiasType::MUSCLE;
+            if (!g && !b) continue;
+            mkx_kernels::MuscleAct mu;
+            mu.ai = ai; mu.gain = g; mu.bias = b; mu.acc0 = acc0[ai];
+            mu.lengthrange[0] = lr[ai * 2]; mu.lengthrange[1] = lr[ai * 2 + 1];
+            const float* p = (g ? gp : bp) + ai * ncol;  // 9個の共通prm(range,force,scale,lmin,lmax,vmax,fpmax,fvmax)。gain/bias両方MUSCLEなら同値が前提
+            mu.range[0] = p[0]; mu.range[1] = p[1]; mu.force = p[2]; mu.scale = p[3]; mu.lmin = p[4]; mu.lmax = p[5]; mu.vmax = p[6]; mu.fpmax = p[7]; mu.fvmax = p[8];
+            if (g) { k.act_gain0[ai] = k.act_gain1[ai] = k.act_gain2[ai] = 0.0f; }
+            if (b) { k.act_bias0[ai] = k.act_bias1[ai] = k.act_bias2[ai] = 0.0f; }
+            const int trnt = m.actuator_trntype.data<int>()[ai];
+            mu.gear = k.act_gear[ai];
+            if (trnt == 3) mu.ten = m.actuator_trnid.data<int>()[ai * 2];
+            else { mu.qa = k.act_qposadr[ai]; mu.da = k.act_dofadr[ai]; }
+            k.act_lim.muscle.push_back(mu);
+        }
+    }
+
     std::vector<int> dof_jntid(nv, -1);
     for (int j = 0; j < njnt; j++) {
         int jt = jt_ptr[j], da = jda_ptr[j];
@@ -1662,11 +1687,11 @@ static void setup_activation(BatchedSim& sim, const Model& m) {
     bool any = false;
     for (int i = 0; i < m.nu; i++) {
         auto& a = acts[i];
-        a.dyntype = dyn[i]; a.adr = adr[i]; a.tau = prm[i * 10];
+        a.dyntype = dyn[i]; a.adr = adr[i]; a.tau = prm[i * 10]; a.tau_deact = prm[i * 10 + 1]; a.smoothing = prm[i * 10 + 2];
         a.ctrllimited = clamp_ctrl && clim[i]; a.actlimited = alim[i] != 0; a.actearly = early[i] != 0;
         a.ctrlrange[0] = crange[i * 2]; a.ctrlrange[1] = crange[i * 2 + 1];
         a.actrange[0] = arange[i * 2]; a.actrange[1] = arange[i * 2 + 1];
-        if (a.adr >= 0 && a.dyntype >= 1 && a.dyntype <= 3) any = true;
+        if (a.adr >= 0 && a.dyntype >= 1 && a.dyntype <= 4) any = true;
     }
     if (!any) return;
     const int B = sim.num_envs, nu = m.nu, na = m.na;
