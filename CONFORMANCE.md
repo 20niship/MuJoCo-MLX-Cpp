@@ -26,6 +26,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Feature | Status | Notes |
 |---|---|---|
 | Pyramidal friction, condim 3 / 4 / 6 | Yes | torsion and rolling rows |
+| Elliptic friction cone (`cone="elliptic"`) | Partial | batched GPU solver only, condim 1 / 3 (normal + 2 tangents; cost / force / Hessian with the 3 cone zones, Cholesky and CG/global-memory paths); `elliptic_cone_*` tests. A model with any condim 2 / 4 / 6 contact falls back to pyramidal cones with a warning. The scalar / vmap paths always use pyramidal cones |
 | margin / gap, solref/solimp, impratio, refsafe | Yes | |
 | contype/conaffinity, exclude, parent-child filtering | Yes | |
 | plane vs capsule / box / cylinder | Yes | analytic multi-point (MuJoCo `mjc_PlaneCapsule` 等相当: capsule 最大2 / box 最大4 / cylinder 最大3+端)。`test_contact_compare` で接触数・位置・法線・dist がCと一致 |
@@ -84,4 +85,4 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 
 ## Silent-failure checks
 
-`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4` with activation states (`na>0`), `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms that can collide with ellipsoid/cylinder/mesh). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
+`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4` with activation states (`na>0`), `cone=elliptic` with condim other than 1/3 (the GPU solver then falls back to pyramidal cones), hfield geoms that can collide with ellipsoid/cylinder/mesh). Treat any such warning as "results are not MuJoCo-equivalent for this feature".

@@ -1,0 +1,21 @@
+<!-- 楕円錐(cone="elliptic")で、摩擦の違う球を床に落とす(接触点が1つなので衝突側の差が入らない)。
+     b0-b3: 摩擦 0.1/0.4/0.8/1.5。b4: condim=1(摩擦なし)の床floor2とだけ当たる(condim 1と3が同じモデルに混在)。b5: ペアで非等方な摩擦(0.7, 0.2)を指定。 -->
+<mujoco model="elliptic_drop_balls">
+  <option gravity="0 0 -9.81" timestep="0.002" cone="elliptic" impratio="1.5"/>
+  <default>
+    <geom type="sphere" size="0.06" mass="0.3"/>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="10 10 0.1" friction="0.1 0.005 0.0001" contype="1" conaffinity="1"/>
+    <geom name="floor2" type="plane" size="10 10 0.1" condim="1" contype="2" conaffinity="2"/>
+    <body name="b0" pos="-1.0 0 0.2"><freejoint/><geom friction="0.1 0.005 0.0001"/></body>
+    <body name="b1" pos="-0.5 0 0.2"><freejoint/><geom friction="0.4 0.005 0.0001"/></body>
+    <body name="b2" pos=" 0.0 0 0.2"><freejoint/><geom friction="0.8 0.005 0.0001"/></body>
+    <body name="b3" pos=" 0.5 0 0.2"><freejoint/><geom friction="1.5 0.005 0.0001"/></body>
+    <body name="b4" pos=" 1.0 0 0.2"><freejoint/><geom condim="1" contype="2" conaffinity="2"/></body>
+    <body name="b5" pos=" 1.5 0 0.2"><freejoint/><geom name="g5"/></body>
+  </worldbody>
+  <contact>
+    <pair geom1="floor" geom2="g5" condim="3" friction="0.7 0.2 0.005 0.0001 0.0001"/>
+  </contact>
+</mujoco>

@@ -417,10 +417,23 @@ MJMLX_NO_VECTORIZE static mx::array build_collision_pair_data(const Model& m) {
 }
 
 // solverカーネルのscratchレイアウト(GLSL版はefc長の配列7本)以上でなければならない。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。
-static int solver_scratch_per_env(const Model& m) {
+static int solver_scratch_per_env(const Model& m, bool elliptic) {
     int nv = m.nv;
     const int MAX_EFC = mkx_kernels::solver_max_efc_for(nv);
-    return mkx_kernels::solver_scratch_floats(nv, MAX_EFC);
+    return mkx_kernels::solver_scratch_floats(nv, MAX_EFC, elliptic);
+}
+
+// 楕円錐(cone="elliptic")としてGPUソルバで解くか。対応はcondim 1/3のペアのみ(法線+接線2の錐)。condim 2/4/6のペアがあるモデルは警告してモデル全体をピラミッド錐で解く。
+static bool solver_use_elliptic(const Model& m) {
+    if (m.opt.cone != ConeType::ELLIPTIC) return false;
+    m.init_cache();
+    for (const auto& cp : m.cache.collision_pairs) {
+        if (cp.condim != 1 && cp.condim != 3) {
+            fprintf(stderr, "[mjmlx WARNING] cone=elliptic is supported by the batched GPU solver only for condim 1/3 (found condim=%d); falling back to the pyramidal cone for the whole model.\n", (int)cp.condim);
+            return false;
+        }
+    }
+    return true;
 }
 
 // Build solver pair properties buffer (18 floats per pair)
@@ -1013,6 +1026,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             ctx->solver_cw = build_solver_cw_specs(m, cwt);
             if (!cwt.empty()) { ctx->solver_cw_tab = mx::array(cwt.data(), {(int)cwt.size()}, mx::float32); mx::eval(ctx->solver_cw_tab); }
         }
+        const bool use_elliptic = solver_use_elliptic(m);
         int raw_si = (solver_iters_override > 0) ? solver_iters_override : std::max(m.opt.iterations, 1);
         // モデル既定のiterations(CPU厳密Cholesky向けに100等)はGPUのCGソルバでは過大なので3で頭打ちにする。呼び出し側がsolver_iterationsで明示した値は尊重する(接触が複数重なると3回では収束せず速度が発散する場合がある)。
         // SDF接触は1ペアで多数点(sdf_initpoints)になり剛性も高いため、3回ではNewtonが収束せず発散/脱落する(SDFギアは5回以上で一致)。
@@ -1020,17 +1034,19 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         int cgi = getenv("MJMLX_CGITERS") ? atoi(getenv("MJMLX_CGITERS")) : 30;  // CPUとの差を小さくするため十分に回す(CG_TOLで早期終了する)
         // frictionloss拘束(区分二次で飽和する)は有効/無効の切り替わりを反復で辿るため、3回では静止付近で1e-2級のずれが残る(8回で1e-4)。速度優先ならconfigのsolver_iterationsで下げられる。
         if (ctx->solver_nfl > 0 || ctx->solver_ntfl > 0) si = std::max(si, std::min(raw_si, 8));
-        ctx->solver_scratch_size = solver_scratch_per_env(m);
-        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, mkx_kernels::solver_max_efc_for(m.nv))) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
+        // 楕円錐は摩擦の側面/頂点/底面の切り替わりを反復で辿る(非共有メモリ版のCG近似Newtonでは3回だと静止摩擦が1e-2級ずれ、6回で厳密に一致する)。
+        if (use_elliptic && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 8));
+        ctx->solver_scratch_size = solver_scratch_per_env(m, use_elliptic);
+        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, mkx_kernels::solver_max_efc_for(m.nv), use_elliptic)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
         ctx->solver_pair_props = build_solver_pair_props(m);
         ctx->solver_body_dof_masks = build_body_dof_masks(m);
         ctx->solver_body_rootid = build_body_rootid(m);
         mx::eval(ctx->solver_pair_props, ctx->solver_body_dof_masks, ctx->solver_body_rootid);
 
-        bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL);
+        bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL) || (m.opt.cone == ConeType::ELLIPTIC && !use_elliptic);  // 楕円錐非対応のモデルはピラミッド錐にフォールバック
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
         ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV)
                                            : mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);

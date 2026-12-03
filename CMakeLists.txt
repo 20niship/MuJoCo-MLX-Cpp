@@ -266,6 +266,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_elliptic_cone tests/test_elliptic_cone.cpp)
+    target_link_libraries(test_elliptic_cone PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_elliptic_cone PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_equality_gpu tests/test_equality_gpu.cpp)
     target_link_libraries(test_equality_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_equality_gpu PRIVATE
@@ -500,6 +507,22 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME contact_overflow_warn COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml warn)
     set_tests_properties(contact_overflow contact_overflow_legacy contact_overflow_warn PROPERTIES LABELS "correctness")
     set_tests_properties(ball_limit PROPERTIES LABELS "correctness")
+
+    # 楕円錐(cone="elliptic")のGPUバッチソルバ vs MuJoCo C(楕円錐)。ピラミッド錐のCPUとは区別できる(--min-effect)こと、ピラミッド錐のGPU-CPU誤差(接触生成側の差)より悪化しないことも見る。
+    # slideの--tol-vが緩いのは、4脚の台が滑りながら起こす接触の微小振動で、位置が合っていても瞬間の角速度がずれるため。contact_stressは50球の山で既知の乖離が大きいので発散しないことと基準より悪化しないことだけを見る。
+    add_test(NAME elliptic_cone_slope_ball COMMAND test_elliptic_cone ${_M}/elliptic_slope_ball.xml --steps 400 --tol-q 3e-2 --tol-v 0.15 --min-effect 5e-3)
+    add_test(NAME elliptic_cone_slope_stick COMMAND test_elliptic_cone ${_M}/elliptic_slope_stick.xml --steps 400 --tol-q 1e-3 --tol-v 1e-3 --min-effect 3e-3 --static-max 2e-2)
+    add_test(NAME elliptic_cone_slope_slide COMMAND test_elliptic_cone ${_M}/elliptic_slope_slide.xml --steps 400 --tol-q 1e-2 --tol-v 1.0 --min-effect 0.05)
+    add_test(NAME elliptic_cone_drop_balls COMMAND test_elliptic_cone ${_M}/elliptic_drop_balls.xml --steps 400 --tol-q 5e-2 --tol-v 0.2)
+    add_test(NAME elliptic_cone_contact_stress COMMAND test_elliptic_cone ${_M}/contact_stress.xml --force-elliptic --steps 170 --tol-q 0.5 --tol-v 6 --rel 2.0)
+    # 非共有メモリ(solver_use_shared=false、CG+逐次直線探索)とCG(共有メモリ)の経路。
+    add_test(NAME elliptic_cone_slope_stick_global COMMAND test_elliptic_cone ${_M}/elliptic_slope_stick.xml --steps 400 --tol-q 1e-3 --tol-v 1e-3 --min-effect 3e-3 --static-max 2e-2)
+    add_test(NAME elliptic_cone_slope_slide_global COMMAND test_elliptic_cone ${_M}/elliptic_slope_slide.xml --steps 400 --tol-q 1e-2 --tol-v 1.0 --min-effect 0.05)
+    add_test(NAME elliptic_cone_slope_stick_cg COMMAND test_elliptic_cone ${_M}/elliptic_slope_stick.xml --steps 400 --tol-q 1e-3 --tol-v 1e-3 --min-effect 3e-3 --static-max 2e-2)
+    set_tests_properties(elliptic_cone_slope_stick_global elliptic_cone_slope_slide_global PROPERTIES ENVIRONMENT "MJMLX_SOLVER_SHARED=0")
+    set_tests_properties(elliptic_cone_slope_stick_cg PROPERTIES ENVIRONMENT "MJMLX_SOLVER_CG=1")
+    set_tests_properties(elliptic_cone_slope_ball elliptic_cone_slope_stick elliptic_cone_slope_slide elliptic_cone_drop_balls elliptic_cone_contact_stress
+                         elliptic_cone_slope_stick_global elliptic_cone_slope_slide_global elliptic_cone_slope_stick_cg PROPERTIES LABELS "correctness")
 
     # actuatorのactivation動力学(FILTER/FILTEREXACT/INTEGRATOR+actrange)のGPUバッチ vs MuJoCo C(mj_step)。
     # RK4(mj_RungeKutta相当): 接触なし(hinge/slide, free/ball)と接触あり(球と床)をmj_step(RK4)と比較
