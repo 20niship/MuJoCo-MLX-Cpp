@@ -1,0 +1,18 @@
+<mujoco>
+  <!-- RK4: 二重振り子(hinge x2)+スライダ。接触なし。大きめのtimestepでEulerとの差が出る -->
+  <option integrator="RK4" timestep="0.02"/>
+  <worldbody>
+    <body name="cart" pos="0 0 0">
+      <joint name="slide" type="slide" axis="1 0 0" damping="0.05"/>
+      <geom type="box" size="0.1 0.1 0.05" mass="2" contype="0" conaffinity="0"/>
+      <body name="l1" pos="0 0 0">
+        <joint name="h1" type="hinge" axis="0 1 0" damping="0.01"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.03" mass="1" contype="0" conaffinity="0"/>
+        <body name="l2" pos="0 0 -0.5">
+          <joint name="h2" type="hinge" axis="0 1 0"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.03" mass="1" contype="0" conaffinity="0"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
