@@ -642,6 +642,7 @@ struct BatchedStepContext {
     std::optional<KernelFn> euler_acc_kernel;  // solverのqaccをそのまま積分する軽量版(コレスキーをやり直さない)
     std::optional<KernelFn> forward_kernel;
     bool uses_devmem_euler = false;
+    bool euler_uses_ten = false, euler_uses_ctrl = false;  // implicit/implicitfastでtendon経由のD(ten_out)/gain2(ctrl)をEulerカーネルに渡す(無ければ従来の5入力)
     bool uses_gpu_forward = false;
 
     mx::array body_parentid = mx::zeros({1}, mx::int32);
@@ -782,47 +783,88 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     const bool euler_damp_off = (m.opt.integrator == IntegratorType::EULER) && (m.opt.disableflags & DisableBit::EULERDAMP);
     if (euler_damp_off) std::fill(damp_vals.begin(), damp_vals.end(), 0.0f);
 
-    // mujoco本家のimplicit/implicitfast(mj_implicitSkip https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_forward.c#L1799 がactuatorVelDeriv https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_derivative.c#L2503 でd(qfrc_actuator)/d(qvel)を陰的に畳み込む)相当をdof_dampingと同じ機構に便乗させて再現(本カーネルはintegrator設定無視でexplicitのままだったためUR5eのimplicitfast前提PDゲインが発散していた)。
-    if (integ_implicit && m.nu > 0 && m.actuator_biastype.size() > 0) {
-        mx::eval(m.actuator_biastype, m.actuator_biasprm, m.actuator_gaintype, m.actuator_gainprm,
-                 m.actuator_trntype, m.actuator_trnid, m.actuator_gear);
-        auto biastype_ptr = m.actuator_biastype.data<int32_t>();
-        auto biasprm_ptr = m.actuator_biasprm.data<float>();
-        auto gaintype_ptr = m.actuator_gaintype.data<int32_t>();
-        auto gainprm_ptr = m.actuator_gainprm.data<float>();
-        auto atrntype_ptr = m.actuator_trntype.data<int32_t>();
-        auto atrnid_ptr = m.actuator_trnid.data<int32_t>();
-        auto agear_ptr = m.actuator_gear.data<float>();
-        int bias_ncol = (int)m.actuator_biasprm.shape(1);
-        int gain_ncol = (int)m.actuator_gainprm.shape(1);
-        int gear_ncol = (int)m.actuator_gear.shape(1);
-        for (int ai = 0; ai < m.nu; ai++) {
-            int trnt = atrntype_ptr[ai];
-            if (trnt != 0 && trnt != 1) continue;  // JOINT/JOINTINPARENT以外(TENDON/SITE)は対象外
-            int ji = atrnid_ptr[ai * 2];
-            if (ji < 0 || ji >= m.njnt) continue;
-            float bias_vel = (biastype_ptr[ai] == 1) ? biasprm_ptr[ai * bias_ncol + 2] : 0.0f;  // 1=AFFINE
-            float gain_vel = (gaintype_ptr[ai] == 1) ? gainprm_ptr[ai * gain_ncol + 2] : 0.0f;   // 1=AFFINE
-            if (gain_vel != 0.0f) continue;  // gain2利用時はctrl依存になり定数補正では表現不可、未対応のまま安全側にスキップ
-            if (bias_vel == 0.0f) continue;
-            float gear = agear_ptr[ai * gear_ncol];
-            int da = da_ptr[ji];
-            damp_vals[da] += -bias_vel * gear * gear;
+    // mujoco本家のimplicit/implicitfast(mj_implicitSkip https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_forward.c#L1799)は (M - h*D) qacc = qfrc_smooth + qfrc_constraint を解く。
+    // D = d(qfrc_smooth)/d(qvel) = -diag(dof_damping) - sum_t damping_t J_t J_t^T + sum_a (bias_vel_a + gain_vel_a*ctrl_a) m_a m_a^T (m_a = gear*J_tendon または gear*e_dof。mjd_passive_vel / mjd_actuator_vel)。
+    // 対角分(関節damping、JOINT transmissionのbias_vel)はdof_dampingと同じ機構に畳み込む(従来のGLSLと同一)。tendon経由の分とgain2(ctrl依存)の分はImplicitDense(dense D)で実行時に足す。
+    // 未対応: Coriolis微分(mjd_rne_vel。implicitのみ。implicitfastはMuJoCoも省略)、SITE/SLIDERCRANK transmission、muscle gain、fluid受動力、forcerange飽和時の微分0化。
+    auto idd = std::make_shared<mkx_kernels::ImplicitDense>();
+    if (integ_implicit) {
+        idd->nu = m.nu;
+        idd->nten = m.ntendon;
+        idd->ctrl_limited.assign(std::max(m.nu, 1), 0);
+        idd->ctrl_lo.assign(std::max(m.nu, 1), 0.0f);
+        idd->ctrl_hi.assign(std::max(m.nu, 1), 0.0f);
+        std::vector<mkx_kernels::ImplicitDense::Ten> tens(m.ntendon);
+        std::vector<char> ten_used(m.ntendon, 0);
+        if (m.ntendon > 0) {
+            auto th = build_tendon_host(m);
+            for (int t = 0; t < m.ntendon; t++) {
+                tens[t].t = t;
+                tens[t].c0 = th.damping[t];
+                if (th.damping[t] != 0.0f) ten_used[t] = 1;
+                const int adr = th.adr[t], num = th.num[t];
+                if (th.wtype[adr] == mkx_kernels::TW_JOINT)  // 固定tendon: Jの非零はwrapしている関節のdofだけ
+                    for (int j = 0; j < num; j++) tens[t].dofs.push_back(th.jnt_dofadr[th.wobj[adr + j]]);
+            }
         }
+        if (m.nu > 0 && m.actuator_biastype.size() > 0) {
+            mx::eval(m.actuator_biastype, m.actuator_biasprm, m.actuator_gaintype, m.actuator_gainprm,
+                     m.actuator_trntype, m.actuator_trnid, m.actuator_gear, m.actuator_ctrllimited, m.actuator_ctrlrange);
+            auto biastype_ptr = m.actuator_biastype.data<int32_t>();
+            auto biasprm_ptr = m.actuator_biasprm.data<float>();
+            auto gaintype_ptr = m.actuator_gaintype.data<int32_t>();
+            auto gainprm_ptr = m.actuator_gainprm.data<float>();
+            auto atrntype_ptr = m.actuator_trntype.data<int32_t>();
+            auto atrnid_ptr = m.actuator_trnid.data<int32_t>();
+            auto agear_ptr = m.actuator_gear.data<float>();
+            auto clim_ptr = m.actuator_ctrllimited.data<int32_t>();
+            auto crange_ptr = m.actuator_ctrlrange.data<float>();
+            int bias_ncol = (int)m.actuator_biasprm.shape(1);
+            int gain_ncol = (int)m.actuator_gainprm.shape(1);
+            int gear_ncol = (int)m.actuator_gear.shape(1);
+            for (int ai = 0; ai < m.nu; ai++) {
+                int trnt = atrntype_ptr[ai];
+                if (trnt != 0 && trnt != 1 && trnt != 3) continue;  // JOINT/JOINTINPARENT/TENDON以外(SITE等)は対象外
+                int tid = atrnid_ptr[ai * 2];
+                if (trnt == 3 ? (tid < 0 || tid >= m.ntendon) : (tid < 0 || tid >= m.njnt)) continue;
+                float bias_vel = (biastype_ptr[ai] == 1) ? biasprm_ptr[ai * bias_ncol + 2] : 0.0f;  // 1=AFFINE
+                float gain_vel = (gaintype_ptr[ai] == 1) ? gainprm_ptr[ai * gain_ncol + 2] : 0.0f;   // 1=AFFINE
+                if (bias_vel == 0.0f && gain_vel == 0.0f) continue;
+                float gear = agear_ptr[ai * gear_ncol];
+                float g2 = gear * gear;
+                if (gain_vel != 0.0f) {  // ctrlでクランプした値を使う(mjd_actuator_velと同じ)
+                    idd->ctrl_limited[ai] = clim_ptr[ai] != 0;
+                    idd->ctrl_lo[ai] = crange_ptr[ai * 2]; idd->ctrl_hi[ai] = crange_ptr[ai * 2 + 1];
+                }
+                if (trnt == 3) {
+                    tens[tid].c0 += -bias_vel * g2;
+                    if (gain_vel != 0.0f) tens[tid].ck.push_back({ai, -gain_vel * g2});
+                    ten_used[tid] = 1;
+                } else {
+                    int da = da_ptr[tid];
+                    damp_vals[da] += -bias_vel * g2;
+                    if (gain_vel != 0.0f) idd->diags.push_back({da, {{ai, -gain_vel * g2}}});
+                }
+            }
+        }
+        for (int t = 0; t < m.ntendon; t++) if (ten_used[t] && (tens[t].c0 != 0.0f || !tens[t].ck.empty())) idd->tens.push_back(tens[t]);
     }
+
+    ctx->euler_uses_ten = idd->uses_ten();
+    ctx->euler_uses_ctrl = idd->uses_ctrl();
 
     // Build Euler kernel — two tiers:
     //   nv ≤ 80:   thread-local kernel (fastest, everything in registers/stack)
     //   nv ≤ 2048: device-memory kernel (L in global GPU memory, vectors thread-local)
     int euler_stack = 2 * m.nv * m.nv + 4 * m.nv + m.nq;
     if (euler_stack * 4 <= 24000 && m.nv <= 80) {
-        ctx->euler_kernel = mkx_kernels::make_euler_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals);
+        ctx->euler_kernel = mkx_kernels::make_euler_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, idd->empty() ? nullptr : idd.get());
         // 陰的なdamping/actuator速度項が無ければEulerの加速度は M^-1(qfrc_smooth+qfrc_constraint) でsolverのqaccと同じ。solverは収束許容まで解いているので再計算を省く
-        bool no_implicit = std::all_of(damp_vals.begin(), damp_vals.end(), [](float v) { return v == 0.0f; });
+        bool no_implicit = idd->empty() && std::all_of(damp_vals.begin(), damp_vals.end(), [](float v) { return v == 0.0f; });
         if (no_implicit && mkx_kernels::solver_use_shared(m.nv) && !getenv("MJMLX_EULER_EXACT"))
             ctx->euler_acc_kernel = mkx_kernels::make_euler_from_qacc_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj);
     } else if (m.nv <= EULER_DEVMEM_MAX_NV) {
-        ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals);
+        ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, idd->empty() ? nullptr : idd.get());
         ctx->uses_devmem_euler = true;
     }
 
@@ -1125,6 +1167,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             mx::array qM_flat = mx::zeros({1});
             mx::array qfrc_smooth_flat = mx::zeros({1});
             mx::array qfrc_constraint_flat = mx::zeros({1});
+            mx::array ten_flat = mx::zeros({1});  // forwardのten_out(implicitのtendon経由Dに使う)
             mx::array solver_qacc = mx::zeros({1});
             bool have_solver_qacc = false;
             mx::array cfrc_ext_flat = mx::zeros({1});  // 接触が無い経路でだけ下でB*nb*6のゼロ配列にする(毎substep 1.4MBのホストでのゼロ埋めは約250us)
@@ -1174,6 +1217,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
 
                 qM_flat = fwd[0];
                 qfrc_smooth_flat = fwd[1];
+                if (has_ten) ten_flat = fwd[8];
                 // forwardの出力はSoA(成分*B+env)。solver/eulerはSoAのまま読み、state出力は転置してAoSに戻す。
                 auto fwd_aos = [&](int idx, int per, mx::Shape shp) { return mx::reshape(mx::transpose(mx::reshape(fwd[idx], {per, B})), shp); };
                 subtree_com_out = fwd_aos(2, nb * 3, {B, nb, 3});
@@ -1286,6 +1330,8 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 mx::astype(mx::flatten(qvel_batch), mx::float32),
                 mx::astype(mx::flatten(qpos_batch), mx::float32)
             };
+            if (ctx->euler_uses_ten) euler_inputs.push_back(ten_flat);
+            if (ctx->euler_uses_ctrl) euler_inputs.push_back(mx::astype(mx::flatten(ctrl_batch), mx::float32));
             std::vector<mx::array> euler;
             auto grid = std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1};
             auto tgroup = std::array<uint32_t, 3>{env_threadgroup(B), 1, 1};
