@@ -259,6 +259,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_implicit_gpu tests/test_implicit_gpu.cpp)
+    target_link_libraries(test_implicit_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_implicit_gpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_equality_gpu tests/test_equality_gpu.cpp)
     target_link_libraries(test_equality_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_equality_gpu PRIVATE
@@ -378,6 +385,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_rk4_batched tests/test_rk4_batched.cpp)
+    target_link_libraries(test_rk4_batched PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_rk4_batched PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_actuator_limits tests/test_actuator_limits.cpp)
     target_link_libraries(test_actuator_limits PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_actuator_limits PRIVATE
@@ -468,6 +482,11 @@ if(MJMLX_BUILD_TESTS)
     set_tests_properties(ball_limit PROPERTIES LABELS "correctness")
 
     # actuatorのactivation動力学(FILTER/FILTEREXACT/INTEGRATOR+actrange)のGPUバッチ vs MuJoCo C(mj_step)。
+    # RK4(mj_RungeKutta相当): 接触なし(hinge/slide, free/ball)と接触あり(球と床)をmj_step(RK4)と比較
+    add_test(NAME rk4_double_pendulum COMMAND test_rk4_batched ${_M}/rk4_double_pendulum.xml 100 2e-3 5)
+    add_test(NAME rk4_free_ball COMMAND test_rk4_batched ${_M}/rk4_free_ball.xml 200 1e-3 5)
+    add_test(NAME rk4_sphere_floor COMMAND test_rk4_batched ${_M}/rk4_sphere_floor.xml 200 1e-4 5 0)
+    set_tests_properties(rk4_double_pendulum rk4_free_ball rk4_sphere_floor PROPERTIES LABELS "correctness")
     add_test(NAME actuator_activation COMMAND test_actuator_activation ${_M}/actuator_activation.xml ${_M}/stiff_springs.xml)
     set_tests_properties(actuator_activation PROPERTIES LABELS "correctness")
 
@@ -489,6 +508,13 @@ if(MJMLX_BUILD_TESTS)
     # cfrc_ext(摩擦力・ねじり/転がりトルク込み)のGPU vs MuJoCo C。--min-effect: 従来(法線力のみ)との差が十分あること。
     add_test(NAME cfrc_ext_wrench_gpu COMMAND test_cfrc_wrench_gpu ${_M}/cfrc_ext_friction.xml --min-effect 0.05)
     set_tests_properties(cfrc_ext_wrench_gpu PROPERTIES LABELS "correctness")
+
+    # implicitfastの陰的D(M - h*D): 関節PD / tendon駆動actuator(固定+空間) / tendon damper / gain2(ctrl依存)のGPUバッチ vs MuJoCo C(mj_step)。Euler CPUとも違うこと。
+    add_test(NAME implicit_joint_pd COMMAND test_implicit_gpu ${_M}/implicit_joint_pd.xml)
+    add_test(NAME implicit_tendon_actuator COMMAND test_implicit_gpu ${_M}/implicit_tendon_actuator.xml)
+    add_test(NAME implicit_tendon_damper COMMAND test_implicit_gpu ${_M}/implicit_tendon_damper.xml)
+    add_test(NAME implicit_gain2 COMMAND test_implicit_gpu ${_M}/implicit_gain2.xml)
+    set_tests_properties(implicit_joint_pd implicit_tendon_actuator implicit_tendon_damper implicit_gain2 PROPERTIES LABELS "correctness")
 
     # mocap body(weld/connectのターゲットを毎step動かす)と keyframe リセット(env別のkey)のGPUバッチ vs MuJoCo C。
     add_test(NAME mocap_keyframe COMMAND test_mocap_keyframe ${_M}/mocap_keyframe.xml --steps 400)
