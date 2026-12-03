@@ -52,6 +52,8 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 
 IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint and ball pos/vel, actuator pos/vel, subtreecom: 19 types, `test_sensors`, G1's built-in MJCF sensors in `model_sensors_g1`. Not supported: force, torque, touch, rangefinder, camera sensors.
 
+Height scanner / LiDAR: `scripts/mjmlx_sensors.RayCaster` (Isaac Lab `RayCaster` equivalent on `sim.raycast`; grid / lidar patterns, yaw/base/world alignment, `max_distance`), `ray_caster` test vs `mj_ray`.
+
 ## Robots in the RL environments
 
 | Robot | Status |
