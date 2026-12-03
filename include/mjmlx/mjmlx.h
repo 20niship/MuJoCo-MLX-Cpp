@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// MuJoCo-MLX public C API.
+// MuJoCo-MLX-Cpp public C API (GPU engine).
 //
-// GPU-accelerated MuJoCo physics via Apple MLX.
-// Provides single-env and batched (compile+vmap) simulation,
+// GPU-accelerated (Vulkan) batched MuJoCo physics.
+// Batched simulation (the single-env pipeline was removed)
 // and differentiable physics.
 //
 // All handles are opaque. Data exchange uses float* pointers
-// into MLX unified memory (zero-copy on Apple Silicon).
+// into GPU array storage (host-visible memory).
 
 #ifndef MJMLX_H
 #define MJMLX_H
@@ -135,7 +135,7 @@ MJMLX_API void mjmlx_set_qvel(MjmlxData* data, const float* qvel, int n);
 MJMLX_API void mjmlx_set_ctrl(MjmlxData* data, const float* ctrl, int n);
 
 // Get state pointers (zero-copy unified memory on Apple Silicon).
-// These point into MLX array storage -- valid until next step/forward.
+// These point into GPU array storage -- valid until next step/forward.
 MJMLX_API const float* mjmlx_get_qpos(const MjmlxData* data, int* n_out);
 MJMLX_API const float* mjmlx_get_qvel(const MjmlxData* data, int* n_out);
 MJMLX_API const float* mjmlx_get_ctrl(const MjmlxData* data, int* n_out);
@@ -203,7 +203,7 @@ MJMLX_API void mjmlx_batched_get_state(
 MJMLX_API void mjmlx_batched_set_state(
     MjmlxBatchedSim* sim, const float* qpos, const float* qvel);
 
-// Get batched state pointers (zero-copy into MLX unified memory).
+// Get batched state pointers (host-visible GPU array storage).
 // Returns float[num_envs * dim] for each quantity.
 MJMLX_API const float* mjmlx_batched_get_qpos(const MjmlxBatchedSim* sim, int* n_out);
 MJMLX_API const float* mjmlx_batched_get_qvel(const MjmlxBatchedSim* sim, int* n_out);

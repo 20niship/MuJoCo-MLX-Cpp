@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Model I/O: load MuJoCo C models and convert to MLX arrays.
+// Model I/O: load MuJoCo C models and convert to GPU arrays.
 // Port of Python mjmlx._src.io (put_model, make_data, put_data).
 
 #include "internal.h"
