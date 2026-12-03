@@ -184,6 +184,7 @@ struct Model {
     mx::array actuator_forcerange = mx::array({});
     mx::array actuator_actadr = mx::array({});      // (nu,) int: first activation address (-1 = stateless)
     mx::array actuator_actnum = mx::array({});      // (nu,) int: number of activation variables
+    mx::array actuator_actearly = mx::array({});    // (nu,) byte: force uses the next activation (actearly)
     mx::array actuator_actlimited = mx::array({});  // (nu,) byte: has activation limits
     mx::array actuator_actrange = mx::array({});    // (nu, 2) float: activation limits
 
@@ -671,7 +672,7 @@ std::pair<mx::array, mx::array> jac(const Model& m, const Data& d,
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
                   std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr,
-                  std::shared_ptr<EnvRand> env_rand = nullptr);
+                  std::shared_ptr<EnvRand> env_rand = nullptr, bool cfrc_wrench = false);
 
 // ── Vmap-compatible functions (pure MLX graph, no eval/data) ──
 

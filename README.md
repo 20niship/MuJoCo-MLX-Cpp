@@ -23,7 +23,7 @@ GPU-batched MuJoCo physics and camera rendering on Vulkan, for reinforcement lea
 - **RL**: Unitree Go2 environment with Isaac Lab-style observations/rewards, trained with [rsl_rl](https://github.com/leggedrobotics/rsl_rl) PPO.
 - **Libraries**: `libmjmlx` (GPU physics, C API `mjmlx.h`) and `libmjb` (dual-backend C API `mjb.h`: MuJoCo C on CPU or the GPU engine). Python via nanobind.
 
-The tensor backend is [`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan) (MKX, an MLX-style array library on Vulkan compute), vendored as a git submodule. The Metal backend was removed; Vulkan is the only GPU backend. (The `MJB_BACKEND_MLX` enum and `mlx` names in the API are historical and mean "the GPU engine".)
+The tensor backend is [`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan) (MKX, an MLX-style array library on Vulkan compute), vendored as a git submodule. The Metal backend was removed; Vulkan is the only GPU backend. (The `MJB_BACKEND_GPU` enum and `mlx` names in the API are historical and mean "the GPU engine".)
 
 ## Why this library
 
@@ -236,7 +236,7 @@ Tests run the GPU engine and MuJoCo C side by side and compare trajectories: `te
 ```c
 #include <mjmlx/mjb.h>
 
-MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_MLX);   // the GPU engine; MJB_BACKEND_CPU = MuJoCo C (double, threads)
+MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_GPU);   // the GPU engine; MJB_BACKEND_CPU = MuJoCo C (double, threads)
 MjbModel* model = mjb_load_model(gpu, "humanoid.xml");
 MjbBatchedConfig cfg = { .num_envs = 8192 };
 MjbBatchedSim* sim = mjb_batched_create(model, &cfg);

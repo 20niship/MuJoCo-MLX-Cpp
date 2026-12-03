@@ -677,6 +677,8 @@ struct BatchedStepContext {
     std::optional<KernelFn> collision_kernel;
     bool uses_gpu_collision = false;
     mx::array coll_pair_data = mx::zeros({1});
+    mx::array coll_hf_data = mx::zeros({1});  // hfield標高(hfieldがあるモデルだけ衝突カーネルに渡す)
+    bool coll_has_hfield = false;
     mx::array coll_mesh_verts = mx::zeros({1});
     mx::array coll_sdf_info = mx::zeros({1});
     mx::array coll_sdf_grid = mx::zeros({1});
@@ -690,6 +692,7 @@ struct BatchedStepContext {
     std::optional<KernelFn> solver_kernel;
     std::optional<KernelFn> cfrc_ext_kernel;
     bool uses_gpu_solver = false;
+    bool cfrc_wrench = false;  // cfrc_extに摩擦力とトルクを含める(solverが接触ごとの6Dを書く)
     mx::array solver_pair_props = mx::zeros({1});
     mx::array solver_body_dof_masks = mx::zeros({1});
     mx::array solver_body_rootid = mx::zeros({1});
@@ -703,7 +706,7 @@ struct BatchedStepContext {
     int nbody = 0, njnt = 0, nq = 0, nv = 0, nu = 0, ngeom = 0;
 };
 
-static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr) {
+static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr, bool cfrc_wrench = false) {
     auto ctx = std::make_shared<BatchedStepContext>();
     ctx->er = er;
     ctx->nbody = m.nbody;
@@ -867,10 +870,30 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         mx::eval(ctx->coll_mesh_verts, ctx->coll_mesh_vertadr,
                  ctx->coll_mesh_vertnum, ctx->coll_geom_dataid, ctx->coll_geom_size);
 
+        // hfieldを含むペアのうち sphere/capsule/box のものだけ専用経路で処理する(他は接触なし。validate_modelが警告)。hfieldが無ければnullptrのまま。
+        mkx_kernels::HfieldHost hf_host;
+        for (const auto& cp : m.cache.collision_pairs) if (cp.type1 == 1 || cp.type2 == 1) ctx->coll_has_hfield = true;
+        if (ctx->coll_has_hfield) {
+            mx::eval(m.hfield_nrow, m.hfield_ncol, m.hfield_adr, m.hfield_size, m.hfield_data, m.geom_dataid);
+            const int* hn = m.hfield_nrow.data<int>(); const int* hc = m.hfield_ncol.data<int>(); const int* ha = m.hfield_adr.data<int>();
+            const float* hs = m.hfield_size.data<float>();
+            hf_host.nrow.assign(hn, hn + m.nhfield); hf_host.ncol.assign(hc, hc + m.nhfield); hf_host.adr.assign(ha, ha + m.nhfield);
+            hf_host.size.assign(hs, hs + 4 * m.nhfield);
+            const int* gdi = m.geom_dataid.data<int>();
+            for (int p = 0; p < (int)m.cache.collision_pairs.size(); p++) {
+                const auto& cp = m.cache.collision_pairs[p];
+                if (cp.type1 == 1 && (cp.type2 == 2 || cp.type2 == 3 || cp.type2 == 6))
+                    hf_host.pairs.push_back({cp.g1, cp.g2, cp.type2, p, gdi[cp.g1], cp.margin});
+            }
+            ctx->coll_hf_data = mx::astype(mx::flatten(m.hfield_data), mx::float32);
+            mx::eval(ctx->coll_hf_data);
+        }
+
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] collision: ngeom=%d pairs=%d\n", m.ngeom, (int)m.cache.collision_pairs.size());
         ctx->collision_kernel = mkx_kernels::make_collision_kernel(
             m.ngeom, (int)m.cache.collision_pairs.size(), MAX_CONTACTS_PER_ENV,
-            m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>());
+            m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>(),
+            ctx->coll_has_hfield ? &hf_host : nullptr);
         ctx->uses_gpu_collision = true;
     }
 
@@ -916,8 +939,10 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL);
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw);  // ABL_*: 計測用(物理が変わる)
-        ctx->cfrc_ext_kernel = mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench);  // ABL_*: 計測用(物理が変わる)
+        ctx->cfrc_wrench = cfrc_wrench;
+        ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV)
+                                           : mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
         ctx->uses_gpu_solver = true;
     }
 
@@ -956,9 +981,9 @@ static std::vector<mx::array> mkx_vmap_batch0(
 
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override, const void* owner,
-                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand) {
+                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, bool cfrc_wrench) {
     m.init_cache();
-    auto ctx = build_context(m, solver_iterations_override, env_rand);
+    auto ctx = build_context(m, solver_iterations_override, env_rand, cfrc_wrench);
     if (env_rand && !ctx->uses_gpu_forward) throw std::runtime_error("domain_rand needs the GPU forward kernel (the model must have collision pairs)");
     int B = num_envs;
 
@@ -1167,12 +1192,14 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                     int con_buf_sz = B * MAX_CONTACTS_PER_ENV * CONTACT_STRIDE;
                     std::vector<mx::array> coll;
                     {
-                        auto coll_raw = (*ctx->collision_kernel)(
-                            mx::fast::kernel_inputs({geom_xpos_flat, geom_xmat_flat,
+                        std::vector<mx::array> coll_in = {geom_xpos_flat, geom_xmat_flat,
                              ctx->coll_mesh_verts, ctx->coll_pair_data,
                              ctx->coll_mesh_vertadr, ctx->coll_mesh_vertnum,
                              ctx->coll_geom_dataid, ctx->coll_geom_size,
-                             ctx->coll_sdf_info, ctx->coll_sdf_grid}),
+                             ctx->coll_sdf_info, ctx->coll_sdf_grid};
+                        if (ctx->coll_has_hfield) coll_in.push_back(ctx->coll_hf_data);
+                        auto coll_raw = (*ctx->collision_kernel)(
+                            mx::fast::kernel_inputs(coll_in),
                             mx::fast::kernel_shapes({{con_buf_sz}, {B}}),
                             std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
                         );
@@ -1200,7 +1227,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             if (ctx->er) solver_in.push_back(ctx->er->fric_a);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
-                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV}, {B * nv}}),
+                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}}),
                                 std::array<uint32_t, 3>{static_cast<uint32_t>(B * nv), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(nv), 1, 1}
                             );
                             // shapeは毎step固定のため永続化(issue #14)。
@@ -1214,8 +1241,10 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         }
                         qfrc_constraint_flat = solver[0];
                         prof_stage("solver", solver);
+                        std::vector<mx::array> cfrc_in = {coll[0], coll[1], solver[2], ctx->solver_pair_props};
+                        if (ctx->cfrc_wrench) { cfrc_in.push_back(mx::flatten(subtree_com_out)); cfrc_in.push_back(ctx->solver_body_rootid); }
                         auto cfrc_raw = (*ctx->cfrc_ext_kernel)(
-                            mx::fast::kernel_inputs({coll[0], coll[1], solver[2], ctx->solver_pair_props}),
+                            mx::fast::kernel_inputs(cfrc_in),
                             mx::fast::kernel_shapes({{B * nb * 6}}),
                             std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "CFRC", 64u), 1, 1});
                         MX_MARK_PERSISTENT(cfrc_raw[0], owner);
@@ -1431,12 +1460,13 @@ void EnvRand::upload() {
 // FILTER/FILTEREXACT/INTEGRATORのactuatorがあればactivationカーネルを作ってsim.act/act_stepを設定する。無ければ何もしない(追加コスト0)。
 static void setup_activation(BatchedSim& sim, const Model& m) {
     if (m.nu == 0 || m.na == 0 || m.actuator_dyntype.size() == 0 || m.actuator_actadr.size() == 0) return;
-    mx::eval(m.actuator_dyntype, m.actuator_dynprm, m.actuator_actadr, m.actuator_actlimited, m.actuator_actrange, m.actuator_ctrllimited, m.actuator_ctrlrange);
+    mx::eval(m.actuator_dyntype, m.actuator_dynprm, m.actuator_actadr, m.actuator_actlimited, m.actuator_actearly, m.actuator_actrange, m.actuator_ctrllimited, m.actuator_ctrlrange);
     const int* dyn = m.actuator_dyntype.data<int>();
     const float* prm = m.actuator_dynprm.data<float>();
     const int* adr = m.actuator_actadr.data<int>();
     const int* alim = m.actuator_actlimited.data<int>();
     const float* arange = m.actuator_actrange.data<float>();
+    const int* early = m.actuator_actearly.data<int>();
     const int* clim = m.actuator_ctrllimited.data<int>();
     const float* crange = m.actuator_ctrlrange.data<float>();
     const bool clamp_ctrl = !(m.opt.disableflags & DisableBit::CLAMPCTRL);
@@ -1445,7 +1475,7 @@ static void setup_activation(BatchedSim& sim, const Model& m) {
     for (int i = 0; i < m.nu; i++) {
         auto& a = acts[i];
         a.dyntype = dyn[i]; a.adr = adr[i]; a.tau = prm[i * 10];
-        a.ctrllimited = clamp_ctrl && clim[i]; a.actlimited = alim[i] != 0;
+        a.ctrllimited = clamp_ctrl && clim[i]; a.actlimited = alim[i] != 0; a.actearly = early[i] != 0;
         a.ctrlrange[0] = crange[i * 2]; a.ctrlrange[1] = crange[i * 2 + 1];
         a.actrange[0] = arange[i * 2]; a.actrange[1] = arange[i * 2 + 1];
         if (a.adr >= 0 && a.dyntype >= 1 && a.dyntype <= 3) any = true;
@@ -1556,7 +1586,7 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 handle->sim.env_rand = er;
             }
             handle->sim.compiled_step = mjmlx::make_batched_step(
-                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand);
+                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, config->cfrc_wrench != 0);
             handle->mj_model = model->mj_model;
             handle->sim.sensor = mjmlx::make_sensor_ctx(model->mj_model, B);
             mjmlx::setup_activation(handle->sim, model->model);
