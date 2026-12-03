@@ -10,6 +10,8 @@
 
 #include <mkx/ops/fast_kernel.hpp>
 
+#include "rand_flags.hpp"
+
 // MuJoCo-MLX-Cpp
 // make_solver_source逐語GLSL移植。MetalのthreadgroupメモリはGLSLのshared変数、threadgroup_barrier(mem_device[|mem_threadgroup])はbarrier()+memoryBarrierBuffer()[+memoryBarrierShared()]に対応させ、use_pyramidal/refsafeはモデル設定で生成テキスト自体が変わるため元のC++条件分岐構造をそのまま踏襲した。
 
@@ -134,7 +136,7 @@ inline int solver_h_floats(int nv) { return std::max(nv * nv, 3 * nv); }
 // elliptic=true(楕円錐)は錐のHessian(3*max_efc)と錐パラメータ(3*max_efc)の領域を末尾に足す。
 inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false) { return solver_h_floats(nv) + max_efc * nv + 7 * max_efc + 5 * nv + 3 * nv * nv + (elliptic ? 6 * max_efc : 0); }
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false) {
   using namespace detail_solver;
   const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : 1e-6f;
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : 1e-10f;  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効
@@ -279,7 +281,7 @@ shared float tg_pAp;
 
   ss << "uint bid = gl_WorkGroupID.x;\n"
      << "uint NBATCH = gl_NumWorkGroups.x;\n"
-     << (rand ? "#define FSC (fric_scale[bid])\n" : "#define FSC 1.0f\n")  // env別の摩擦スケール(rand=true時のみバッファを読む)
+     << ((rand & DR_BASE) ? "#define FSC (fric_scale[bid])\n" : "#define FSC 1.0f\n")  // env別の摩擦スケール(rand=true時のみバッファを読む)
      << "uint tid = gl_LocalInvocationID.x;\n"
      << "const int NV = " << nv << ";\n"
      << "const int NB = " << nb << ";\n"
@@ -662,6 +664,12 @@ for (int ci = int(tid); ci < tg_ncp; ci += NV) {
     float si0 = pair_props[pp+11], si1 = pair_props[pp+12];
     float si2 = pair_props[pp+13], si3 = pair_props[pp+14], si4 = pair_props[pp+15];
     float invw_t = pair_props[pp+16];
+)GLSL";
+  // env別の接触solref/solimp(全pair共通の上書き。con_sr[env*7+k]=solref(2),solimp(5))とinvweightの質量スケール近似(body_invweight0 ∝ 1/mass_scale)。無効な項目はGLSLに現れない。
+  if(rand & DR_CONTACT) ss << "    solref0 = con_sr[bid*7u+0u]; solref1_v = con_sr[bid*7u+1u];\n"
+                          << "    si0 = con_sr[bid*7u+2u]; si1 = con_sr[bid*7u+3u]; si2 = con_sr[bid*7u+4u]; si3 = con_sr[bid*7u+5u]; si4 = con_sr[bid*7u+6u];\n";
+  if(rand & DR_INVWEIGHT) ss << "    invw_t = body_iw[body1]/mass_scale[uint(body1)*NBATCH+bid] + body_iw[body2]/mass_scale[uint(body2)*NBATCH+bid];\n";
+  ss << R"GLSL(
 
     bool contact_active = (c_dist < pair_margin_v);
     float pos = c_dist - pair_margin_v;  // pair_props[3]=includemargin(margin-gap)
@@ -1232,7 +1240,9 @@ if (tid == 0u) {
   if(ntlim + ntfl + nteq > 0) { in_names.push_back("ten_in"); in_names.push_back("tlim_tab"); in_names.push_back("tfric_tab"); }
   if(!cw.empty()) { in_names.push_back("cw_tab"); in_names.push_back("bxpos_in"); in_names.push_back("bxmat_in"); in_names.push_back("bxquat_in"); }
   if(eq_toggle) in_names.push_back("eq_act_in");
-  if(rand) in_names.push_back("fric_scale");
+  if(rand & DR_BASE) in_names.push_back("fric_scale");
+  if(rand & DR_CONTACT) in_names.push_back("con_sr");
+  if(rand & DR_INVWEIGHT) { in_names.push_back("body_iw"); in_names.push_back("mass_scale"); }
   return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, ss.str(), header);
 }
 

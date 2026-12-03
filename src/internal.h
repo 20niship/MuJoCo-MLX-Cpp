@@ -575,7 +575,12 @@ struct SensorCtx;  // sensor.cpp。モデルにsensorがあるときだけ確保
 
 // env別の物理ランダム化(MjmlxBatchedConfig::domain_rand=1の時だけ作る)。ホスト側はenv主(AoS)、GPU側はカーネルが読むSoA(成分*B+env)。
 struct EnvRand {
-    int B = 0, nb = 0, nu = 0;
+    int flags = 0;  // MJMLX_DR_*。有効な項目のバッファだけ作ってカーネルに渡す
+    int B = 0, nb = 0, nu = 0, nv = 0;
+    // 拡張項目(dofごとの倍率はdamping/armature/stiffness、重力、接触のsolref(2)+solimp(5))。ホストはenv主、GPUはdof/重力がSoA、接触はenv主(solverがworkgroup=envで読む)。
+    std::vector<float> dscale, ascale, kscale, grav, csr;
+    mx::array dscale_a = mx::array({}), ascale_a = mx::array({}), kscale_a = mx::array({}), grav_a = mx::array({}), csr_a = mx::array({});
+    mx::array body_iw = mx::array({});  // DR_INVWEIGHT: 名目のbody_invweight0(並進)
     // 自由関節ボール等の二乗空気抵抗: F=-k|v|v を自由関節の並進DOFへ掛ける。drag(B,nfree)は[N s^2/m^2]で既定0(抵抗なし)。free_dofは各自由関節の先頭DOF。
     int nfree = 0;
     std::vector<int> free_dof;
