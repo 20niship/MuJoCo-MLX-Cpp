@@ -50,7 +50,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 
 ## Sensors (batched only)
 
-IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint and ball pos/vel, actuator pos/vel, subtreecom, touch, rangefinder, camprojection: 22 types, `test_sensors`, G1's built-in MJCF sensors in `model_sensors_g1`. Not supported: force, torque, other camera sensors.
+IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint and ball pos/vel, actuator pos/vel, subtreecom, touch, rangefinder, camprojection: 22 types, `test_sensors`, G1's built-in MJCF sensors in `model_sensors_g1`. force/torque (`sensors_force_air/_contact`; qacc is recovered from the one-step velocity change, Euler with frame_skip 1 only; contacts need `MjmlxBatchedConfig.cfrc_wrench=1`, and accuracy follows the contact solution, e.g. box-plane multi-contact needs #80). Not supported: other camera sensors.
 
 ## Robots in the RL environments
 

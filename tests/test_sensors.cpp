@@ -1,5 +1,5 @@
 // batched GPUのsensordata vs MuJoCo C。各step前のGPUの状態をmjDataに入れてmj_forwardした値を参照にするので、物理のCPU/GPU差とは切り分けてセンサ式だけを検証する。
-// Usage: test_sensors <model.xml> <steps> <tol> [tol_acc] [qnoise=0.05] [vnoise=0.5] [lift_z=0] [ctrl_amp=0.3] [solver_iters=0] [tol_touch=tol]   tol_acc=0ならaccelerometerを比較しない。実ロボットは小さいnoiseにしてfree jointをlift_zだけ持ち上げる   tol_acc省略時はaccelerometerを比較しない(接触ありは速度差分が衝撃で乖離するため)
+// Usage: test_sensors <model.xml> <steps> <tol> [tol_acc] [qnoise=0.05] [vnoise=0.5] [lift_z=0] [ctrl_amp=0.3] [solver_iters=0] [tol_touch=tol] [cfrc_wrench=0]   tol_acc=0ならaccelerometerを比較しない。実ロボットは小さいnoiseにしてfree jointをlift_zだけ持ち上げる   tol_acc省略時はaccelerometerを比較しない(接触ありは速度差分が衝撃で乖離するため)
 // accelerometerは速度の1step差分(Isaac Lab IMUと同じ)なのでMuJoCoの厳密値とは1step分遅れた近似になる。
 // sensorごと(名前単位)に全env・全stepでのmax|diff|を出力し、型ごとの許容を超えたらFAIL。
 
@@ -18,6 +18,8 @@ int main(int argc, char** argv) {
     const float qnoise = argc > 5 ? (float)atof(argv[5]) : 0.05f, vnoise = argc > 6 ? (float)atof(argv[6]) : 0.5f, lift_z = argc > 7 ? (float)atof(argv[7]) : 0.f, ctrl_amp = argc > 8 ? (float)atof(argv[8]) : 0.3f;
     const int solver_iters = argc > 9 ? atoi(argv[9]) : 0;
     const double tol_touch = argc > 10 ? atof(argv[10]) : tol;  // touch(接触力[N])は桁が大きく、solverの収束(solver_iters)に依存するので別の許容
+    const int cfrc_wrench = argc > 11 ? atoi(argv[11]) : 0;  // force/torqueの接触ありは1(cfrc_extに摩擦・トルクを含める)
+    const double tol_ft = argc > 12 ? atof(argv[12]) : tol;  // force/torque[N,Nm]の許容
     const int B = 6;
 
     auto* model = mjmlx_load_model(argv[1]);
@@ -27,7 +29,7 @@ int main(int argc, char** argv) {
     const int nq = info.nq, nv = info.nv, nu = info.nu, nsd = mj->nsensordata;
 
     MjmlxBatchedConfig cg = {};
-    cg.num_envs = B; cg.use_gpu = 1; cg.solver_iterations = solver_iters; cg.integrator = MJMLX_INTEGRATOR_EULER;
+    cg.num_envs = B; cg.use_gpu = 1; cg.solver_iterations = solver_iters; cg.integrator = MJMLX_INTEGRATOR_EULER; cg.cfrc_wrench = cfrc_wrench;
     auto* gpu = mjmlx_batched_create(model, &cg);
     mjData* d = mj_makeData(mj);
     if (!gpu) { fprintf(stderr, "FAIL: create\n"); return 1; }
@@ -105,7 +107,7 @@ int main(int argc, char** argv) {
     for (int s = 0; s < mj->nsensor; s++) {
         bool acc = mj->sensor_type[s] == mjSENS_ACCELEROMETER;
         if (acc && !check_acc) { printf("  %-14s SKIP (accelerometer)\n", mj_id2name(mj, mjOBJ_SENSOR, s)); continue; }
-        double lim = acc ? tol_acc : (mj->sensor_type[s] == mjSENS_TOUCH ? tol_touch : tol);
+        double lim = acc ? tol_acc : (mj->sensor_type[s] == mjSENS_TOUCH ? tol_touch : (mj->sensor_type[s] == mjSENS_FORCE || mj->sensor_type[s] == mjSENS_TORQUE) ? tol_ft : tol);
         if (acc && !acc_errs[s].empty()) {
             auto& v = acc_errs[s];
             std::sort(v.begin(), v.end());
