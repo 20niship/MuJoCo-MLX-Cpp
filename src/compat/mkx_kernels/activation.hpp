@@ -1,5 +1,5 @@
 #pragma once
-// dyntype/tau/actrangeは不変値なのでactuatorごとにC++側でコード生成して展開する(GLSLに実行時分岐を置かない)。na==0ではカーネル自体を作らない。actearly/actnum>1/MUSCLE/USERは未対応。
+// dyntype/tau/actrangeは不変値なのでactuatorごとにC++側でコード生成して展開する(GLSLに実行時分岐を置かない)。na==0ではカーネル自体を作らない。actearly(forceに次のactを渡す)は対応、actnum>1/MUSCLE/USERは未対応。
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +15,7 @@ struct ActuatorDyn {
   int dyntype = 0;   // mjtDyn: 0=NONE 1=INTEGRATOR 2=FILTER 3=FILTEREXACT
   int adr = -1;      // act配列内の位置
   float tau = 1.0f;  // dynprm[0]
+  bool actearly = false;  // true: forceにmj_nextActivation(clamp後)を渡す
   bool ctrllimited = false, actlimited = false;
   float ctrlrange[2] = {0, 0}, actrange[2] = {0, 0};
 };
@@ -44,12 +45,12 @@ inline mkx::fast::Kernel<> make_activation_kernel(int nu, int na, float dt, cons
     const double tau = std::max<double>(a.tau, 1e-15);  // mjMINVAL
     ss << "{\n  float c = ctrl[" << ci << "];\n";
     if(a.ctrllimited) ss << "  c = clamp(c, " << act_fmt(a.ctrlrange[0]) << ", " << act_fmt(a.ctrlrange[1]) << ");\n";
-    ss << "  float a = act[" << ai << "];\n  ctrl_eff[" << ci << "] = a;\n";
+    ss << "  float a = act[" << ai << "];\n";
     if(a.dyntype == 1) ss << "  float an = a + c * " << act_fmt(dt) << ";\n";                                       // INTEGRATOR: act_dot=ctrl
     else if(a.dyntype == 2) ss << "  float an = a + (c - a) * " << act_fmt(dt / tau) << ";\n";                      // FILTER: act_dot=(ctrl-act)/tau
     else ss << "  float an = a + (c - a) * " << act_fmt(1.0 - std::exp(-static_cast<double>(dt) / tau)) << ";\n";     // FILTEREXACT: act_dot*tau*(1-exp(-dt/tau))
     if(a.actlimited) ss << "  an = clamp(an, " << act_fmt(a.actrange[0]) << ", " << act_fmt(a.actrange[1]) << ");\n";
-    ss << "  act_next[" << ai << "] = an;\n}\n";
+    ss << "  ctrl_eff[" << ci << "] = " << (a.actearly ? "an" : "a") << ";\n  act_next[" << ai << "] = an;\n}\n";
   }
   return mkx::fast::compute_kernel("mjmlx_activation", {"ctrl", "act"}, {"ctrl_eff", "act_next"}, ss.str(), hdr.str());
 }

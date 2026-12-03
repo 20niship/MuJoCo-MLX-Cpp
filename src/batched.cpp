@@ -1431,12 +1431,13 @@ void EnvRand::upload() {
 // FILTER/FILTEREXACT/INTEGRATORのactuatorがあればactivationカーネルを作ってsim.act/act_stepを設定する。無ければ何もしない(追加コスト0)。
 static void setup_activation(BatchedSim& sim, const Model& m) {
     if (m.nu == 0 || m.na == 0 || m.actuator_dyntype.size() == 0 || m.actuator_actadr.size() == 0) return;
-    mx::eval(m.actuator_dyntype, m.actuator_dynprm, m.actuator_actadr, m.actuator_actlimited, m.actuator_actrange, m.actuator_ctrllimited, m.actuator_ctrlrange);
+    mx::eval(m.actuator_dyntype, m.actuator_dynprm, m.actuator_actadr, m.actuator_actlimited, m.actuator_actearly, m.actuator_actrange, m.actuator_ctrllimited, m.actuator_ctrlrange);
     const int* dyn = m.actuator_dyntype.data<int>();
     const float* prm = m.actuator_dynprm.data<float>();
     const int* adr = m.actuator_actadr.data<int>();
     const int* alim = m.actuator_actlimited.data<int>();
     const float* arange = m.actuator_actrange.data<float>();
+    const int* early = m.actuator_actearly.data<int>();
     const int* clim = m.actuator_ctrllimited.data<int>();
     const float* crange = m.actuator_ctrlrange.data<float>();
     const bool clamp_ctrl = !(m.opt.disableflags & DisableBit::CLAMPCTRL);
@@ -1445,7 +1446,7 @@ static void setup_activation(BatchedSim& sim, const Model& m) {
     for (int i = 0; i < m.nu; i++) {
         auto& a = acts[i];
         a.dyntype = dyn[i]; a.adr = adr[i]; a.tau = prm[i * 10];
-        a.ctrllimited = clamp_ctrl && clim[i]; a.actlimited = alim[i] != 0;
+        a.ctrllimited = clamp_ctrl && clim[i]; a.actlimited = alim[i] != 0; a.actearly = early[i] != 0;
         a.ctrlrange[0] = crange[i * 2]; a.ctrlrange[1] = crange[i * 2 + 1];
         a.actrange[0] = arange[i * 2]; a.actrange[1] = arange[i * 2 + 1];
         if (a.adr >= 0 && a.dyntype >= 1 && a.dyntype <= 3) any = true;
