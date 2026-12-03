@@ -65,7 +65,7 @@ mx::array make_m(const Model& m, const mx::array& a, const mx::array& b,
             qm = mx::add(qm, mx::diag(d_diag));
         }
 
-        // Build mask on CPU, then convert to MLX
+        // Build mask on CPU, then convert to a GPU array
         std::vector<float> mask_data(m.nv * m.nv, 0.0f);
         for (auto& [ii, jj] : ij) {
             mask_data[ii * m.nv + jj] = 1.0f;

@@ -1,0 +1,14 @@
+<mujoco>
+  <!-- RK4: free関節(非対称慣性で回転がジャイロ的に変化)+ball関節の振り子。接触なし。クォータニオン積分(mj_integratePos)を通す -->
+  <option integrator="RK4" timestep="0.02"/>
+  <worldbody>
+    <body name="tumbler" pos="0 0 2">
+      <freejoint/>
+      <geom type="box" size="0.3 0.15 0.05" mass="1" pos="0.02 0 0" contype="0" conaffinity="0"/>
+    </body>
+    <body name="arm" pos="1 0 3">
+      <joint name="ball" type="ball"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 -0.4" size="0.03" mass="1" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+</mujoco>
