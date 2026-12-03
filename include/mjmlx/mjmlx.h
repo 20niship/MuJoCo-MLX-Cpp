@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// MuJoCo-MLX public C API.
+// MuJoCo-MLX-Cpp public C API (GPU engine).
 //
-// GPU-accelerated MuJoCo physics via Apple MLX.
-// Provides single-env and batched (compile+vmap) simulation,
+// GPU-accelerated (Vulkan) batched MuJoCo physics.
+// Batched simulation (the single-env pipeline was removed)
 // and differentiable physics.
 //
 // All handles are opaque. Data exchange uses float* pointers
-// into MLX unified memory (zero-copy on Apple Silicon).
+// into GPU array storage (host-visible memory).
 
 #ifndef MJMLX_H
 #define MJMLX_H
@@ -95,7 +95,7 @@ MJMLX_API int mjmlx_model_sensor_dim(const MjmlxModel* model, int sensor_id);
 MJMLX_API const void* mjmlx_get_mj_model(const MjmlxModel* model);
 
 // ============================================================
-// Single-environment simulation
+// Single-environment data container (state only; no single-env step/forward -- use mjmlx_batched_*)
 // ============================================================
 
 // Create simulation data for a single environment.
@@ -107,24 +107,6 @@ MJMLX_API void mjmlx_free_data(MjmlxData* data);
 // Reset data to initial state (qpos0, zero velocities). Analogous to mj_resetData.
 MJMLX_API void mjmlx_reset_data(const MjmlxModel* model, MjmlxData* data);
 
-// Run full forward kinematics + dynamics.
-MJMLX_API void mjmlx_forward(const MjmlxModel* model, MjmlxData* data);
-
-// Advance simulation by one timestep.
-MJMLX_API void mjmlx_step(const MjmlxModel* model, MjmlxData* data);
-
-// Split step: compute position, velocity, actuation (allows ctrl modification between).
-// Analogous to mj_step1 in MuJoCo C.
-MJMLX_API void mjmlx_step1(const MjmlxModel* model, MjmlxData* data);
-
-// Split step: compute acceleration, solve constraints, integrate.
-// Analogous to mj_step2 in MuJoCo C.
-MJMLX_API void mjmlx_step2(const MjmlxModel* model, MjmlxData* data);
-
-// Compute forward kinematics only (position-dependent quantities).
-// Analogous to mj_kinematics in MuJoCo C.
-MJMLX_API void mjmlx_kinematics(const MjmlxModel* model, MjmlxData* data);
-
 // Set generalized coordinates. qpos must have model.nq elements.
 MJMLX_API void mjmlx_set_qpos(MjmlxData* data, const float* qpos, int n);
 
@@ -135,12 +117,12 @@ MJMLX_API void mjmlx_set_qvel(MjmlxData* data, const float* qvel, int n);
 MJMLX_API void mjmlx_set_ctrl(MjmlxData* data, const float* ctrl, int n);
 
 // Get state pointers (zero-copy unified memory on Apple Silicon).
-// These point into MLX array storage -- valid until next step/forward.
+// These point into GPU array storage -- valid until next step/forward.
 MJMLX_API const float* mjmlx_get_qpos(const MjmlxData* data, int* n_out);
 MJMLX_API const float* mjmlx_get_qvel(const MjmlxData* data, int* n_out);
 MJMLX_API const float* mjmlx_get_ctrl(const MjmlxData* data, int* n_out);
 
-// Get derived quantities (computed by forward/step).
+// Get derived quantities (zero-initialized by make_data; there is no single-env forward/step).
 MJMLX_API const float* mjmlx_get_xpos(const MjmlxData* data, int* n_out);   // body positions [nbody*3]
 MJMLX_API const float* mjmlx_get_xquat(const MjmlxData* data, int* n_out);  // body quaternions [nbody*4]
 MJMLX_API const float* mjmlx_get_xipos(const MjmlxData* data, int* n_out);  // body COM positions [nbody*3]
@@ -158,10 +140,6 @@ MJMLX_API const float* mjmlx_get_cinert(const MjmlxData* data, int* n_out);     
 MJMLX_API const float* mjmlx_get_cfrc_ext(const MjmlxData* data, int* n_out);        // external contact forces [nbody*6]
 MJMLX_API int mjmlx_get_ncon(const MjmlxData* data);                                 // number of contacts
 MJMLX_API int mjmlx_get_nefc(const MjmlxData* data);                                 // constraint rows
-
-// Compute cfrc_ext (per-body contact forces) from constraint forces.
-// Analogous to mj_rnePostConstraint in MuJoCo C.
-MJMLX_API void mjmlx_rne_post_constraint(const MjmlxModel* model, MjmlxData* data);
 
 // ============================================================
 // Batched simulation (compile + vmap -- GPU GPU)
@@ -203,7 +181,7 @@ MJMLX_API void mjmlx_batched_get_state(
 MJMLX_API void mjmlx_batched_set_state(
     MjmlxBatchedSim* sim, const float* qpos, const float* qvel);
 
-// Get batched state pointers (zero-copy into MLX unified memory).
+// Get batched state pointers (host-visible GPU array storage).
 // Returns float[num_envs * dim] for each quantity.
 MJMLX_API const float* mjmlx_batched_get_qpos(const MjmlxBatchedSim* sim, int* n_out);
 MJMLX_API const float* mjmlx_batched_get_qvel(const MjmlxBatchedSim* sim, int* n_out);
@@ -264,14 +242,6 @@ MJMLX_API void mjmlx_batched_eval_state(const MjmlxBatchedSim* sim);
 // ============================================================
 // Differentiable simulation (for empowerment, model-based RL)
 // ============================================================
-
-// Compute d(next_state)/d(ctrl) for the current state.
-// Gradient is with respect to actuator controls.
-// grad_out: float[nv * nu] -- Jacobian matrix (row-major)
-MJMLX_API void mjmlx_grad_step(
-    const MjmlxModel* model,
-    const MjmlxData* data,
-    float* grad_out);
 
 // Batched gradient: compute Jacobians for all environments.
 // grad_out: float[num_envs * nv * nu]
