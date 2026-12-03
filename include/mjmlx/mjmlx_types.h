@@ -97,6 +97,7 @@ typedef struct {
     int use_gpu;                      // 1 = use GPU GPU, 0 = CPU
     int solver_iterations;            // 0 = use model default, >0 = override solver iterations
     int domain_rand;                  // env別の物理ランダム化の項目をMJMLX_DR_*のビットで選ぶ(GPUパスのみ)。0 = 従来どおり。1 = 質量/COM/摩擦/ゲイン(mjmlx_batched_set_env_params)。無効な項目はバッファもGLSLも増えない
+    int cfrc_wrench;                  // 1 = cfrc_extに摩擦力とトルク(ねじり/転がり)も含める(MuJoCo mj_rnePostConstraint相当。solverが接触ごとの6Dを書くぶん少し重い)。0 = 法線力のみ(従来)
 } MjmlxBatchedConfig;
 
 
