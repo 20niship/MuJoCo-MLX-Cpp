@@ -321,6 +321,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_contact_compare tests/test_contact_compare.cpp)
+    target_link_libraries(test_contact_compare PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_contact_compare PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_actuator_activation tests/test_actuator_activation.cpp)
     target_link_libraries(test_actuator_activation PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_actuator_activation PRIVATE
@@ -393,6 +400,7 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME math_full COMMAND test_math_full)
     add_test(NAME linalg_full COMMAND test_linalg_full)
     add_test(NAME batched_collision_primitives COMMAND test_batched_collision_primitives)
+    add_test(NAME contact_compare COMMAND test_contact_compare)
     add_test(NAME env_rand COMMAND test_env_rand)
     set_tests_properties(env_rand PROPERTIES LABELS "correctness")
     add_test(NAME actuator_limits COMMAND test_actuator_limits ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/actuator_limits.xml ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/actuator_limits_noclamp.xml)
