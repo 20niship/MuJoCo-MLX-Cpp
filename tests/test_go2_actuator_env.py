@@ -11,10 +11,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if len(sys.argv) > 1:
     sys.path.insert(0, sys.argv[1])
 sys.path[:0] = [os.path.join(HERE, "..", "scripts", "examples", "go2")]
+import mjmlx_go2_env as E  # noqa: E402
 import numpy as np
 import torch
-import vkmujoco  # noqa: E402
-import mjmlx_go2_env as E  # noqa: E402
 from mjmlx_actuators import NumpyMLP  # noqa: E402
 
 if not os.path.exists(os.path.abspath(E._go2_xml_path())):
