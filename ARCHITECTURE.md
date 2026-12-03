@@ -49,7 +49,7 @@ qpos', qvel'  (+ pack kernel: gathers what the env reads into one buffer, one tr
 - **Kinematics / forward**: one thread per env; scratch outputs are SoA (`array[k * NBATCH + env]`) so neighbouring threads touch neighbouring addresses. This alone was a 6-10x win. Thread-group widths are tuned per kernel (`MJMLX_TG_KIN/FWD/COLL`).
 - **Collision**: the geom-pair table (after `contype/conaffinity/exclude/parent-child` filtering) is baked into the shader source. Pair types: analytic plane contacts, analytic sphere/capsule-box, generic GJK/EPA over a per-type support function (sphere, capsule, ellipsoid, cylinder, box, mesh), SDF-SDF/SDF-mesh via a voxel grid and gradient descent. Heightfield contacts are not implemented in the batched kernel.
 - **Solver** (`solver.hpp`, ~60-75% of GPU time): one workgroup per env (18 threads for small models). Contact rows are built in parallel (thread = contact) into pyramidal friction rows (condim 3/4/6); then Newton with an exact line search. The Newton direction is a Cholesky solve in shared memory (`MJMLX_SOLVER_CG=1` restores the old CG). Rows: equalities are not supported; DOF friction loss, joint limits, tendon limits/friction loss, contacts. Early exits: gradient tolerance (`MJMLX_GTOL`), Newton decrease (`MJMLX_NTOL`), line-search derivative tolerance (`MJMLX_LSTOL`).
-- **Euler**: integrates directly from the solver's `qacc` (`MJMLX_EULER_EXACT=1` re-solves the mass matrix as before). Implicit/implicitfast damping is folded into the same mechanism as joint damping; there is no RK4.
+- **Euler**: integrates directly from the solver's `qacc` (`MJMLX_EULER_EXACT=1` re-solves the mass matrix as before). Implicit/implicitfast damping is folded into the same mechanism as joint damping; **RK4** (`integrator="RK4"`, `make_rk4_step` in `batched.cpp`) runs the kin->forward->collision->solver kernel sequence four times on intermediate states (each stage returns `qacc`), then advances `qpos`/`qvel` with the `A`/`B` weights in one `rk4_advance` kernel (quaternions via `mj_integratePos`); it is chosen when the step function is built, so other integrators are unchanged. Activation (`na>0`) is still advanced once per step.
 - **Camera**: separate Vulkan graphics pipeline, built only on `create_camera`.
 
 ### Shared memory and its limits
@@ -96,7 +96,7 @@ The GPU engine is checked against MuJoCo C by running both on the same model and
 
 ## Known issues and future work
 
-- Not in the batched path: equality constraints, actuator activation dynamics (FILTER/INTEGRATOR/MUSCLE), RK4, heightfield contacts, inverse dynamics, islands/noslip/sleep, differentiable physics (`mjmlx_grad_step` is a stub).
+- Not in the batched path: equality constraints, actuator activation dynamics (FILTER/INTEGRATOR/MUSCLE), heightfield contacts, inverse dynamics, islands/noslip/sleep, differentiable physics (`mjmlx_grad_step` is a stub).
 - Constraint rows capped at 72/env on the shared-memory solver path.
 - `robust_known_issue_*` tests track configurations that still disagree with MuJoCo C.
 - Performance headroom (see [README](README.md#detailed-performance-log)): solver shared-memory instruction count (32 threads/env instead of 18, sparse unit rows for friction loss/limits), host graph build, third-person camera vertex stage (meshlet culling, back-face culling, Hi-Z).
