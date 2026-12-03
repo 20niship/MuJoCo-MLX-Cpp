@@ -9,6 +9,7 @@
 
 #include <mkx/ops/fast_kernel.hpp>
 
+#include "rand_flags.hpp"
 #include "tendon.hpp"
 
 // MuJoCo-MLX-Cpp
@@ -57,9 +58,10 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
                                              const std::vector<float>& qpos_spring, const std::vector<float>& act_gain0, const std::vector<float>& act_bias0, const std::vector<int>& dof_jtype, const std::vector<int>& dof_rotaxis, const std::vector<int>& dof_jid,
                                              const std::vector<std::vector<int>>& body_dofs, int jnt_dofadr0,
                                              const std::vector<float>& act_gain1, const std::vector<float>& act_gain2, const std::vector<float>& act_bias1, const std::vector<float>& act_bias2,
-                                             const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, const TendonHost* th = nullptr, bool rand = false, const std::vector<int>& free_dofs = {}, const ActLimits* lim = nullptr) {
+                                             const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, const TendonHost* th = nullptr, int rand = 0, const std::vector<int>& free_dofs = {}, const ActLimits* lim = nullptr) {
   using namespace detail_forward;
   const bool has_ten = th && th->nten > 0;
+  const bool r_base = rand & DR_BASE, r_damp = rand & DR_DAMPING, r_arm = rand & DR_ARMATURE, r_stiff = rand & DR_STIFFNESS, r_grav = rand & DR_GRAVITY;
 
   int off_crb          = 0;
   int off_cdof         = nb * 10;
@@ -115,11 +117,16 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
   ss << "const int body_par[" << nb << "] = " << int_array_literal(body_parentid) << ";\n";
   ss << "const int body_root[" << nb << "] = " << int_array_literal(body_rootid) << ";\n";
   // env別ランダム化(rand=true): mass_scale[b*NBATCH+env], com_delta[(b*3+k)*NBATCH+env](body座標系のCOM位置のずれ), gain_scale[a*NBATCH+env]。falseなら恒等(1.0f/素のxipos)でバッファは増えない。
-  if(rand) ss << "#define MSC(b) (mass_scale[uint(b)*NBATCH+bid])\n"
+  if(r_base) ss << "#define MSC(b) (mass_scale[uint(b)*NBATCH+bid])\n"
               << "#define GSC(a) (gain_scale[uint(a)*NBATCH+bid])\n"
               << "#define XIP(b,k) (xipos[uint((b)*3+(k))*NBATCH+bid] + xmat[uint((b)*9+(k)*3+0)*NBATCH+bid]*com_delta[uint((b)*3+0)*NBATCH+bid]"
                  " + xmat[uint((b)*9+(k)*3+1)*NBATCH+bid]*com_delta[uint((b)*3+1)*NBATCH+bid] + xmat[uint((b)*9+(k)*3+2)*NBATCH+bid]*com_delta[uint((b)*3+2)*NBATCH+bid])\n";
   else ss << "#define MSC(b) 1.0f\n#define GSC(a) 1.0f\n#define XIP(b,k) xipos[uint((b)*3+(k))*NBATCH+bid]\n";
+  // dofごとのスケール(SoA: d*NBATCH+env)と重力(SoA: k*NBATCH+env)。無効な項目は恒等のマクロで、バッファは読まない。
+  ss << (r_damp ? "#define DSC(d) * (dof_damp_scale[uint(d)*NBATCH+bid])\n" : "#define DSC(d)\n")
+     << (r_arm ? "#define ASC(d) * (dof_arm_scale[uint(d)*NBATCH+bid])\n" : "#define ASC(d)\n")
+     << (r_stiff ? "#define KSC(d) * (dof_stiff_scale[uint(d)*NBATCH+bid])\n" : "#define KSC(d)\n");
+  if(r_grav) ss << "#define GRV(k) (gravity_v[uint(k)*NBATCH+bid])\n";
   ss << "const float body_mass[" << nb << "] = " << float_array_literal(body_mass) << ";\n";
   ss << "const float body_inert[" << nb * 3 << "] = " << float_array_literal(body_inertia) << ";\n";
   ss << "const int dof_bodyid[" << nv << "] = " << int_array_literal(dof_bodyid) << ";\n";
@@ -293,7 +300,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
      << "  }\n"
      << "}\n";
 
-  ss << "for (int i=0;i<NV;i++) qM_out[uint(i*NV+i)*NBATCH+bid] += dof_arm[i];\n\n";
+  ss << "for (int i=0;i<NV;i++) qM_out[uint(i*NV+i)*NBATCH+bid] += dof_arm[i] ASC(i);\n\n";
 
   // ═══ Phase C: COM velocity ═══
   ss << "// Phase C: COM velocity\n";
@@ -353,9 +360,9 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
   ss << "// Phase D: RNE\n";
 
   ss << "for (int b=0;b<NB;b++) for (int k=0;k<6;k++) scratch[SCR_IDX(S_CACC+b*6+k)]=0.0f;\n"
-     << "scratch[SCR_IDX(S_CACC+3)] = " << fmt_float(-gravity[0]) << "f;\n"
-     << "scratch[SCR_IDX(S_CACC+4)] = " << fmt_float(-gravity[1]) << "f;\n"
-     << "scratch[SCR_IDX(S_CACC+5)] = " << fmt_float(-gravity[2]) << "f;\n";
+     << "scratch[SCR_IDX(S_CACC+3)] = " << (r_grav ? std::string("-GRV(0)") : fmt_float(-gravity[0]) + "f") << ";\n"
+     << "scratch[SCR_IDX(S_CACC+4)] = " << (r_grav ? std::string("-GRV(1)") : fmt_float(-gravity[1]) + "f") << ";\n"
+     << "scratch[SCR_IDX(S_CACC+5)] = " << (r_grav ? std::string("-GRV(2)") : fmt_float(-gravity[2]) + "f") << ";\n";
 
   for(int b = 1; b < nb; b++) {
     int pid = body_parentid[static_cast<size_t>(b)];
@@ -418,8 +425,8 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
 
   ss << "for (int di=0;di<NV;di++) {\n"
      << "  float f = 0.0f;\n"
-     << "  if (dof_stiff[di] != 0.0f) f -= dof_stiff[di] * (qpos[q_off+dof_qa[di]] - qpos_spr[dof_qa[di]]);\n"
-     << "  if (dof_damp[di] != 0.0f) f -= dof_damp[di] * qvel[v_off+di];\n"
+     << "  if (dof_stiff[di] != 0.0f) f -= dof_stiff[di] KSC(di) * (qpos[q_off+dof_qa[di]] - qpos_spr[dof_qa[di]]);\n"
+     << "  if (dof_damp[di] != 0.0f) f -= dof_damp[di] DSC(di) * qvel[v_off+di];\n"
      << "  scratch[SCR_IDX(S_PASS+di)] = f;\n"
      << "}\n";
   if(has_ten) emit_tendon_passive(ss, *th, nv);
@@ -465,7 +472,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
     if(gc == 0.0f) continue;
     float m = body_mass[static_cast<size_t>(b)] * gc;
     ss << "{\n"
-       << "  float f[3] = float[](" << fmt_float(-m * gravity[0]) << "f," << fmt_float(-m * gravity[1]) << "f," << fmt_float(-m * gravity[2]) << "f);\n"
+       << "  float f[3] = float[](" << (r_grav ? fmt_float(-m) + "f*GRV(0)" : fmt_float(-m * gravity[0]) + "f") << "," << (r_grav ? fmt_float(-m) + "f*GRV(1)" : fmt_float(-m * gravity[1]) + "f") << "," << (r_grav ? fmt_float(-m) + "f*GRV(2)" : fmt_float(-m * gravity[2]) + "f") << ");\n"
        << "  for (int k=0;k<3;k++) f[k] *= MSC(" << b << ");\n"
        << "  int rid = body_root[" << b << "];\n"
        << "  float o[3]; for (int k=0;k<3;k++) o[k] = XIP(" << b << ",k) - subtree_com_out[uint(rid*3+k)*NBATCH+bid];\n"
@@ -477,7 +484,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
   }
 
   // 自由関節(ボール等)の二乗空気抵抗 F=-k|v|v をqfrc_gcへ足す(rand時のみ。kはenv別の既定0)。
-  if(rand && !free_dofs.empty()) {
+  if(r_base && !free_dofs.empty()) {
     for(size_t f = 0; f < free_dofs.size(); f++) {
       int d = free_dofs[f];
       ss << "{\n"
@@ -519,8 +526,12 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
       header = tendon_glsl_header(*th);
     }
   }
-  if(rand) for(const char* n : {"mass_scale", "com_delta", "gain_scale"}) in_names.push_back(n);
-  if(rand && !free_dofs.empty()) in_names.push_back("drag_k");
+  if(r_base) for(const char* n : {"mass_scale", "com_delta", "gain_scale"}) in_names.push_back(n);
+  if(r_base && !free_dofs.empty()) in_names.push_back("drag_k");
+  if(r_damp) in_names.push_back("dof_damp_scale");
+  if(r_arm) in_names.push_back("dof_arm_scale");
+  if(r_stiff) in_names.push_back("dof_stiff_scale");
+  if(r_grav) in_names.push_back("gravity_v");
   return mkx::fast::compute_kernel("mjmlx_forward", in_names, out_names, src, header);
 }
 

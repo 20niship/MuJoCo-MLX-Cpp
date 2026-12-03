@@ -9,6 +9,8 @@
 
 #include <mkx/ops/fast_kernel.hpp>
 
+#include "rand_flags.hpp"
+
 // MuJoCo-MLX-Cpp make_euler_source(nv<=80版)の逐語GLSL移植: 質量行列をコレスキー分解してqacc=solve(qM,qfrc)、半陰的Euler積分でqvel/qposを更新。joint種別ごとの更新式はホスト側ループでGLSLソースへ展開(モデルごとにソース自体が変わる)。GLSLは配列初期化子がfloat[](...)構文限定な点に注意。
 
 namespace mjmlx::mkx_kernels {
@@ -109,7 +111,7 @@ inline void emit_euler_integrate(std::ostringstream& ss, int n, int nq, float dt
 
 }
 
-inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals) {
+inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals, const std::vector<float>* damp_joint = nullptr) {
   int n              = nv;
   std::string dt_str = euler_fmt_float(dt);
   std::ostringstream ss;
@@ -124,9 +126,18 @@ inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std
      << "float a[" << n << " * " << n << "];\n"
      << "for (uint i = 0u; i < n * n; i++) a[i] = qM[uint(i)*NBATCH+batch_idx];\n";
 
-  for(int i = 0; i < nv; i++) {
+  if(!damp_joint) for(int i = 0; i < nv; i++) {
     if(dof_damping_vals[static_cast<size_t>(i)] != 0.0f) {
       ss << "a[" << i * n + i << "] += " << dt_str << "f * " << euler_fmt_float(dof_damping_vals[static_cast<size_t>(i)]) << "f;\n";
+    }
+  }
+  // damping倍率をenv別にする場合(damp_joint!=null)は、dof_damping_valsのうち関節damping分(damp_joint)だけにdamp_scale[i*NBATCH+env]を掛ける(actuator速度項などの残りは倍率なし)。
+  if(damp_joint) {
+    for(int i = 0; i < nv; i++) {
+      float rest = dof_damping_vals[static_cast<size_t>(i)] - (*damp_joint)[static_cast<size_t>(i)];
+      if((*damp_joint)[static_cast<size_t>(i)] != 0.0f)
+        ss << "a[" << i * n + i << "] += " << dt_str << "f * " << euler_fmt_float((*damp_joint)[static_cast<size_t>(i)]) << "f * damp_scale[uint(" << i << ")*NBATCH+batch_idx];\n";
+      if(rest != 0.0f) ss << "a[" << i * n + i << "] += " << dt_str << "f * " << euler_fmt_float(rest) << "f;\n";
     }
   }
   for(int i = 0; i < n; i++) ss << "a[" << i * n + i << "] += 1e-6f;\n";
@@ -163,7 +174,9 @@ inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std
      << "}\n";
 
   emit_euler_integrate(ss, n, nq, dt, simple_qa, simple_da, free_joints, ball_joints);
-  return mkx::fast::compute_kernel("mjmlx_euler", {"qM", "qfrc_smooth", "qfrc_constraint", "qvel_in", "qpos_in"}, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
+  std::vector<std::string> in_names = {"qM", "qfrc_smooth", "qfrc_constraint", "qvel_in", "qpos_in"};
+  if(damp_joint) in_names.push_back("damp_scale");
+  return mkx::fast::compute_kernel("mjmlx_euler", in_names, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
 }
 
 // solverが求めたqacc(SoA、成分*B+env)をそのまま積分する。質量行列のコレスキー分解をやり直さないので、nv=18で約390us -> 数十usになる。

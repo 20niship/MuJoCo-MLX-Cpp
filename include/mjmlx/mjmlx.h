@@ -238,6 +238,21 @@ MJMLX_API void mjmlx_batched_set_env_qvel(MjmlxBatchedSim* sim, int env_idx, con
 // 戻り値: 0=OK, -1=ハンドル不正/domain_randが無効/CPUモード/n不正, -2=env_idxが範囲外。
 MJMLX_API int mjmlx_batched_set_env_params(MjmlxBatchedSim* sim, const int* env_idx, int n, const float* mass_scale, const float* com_delta, const float* friction_scale, const float* gain_scale);
 
+// env別ランダム化の拡張項目(対応するMJMLX_DR_*ビットを立てたものだけ設定できる。NULLの項目は更新しない)。env_idx/nはset_env_paramsと同じ。
+//   dof_damping_scale / dof_armature_scale / dof_stiffness_scale [n*nv]: MuJoCoでdof_damping/dof_armature/jnt_stiffness相当(dofごと)を倍するのと同じ
+//   gravity[n*3]: opt.gravity
+//   contact_solref[n*2], contact_solimp[n*5]: 全geomのgeom_solref/geom_solimpをこの値にするのと同じ(接触のみ。joint limit等は対象外)。初期値はモデルの最初の接触ペアの値
+// 戻り値: 0=OK, -1=ハンドル不正/CPUモード/n不正/対応ビットが無効, -2=env_idxが範囲外。
+typedef struct {
+    const float* dof_damping_scale;
+    const float* dof_armature_scale;
+    const float* dof_stiffness_scale;
+    const float* gravity;
+    const float* contact_solref;
+    const float* contact_solimp;
+} MjmlxEnvParamsEx;
+MJMLX_API int mjmlx_batched_set_env_params_ex(MjmlxBatchedSim* sim, const int* env_idx, int n, const MjmlxEnvParamsEx* p);
+
 // 自由関節(ボール等)の二乗空気抵抗 F=-k|v|v [N s^2/m^2] をenv別に設定する。drag_kは(n, 自由関節数)で、自由関節はMJCFの出現順。既定は0(抵抗なし)。
 // domain_rand=1のGPUシムのみ。戻り値: 0=OK, -1=ハンドル不正/domain_randが無効/CPUモード/n不正, -2=env_idxが範囲外, -3=自由関節が無い。
 MJMLX_API int mjmlx_batched_set_free_drag(MjmlxBatchedSim* sim, const int* env_idx, int n, const float* drag_k);

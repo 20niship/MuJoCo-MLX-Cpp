@@ -55,6 +55,7 @@ static uint32_t env_threadgroup(int B, const char* kernel = "", uint32_t def = 6
     uint32_t tg = getenv(key.c_str()) ? (uint32_t)atoi(getenv(key.c_str())) : def;
     return (tg > 0 && B % tg == 0) ? tg : 1u;
 }
+#include "compat/mkx_kernels/rand_flags.hpp"
 #include "compat/mkx_kernels/kinematics.hpp"
 #include "compat/mkx_kernels/euler.hpp"
 #include "compat/mkx_kernels/euler_devmem.hpp"
@@ -773,11 +774,12 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
 
     auto damp_ptr = m.dof_damping.data<float>();
     std::vector<float> damp_vals(damp_ptr, damp_ptr + m.nv);
+    std::vector<float> damp_joint = damp_vals;  // 関節damping分だけ(env別倍率の対象。actuator速度項は含まない)
     // MuJoCoのEulerは関節dampingだけを陰的に扱い、`eulerdamp`を無効にした模型(Go2など)ではそれも陽的になる。CPUと挙動を合わせるため、
     // Eulerかつeulerdamp無効のときは陰的dampingを入れない。implicit/implicitfastはactuatorの速度項も含めて陰的に扱う(下のブロック)。
     const bool integ_implicit = (m.opt.integrator == IntegratorType::IMPLICIT || m.opt.integrator == IntegratorType::IMPLICITFAST);
     const bool euler_damp_off = (m.opt.integrator == IntegratorType::EULER) && (m.opt.disableflags & DisableBit::EULERDAMP);
-    if (euler_damp_off) std::fill(damp_vals.begin(), damp_vals.end(), 0.0f);
+    if (euler_damp_off) { std::fill(damp_vals.begin(), damp_vals.end(), 0.0f); std::fill(damp_joint.begin(), damp_joint.end(), 0.0f); }
 
     // mujoco本家のimplicit/implicitfast(mj_implicitSkip https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_forward.c#L1799 がactuatorVelDeriv https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_derivative.c#L2503 でd(qfrc_actuator)/d(qvel)を陰的に畳み込む)相当をdof_dampingと同じ機構に便乗させて再現(本カーネルはintegrator設定無視でexplicitのままだったためUR5eのimplicitfast前提PDゲインが発散していた)。
     if (integ_implicit && m.nu > 0 && m.actuator_biastype.size() > 0) {
@@ -808,18 +810,19 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         }
     }
 
+    const bool rand_damp = er && (er->flags & mkx_kernels::DR_DAMPING);
     // Build Euler kernel — two tiers:
     //   nv ≤ 80:   thread-local kernel (fastest, everything in registers/stack)
     //   nv ≤ 2048: device-memory kernel (L in global GPU memory, vectors thread-local)
     int euler_stack = 2 * m.nv * m.nv + 4 * m.nv + m.nq;
     if (euler_stack * 4 <= 24000 && m.nv <= 80) {
-        ctx->euler_kernel = mkx_kernels::make_euler_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals);
+        ctx->euler_kernel = mkx_kernels::make_euler_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr);
         // 陰的なdamping/actuator速度項が無ければEulerの加速度は M^-1(qfrc_smooth+qfrc_constraint) でsolverのqaccと同じ。solverは収束許容まで解いているので再計算を省く
         bool no_implicit = std::all_of(damp_vals.begin(), damp_vals.end(), [](float v) { return v == 0.0f; });
         if (no_implicit && mkx_kernels::solver_use_shared(m.nv) && !getenv("MJMLX_EULER_EXACT"))
             ctx->euler_acc_kernel = mkx_kernels::make_euler_from_qacc_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj);
     } else if (m.nv <= EULER_DEVMEM_MAX_NV) {
-        ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals);
+        ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr);
         ctx->uses_devmem_euler = true;
     }
 
@@ -842,7 +845,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
             fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.body_dofs, fc.jnt_dofadr0,
             fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
-            fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er != nullptr, er ? er->free_dof : std::vector<int>{}, &fc.act_lim);
+            fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er ? er->flags : 0, er ? er->free_dof : std::vector<int>{}, &fc.act_lim);
         ctx->uses_gpu_forward = true;
     }
 
@@ -911,12 +914,19 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         ctx->solver_pair_props = build_solver_pair_props(m);
         ctx->solver_body_dof_masks = build_body_dof_masks(m);
         ctx->solver_body_rootid = build_body_rootid(m);
+        if (er && (er->flags & mkx_kernels::DR_INVWEIGHT)) {
+            mx::eval(m.body_invweight0);
+            std::vector<float> iw(m.nbody);
+            for (int b = 0; b < m.nbody; b++) iw[b] = m.body_invweight0.data<float>()[b * 2];
+            er->body_iw = mx::array(iw.data(), {m.nbody}, mx::float32);
+            mx::eval(er->body_iw);
+        }
         mx::eval(ctx->solver_pair_props, ctx->solver_body_dof_masks, ctx->solver_body_rootid);
 
         bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL);
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_ext_kernel = mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
         ctx->uses_gpu_solver = true;
     }
@@ -1127,7 +1137,14 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         fwd_shapes.push_back({B * mkx_kernels::tendon_scratch_floats(ctx->ten.nten, nv)});
                         if (ctx->ten.has_spatial) { fwd_in.push_back(mx::flatten(xpos)); fwd_in.push_back(mx::flatten(kin[7])); fwd_in.push_back(mx::flatten(kin[8])); }
                     }
-                    if (ctx->er) { fwd_in.push_back(ctx->er->mass_a); fwd_in.push_back(ctx->er->com_a); fwd_in.push_back(ctx->er->gain_a); if (ctx->er->nfree > 0) fwd_in.push_back(ctx->er->drag_a); }
+                    if (ctx->er) {
+                        const int rf = ctx->er->flags;
+                        if (rf & mkx_kernels::DR_BASE) { fwd_in.push_back(ctx->er->mass_a); fwd_in.push_back(ctx->er->com_a); fwd_in.push_back(ctx->er->gain_a); if (ctx->er->nfree > 0) fwd_in.push_back(ctx->er->drag_a); }
+                        if (rf & mkx_kernels::DR_DAMPING) fwd_in.push_back(ctx->er->dscale_a);
+                        if (rf & mkx_kernels::DR_ARMATURE) fwd_in.push_back(ctx->er->ascale_a);
+                        if (rf & mkx_kernels::DR_STIFFNESS) fwd_in.push_back(ctx->er->kscale_a);
+                        if (rf & mkx_kernels::DR_GRAVITY) fwd_in.push_back(ctx->er->grav_a);
+                    }
                     auto fwd_raw = (*ctx->forward_kernel)(
                         mx::fast::kernel_inputs(fwd_in),
                         mx::fast::kernel_shapes(fwd_shapes),
@@ -1197,7 +1214,12 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                                  ctx->solver_limit_tab, ctx->solver_fric_tab, ctx->solver_eq_tab};
                             if (ctx->solver_ntlim + ctx->solver_ntfl + ctx->solver_nteq > 0) { solver_in.push_back(fwd[8]); solver_in.push_back(ctx->ten_lim_tab); solver_in.push_back(ctx->ten_fric_tab); }
                             if (!ctx->solver_cw.empty()) { solver_in.push_back(ctx->solver_cw_tab); solver_in.push_back(mx::flatten(kin[0])); solver_in.push_back(mx::flatten(kin[2])); solver_in.push_back(mx::flatten(kin[1])); }
-                            if (ctx->er) solver_in.push_back(ctx->er->fric_a);
+                            if (ctx->er) {
+                                const int rf = ctx->er->flags;
+                                if (rf & mkx_kernels::DR_BASE) solver_in.push_back(ctx->er->fric_a);
+                                if (rf & mkx_kernels::DR_CONTACT) solver_in.push_back(ctx->er->csr_a);
+                                if (rf & mkx_kernels::DR_INVWEIGHT) { solver_in.push_back(ctx->er->body_iw); solver_in.push_back(ctx->er->mass_a); }
+                            }
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
                                 mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV}, {B * nv}}),
@@ -1257,6 +1279,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 mx::astype(mx::flatten(qvel_batch), mx::float32),
                 mx::astype(mx::flatten(qpos_batch), mx::float32)
             };
+            if (ctx->er && (ctx->er->flags & mkx_kernels::DR_DAMPING)) euler_inputs.push_back(ctx->er->dscale_a);
             std::vector<mx::array> euler;
             auto grid = std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1};
             auto tgroup = std::array<uint32_t, 3>{env_threadgroup(B), 1, 1};
@@ -1419,13 +1442,21 @@ void EnvRand::upload() {
         for (int e = 0; e < B; e++) for (int k = 0; k < per; k++) t[(size_t)k * B + e] = h[(size_t)e * per + k];
         return mx::array(t.data(), {(int)t.size()}, mx::float32);
     };
-    mass_a = soa(mass, nb);
-    com_a = soa(com, nb * 3);
-    fric_a = mx::array(fric.data(), {B}, mx::float32);
-    gain_a = soa(gain, std::max(nu, 1));
-    if (nfree > 0) drag_a = soa(drag, nfree);
-    mx::eval(mass_a, com_a, fric_a, gain_a);
-    if (nfree > 0) mx::eval(drag_a);
+    std::vector<mx::array> ev;
+    if (flags & mkx_kernels::DR_BASE) {
+        mass_a = soa(mass, nb);
+        com_a = soa(com, nb * 3);
+        fric_a = mx::array(fric.data(), {B}, mx::float32);
+        gain_a = soa(gain, std::max(nu, 1));
+        ev.insert(ev.end(), {mass_a, com_a, fric_a, gain_a});
+        if (nfree > 0) { drag_a = soa(drag, nfree); ev.push_back(drag_a); }
+    }
+    if (flags & mkx_kernels::DR_DAMPING) { dscale_a = soa(dscale, nv); ev.push_back(dscale_a); }
+    if (flags & mkx_kernels::DR_ARMATURE) { ascale_a = soa(ascale, nv); ev.push_back(ascale_a); }
+    if (flags & mkx_kernels::DR_STIFFNESS) { kscale_a = soa(kscale, nv); ev.push_back(kscale_a); }
+    if (flags & mkx_kernels::DR_GRAVITY) { grav_a = soa(grav, 3); ev.push_back(grav_a); }
+    if (flags & mkx_kernels::DR_CONTACT) { csr_a = mx::array(csr.data(), {(int)csr.size()}, mx::float32); ev.push_back(csr_a); }
+    for (auto& a : ev) mx::eval(a);
 }
 
 // FILTER/FILTEREXACT/INTEGRATORのactuatorがあればactivationカーネルを作ってsim.act/act_stepを設定する。無ければ何もしない(追加コスト0)。
@@ -1540,18 +1571,43 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
             }
 
             if (config->domain_rand) {
+                namespace dr = mjmlx::mkx_kernels;
+                static_assert(MJMLX_DR_BASE == dr::DR_BASE && MJMLX_DR_DAMPING == dr::DR_DAMPING && MJMLX_DR_ARMATURE == dr::DR_ARMATURE && MJMLX_DR_STIFFNESS == dr::DR_STIFFNESS &&
+                              MJMLX_DR_GRAVITY == dr::DR_GRAVITY && MJMLX_DR_CONTACT == dr::DR_CONTACT && MJMLX_DR_INVWEIGHT == dr::DR_INVWEIGHT, "MJMLX_DR_*とカーネル側のビットがずれている");
+                const int flags = config->domain_rand;
+                if ((flags & dr::DR_INVWEIGHT) && !(flags & dr::DR_BASE)) {
+                    fprintf(stderr, "mjmlx_batched_create error: MJMLX_DR_INVWEIGHT needs MJMLX_DR_BASE (mass scale)\n");
+                    delete handle;
+                    return nullptr;
+                }
                 auto er = std::make_shared<mjmlx::EnvRand>();
-                er->B = B; er->nb = model->model.nbody; er->nu = model->model.nu;
+                er->flags = flags;
+                er->B = B; er->nb = model->model.nbody; er->nu = model->model.nu; er->nv = nv;
                 er->mass.assign((size_t)B * er->nb, 1.0f);
                 er->com.assign((size_t)B * er->nb * 3, 0.0f);
                 er->fric.assign((size_t)B, 1.0f);
                 er->gain.assign((size_t)B * std::max(er->nu, 1), 1.0f);
-                if (model->mj_model) {
+                if ((flags & dr::DR_BASE) && model->mj_model) {
                     for (int j = 0; j < model->mj_model->njnt; j++)
                         if (model->mj_model->jnt_type[j] == mjJNT_FREE) er->free_dof.push_back(model->mj_model->jnt_dofadr[j]);
                 }
                 er->nfree = (int)er->free_dof.size();
                 er->drag.assign((size_t)B * er->nfree, 0.0f);
+                er->dscale.assign((size_t)B * nv, 1.0f);
+                er->ascale.assign((size_t)B * nv, 1.0f);
+                er->kscale.assign((size_t)B * nv, 1.0f);
+                er->grav.resize((size_t)B * 3);
+                for (int e = 0; e < B; e++) for (int k = 0; k < 3; k++) er->grav[e * 3 + k] = model->model.opt.gravity.size() > 0 ? (mx::eval(model->model.opt.gravity), model->model.opt.gravity.data<float>()[k]) : 0.0f;
+                // 接触solref/solimpの初期値: 最初の接触ペアの値(ペアが無ければMuJoCo既定)
+                float c0[7] = {0.02f, 1.0f, 0.9f, 0.95f, 0.001f, 0.5f, 2.0f};
+                model->model.init_cache();
+                if (!model->model.cache.collision_pairs.empty()) {
+                    const auto& cp = model->model.cache.collision_pairs[0];
+                    c0[0] = cp.solref[0]; c0[1] = cp.solref[1];
+                    for (int k = 0; k < 5; k++) c0[2 + k] = cp.solimp[k];
+                }
+                er->csr.resize((size_t)B * 7);
+                for (int e = 0; e < B; e++) std::copy(c0, c0 + 7, er->csr.begin() + e * 7);
                 er->upload();
                 handle->sim.env_rand = er;
             }
@@ -1615,7 +1671,7 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
 MJMLX_API void mjmlx_batched_step(MjmlxBatchedSim* sim, const float* ctrl_flat) { mjmlx_batched_step_n(sim, ctrl_flat, 1); }
 
 MJMLX_API int mjmlx_batched_set_env_params(MjmlxBatchedSim* sim, const int* env_idx, int n, const float* mass_scale, const float* com_delta, const float* friction_scale, const float* gain_scale) {
-    if (!sim || sim->cpu_mode || !sim->sim.env_rand || n < 0) return -1;
+    if (!sim || sim->cpu_mode || !sim->sim.env_rand || n < 0 || !(sim->sim.env_rand->flags & mjmlx::mkx_kernels::DR_BASE)) return -1;
     auto& er = *sim->sim.env_rand;
     if (!env_idx && n != er.B) return -1;
     for (int i = 0; i < n; i++) if (env_idx && (env_idx[i] < 0 || env_idx[i] >= er.B)) return -2;
@@ -1626,6 +1682,28 @@ MJMLX_API int mjmlx_batched_set_env_params(MjmlxBatchedSim* sim, const int* env_
         if (com_delta) std::copy(com_delta + (size_t)i * er.nb * 3, com_delta + (size_t)(i + 1) * er.nb * 3, er.com.begin() + e * er.nb * 3);
         if (friction_scale) er.fric[e] = friction_scale[i];
         if (gain_scale && er.nu > 0) std::copy(gain_scale + (size_t)i * er.nu, gain_scale + (size_t)(i + 1) * er.nu, er.gain.begin() + e * nug);
+    }
+    er.upload();
+    return 0;
+}
+
+MJMLX_API int mjmlx_batched_set_env_params_ex(MjmlxBatchedSim* sim, const int* env_idx, int n, const MjmlxEnvParamsEx* p) {
+    namespace dr = mjmlx::mkx_kernels;
+    if (!sim || sim->cpu_mode || !sim->sim.env_rand || n < 0 || !p) return -1;
+    auto& er = *sim->sim.env_rand;
+    if (!env_idx && n != er.B) return -1;
+    for (int i = 0; i < n; i++) if (env_idx && (env_idx[i] < 0 || env_idx[i] >= er.B)) return -2;
+    if ((p->dof_damping_scale && !(er.flags & dr::DR_DAMPING)) || (p->dof_armature_scale && !(er.flags & dr::DR_ARMATURE)) || (p->dof_stiffness_scale && !(er.flags & dr::DR_STIFFNESS)) ||
+        (p->gravity && !(er.flags & dr::DR_GRAVITY)) || ((p->contact_solref || p->contact_solimp) && !(er.flags & dr::DR_CONTACT))) return -1;
+    for (int i = 0; i < n; i++) {
+        size_t e = env_idx ? (size_t)env_idx[i] : (size_t)i;
+        auto cp = [&](const float* src, int per, std::vector<float>& dst) { if (src) std::copy(src + (size_t)i * per, src + (size_t)(i + 1) * per, dst.begin() + e * per); };
+        cp(p->dof_damping_scale, er.nv, er.dscale);
+        cp(p->dof_armature_scale, er.nv, er.ascale);
+        cp(p->dof_stiffness_scale, er.nv, er.kscale);
+        cp(p->gravity, 3, er.grav);
+        if (p->contact_solref) std::copy(p->contact_solref + (size_t)i * 2, p->contact_solref + (size_t)(i + 1) * 2, er.csr.begin() + e * 7);
+        if (p->contact_solimp) std::copy(p->contact_solimp + (size_t)i * 5, p->contact_solimp + (size_t)(i + 1) * 5, er.csr.begin() + e * 7 + 2);
     }
     er.upload();
     return 0;
