@@ -703,7 +703,7 @@ Data make_constraint(const Model& m, Data d) {
                 invw = iw[body1 * 2] + iw[body2 * 2];
             }
 
-            if (condim == 1 || m.opt.cone != ConeType::PYRAMIDAL) {
+            if (condim == 1) {  // 楕円錐のモデルもこのCPU/MLXパスではピラミッド錐で近似する(楕円錐はbatched GPUソルバのみ対応)
                 // Frictionless: single normal constraint row
                 auto [k, b, imp] = compute_kbi(m, solref0, solref1, si0, si1, si2, si3, si4, pos);
                 float r = std::max(invw * (1.0f - imp) / imp, MJMINVAL);

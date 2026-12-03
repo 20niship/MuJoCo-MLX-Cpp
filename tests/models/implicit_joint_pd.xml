@@ -1,0 +1,18 @@
+<!-- implicitfast: 関節PD(position actuator)。大きいkp/kv+大きいtimestepでEulerは発散、implicitは安定。接触なし。 -->
+<mujoco model="implicit_joint_pd">
+  <option timestep="0.02" integrator="implicitfast" gravity="0 0 -9.81"/>
+  <worldbody>
+    <body>
+      <joint name="j1" type="hinge" axis="0 1 0" damping="0.1"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1"/>
+      <body pos="0.3 0 0">
+        <joint name="j2" type="hinge" axis="0 1 0" damping="0.1"/>
+        <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="a1" joint="j1" kp="400" kv="20" gear="1"/>
+    <position name="a2" joint="j2" kp="400" kv="20" gear="2"/>
+  </actuator>
+</mujoco>

@@ -55,6 +55,7 @@ static uint32_t env_threadgroup(int B, const char* kernel = "", uint32_t def = 6
     uint32_t tg = getenv(key.c_str()) ? (uint32_t)atoi(getenv(key.c_str())) : def;
     return (tg > 0 && B % tg == 0) ? tg : 1u;
 }
+#include "compat/mkx_kernels/rand_flags.hpp"
 #include "compat/mkx_kernels/kinematics.hpp"
 #include "compat/mkx_kernels/euler.hpp"
 #include "compat/mkx_kernels/euler_devmem.hpp"
@@ -98,6 +99,35 @@ struct ForwardHostConsts {
     std::vector<std::vector<int>> body_dofs;
     int jnt_dofadr0 = 0;
 };
+
+// 流体力(opt.density/viscosity)のモデル定数。density,viscosityが共に0ならon=false(forwardカーネルは従来と同じ)。
+static mkx_kernels::FluidHost build_fluid_host(const Model& m) {
+    mkx_kernels::FluidHost fh;
+    if (m.opt.density == 0.0f && m.opt.viscosity == 0.0f) return fh;
+    fh.on = true;
+    fh.density = m.opt.density;
+    fh.viscosity = m.opt.viscosity;
+    mx::eval(m.opt.wind, m.body_ipos);
+    for (int k = 0; k < 3; k++) fh.wind[k] = m.opt.wind.data<float>()[k];
+    auto ip = m.body_ipos.data<float>();
+    fh.body_ipos.resize(m.nbody);
+    for (int b = 0; b < m.nbody; b++) for (int k = 0; k < 3; k++) fh.body_ipos[b][k] = ip[b * 3 + k];
+    if (m.ngeom > 0 && m.geom_fluid.size() > 0) {
+        mx::eval(m.geom_bodyid, m.geom_type, m.geom_size, m.geom_pos, m.geom_quat, m.geom_fluid);
+        auto gb = m.geom_bodyid.data<int>(); auto gt = m.geom_type.data<int>();
+        auto gs = m.geom_size.data<float>(); auto gp = m.geom_pos.data<float>();
+        auto gq = m.geom_quat.data<float>(); auto gf = m.geom_fluid.data<float>();
+        fh.geoms.resize(m.ngeom);
+        for (int g = 0; g < m.ngeom; g++) {
+            auto& o = fh.geoms[g];
+            o.body = gb[g]; o.type = gt[g];
+            for (int k = 0; k < 3; k++) { o.size[k] = gs[g * 3 + k]; o.pos[k] = gp[g * 3 + k]; }
+            for (int k = 0; k < 4; k++) o.quat[k] = gq[g * 4 + k];
+            for (int k = 0; k < 12; k++) o.fluid[k] = gf[g * 12 + k];
+        }
+    }
+    return fh;
+}
 
 // tendon(固定/空間)のGPU計算に要るモデル定数。tendonが無ければnten=0。
 static mkx_kernels::TendonHost build_tendon_host(const Model& m) {
@@ -258,6 +288,31 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
         }
     }
 
+    // MUSCLE gain/bias: gainprm/biasprmの先頭3要素をAFFINEとして誤読しないよう0にし、muscle用の不変値をact_lim.muscleへ集める。
+    if (nu > 0 && m.actuator_gaintype.size() > 0 && m.actuator_lengthrange.size() > 0) {
+        mx::eval(m.actuator_gaintype, m.actuator_biastype, m.actuator_gainprm, m.actuator_biasprm, m.actuator_lengthrange, m.actuator_acc0, m.actuator_trntype, m.actuator_trnid, m.actuator_gear);
+        auto gt = m.actuator_gaintype.data<int>(); auto bt = m.actuator_biastype.data<int>();
+        auto gp = m.actuator_gainprm.data<float>(); auto bp = m.actuator_biasprm.data<float>();
+        auto lr = m.actuator_lengthrange.data<float>(); auto acc0 = m.actuator_acc0.data<float>();
+        int ncol = (int)m.actuator_gainprm.shape(1);
+        for (int ai = 0; ai < nu; ai++) {
+            const bool g = gt[ai] == (int)GainType::MUSCLE, b = bt[ai] == (int)BiasType::MUSCLE;
+            if (!g && !b) continue;
+            mkx_kernels::MuscleAct mu;
+            mu.ai = ai; mu.gain = g; mu.bias = b; mu.acc0 = acc0[ai];
+            mu.lengthrange[0] = lr[ai * 2]; mu.lengthrange[1] = lr[ai * 2 + 1];
+            const float* p = (g ? gp : bp) + ai * ncol;  // 9個の共通prm(range,force,scale,lmin,lmax,vmax,fpmax,fvmax)。gain/bias両方MUSCLEなら同値が前提
+            mu.range[0] = p[0]; mu.range[1] = p[1]; mu.force = p[2]; mu.scale = p[3]; mu.lmin = p[4]; mu.lmax = p[5]; mu.vmax = p[6]; mu.fpmax = p[7]; mu.fvmax = p[8];
+            if (g) { k.act_gain0[ai] = k.act_gain1[ai] = k.act_gain2[ai] = 0.0f; }
+            if (b) { k.act_bias0[ai] = k.act_bias1[ai] = k.act_bias2[ai] = 0.0f; }
+            const int trnt = m.actuator_trntype.data<int>()[ai];
+            mu.gear = k.act_gear[ai];
+            if (trnt == 3) mu.ten = m.actuator_trnid.data<int>()[ai * 2];
+            else { mu.qa = k.act_qposadr[ai]; mu.da = k.act_dofadr[ai]; }
+            k.act_lim.muscle.push_back(mu);
+        }
+    }
+
     std::vector<int> dof_jntid(nv, -1);
     for (int j = 0; j < njnt; j++) {
         int jt = jt_ptr[j], da = jda_ptr[j];
@@ -388,10 +443,23 @@ MJMLX_NO_VECTORIZE static mx::array build_collision_pair_data(const Model& m) {
 }
 
 // solverカーネルのscratchレイアウト(GLSL版はefc長の配列7本)以上でなければならない。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。
-static int solver_scratch_per_env(const Model& m) {
+static int solver_scratch_per_env(const Model& m, bool elliptic) {
     int nv = m.nv;
     const int MAX_EFC = mkx_kernels::solver_max_efc_for(nv);
-    return mkx_kernels::solver_scratch_floats(nv, MAX_EFC);
+    return mkx_kernels::solver_scratch_floats(nv, MAX_EFC, elliptic);
+}
+
+// 楕円錐(cone="elliptic")としてGPUソルバで解くか。対応はcondim 1/3のペアのみ(法線+接線2の錐)。condim 2/4/6のペアがあるモデルは警告してモデル全体をピラミッド錐で解く。
+static bool solver_use_elliptic(const Model& m) {
+    if (m.opt.cone != ConeType::ELLIPTIC) return false;
+    m.init_cache();
+    for (const auto& cp : m.cache.collision_pairs) {
+        if (cp.condim != 1 && cp.condim != 3) {
+            fprintf(stderr, "[mjmlx WARNING] cone=elliptic is supported by the batched GPU solver only for condim 1/3 (found condim=%d); falling back to the pyramidal cone for the whole model.\n", (int)cp.condim);
+            return false;
+        }
+    }
+    return true;
 }
 
 // Build solver pair properties buffer (18 floats per pair)
@@ -434,15 +502,16 @@ static std::vector<float> build_solver_limit_table(const Model& m, int& n_out, i
     return tab;
 }
 
-// joint型の等式拘束テーブル(1本あたり20float): dof1, dof2(-1=なし), qposadr1, qposadr2, qpos0_1, qpos0_2, polycoef(5), solref(2), solimp(5), invweight, is_tendon。
+// joint型の等式拘束テーブル(1本あたり21float): dof1, dof2(-1=なし), qposadr1, qposadr2, qpos0_1, qpos0_2, polycoef(5), solref(2), solimp(5), invweight, is_tendon, 等式番号(eq_active用)。
 // tendon型はdof1/dof2をtendon番号、qpos0_*をtendon_length0として同じ表に載せる。connect/weld型はbuild_solver_cw_specsが別に扱う。
-static std::vector<float> build_solver_equality_table(const Model& m, int& n_out, int& nten_out) {
+static std::vector<float> build_solver_equality_table(const Model& m, int& n_out, int& nten_out, bool toggle) {
     std::vector<float> tab;
     n_out = 0; nten_out = 0;
     if ((m.opt.disableflags & DisableBit::EQUALITY) || m.cache.equality_cache.empty()) return tab;
     mx::eval(m.jnt_qposadr);
     auto jqa = m.jnt_qposadr.data<int>();
     for (const auto& e : m.cache.equality_cache) {
+        if (!e.active0 && !toggle) continue;  // eq_toggle無効なら初期無効の等式は行ごと作らない
         if (e.type == 3) {
             mx::eval(m.tendon_length0, m.tendon_invweight0);
             const float* tl0 = m.tendon_length0.data<float>();
@@ -455,6 +524,7 @@ static std::vector<float> build_solver_equality_table(const Model& m, int& n_out
             for (int k = 0; k < 5; k++) tab.push_back(e.solimp[k]);
             tab.push_back(tiw[e.id1] + (two ? tiw[e.id2] : 0.0f));
             tab.push_back(1.0f);
+            tab.push_back((float)e.eq_id);
             n_out++; nten_out++;
             continue;
         }
@@ -470,6 +540,7 @@ static std::vector<float> build_solver_equality_table(const Model& m, int& n_out
         for (int k = 0; k < 5; k++) tab.push_back(e.solimp[k]);
         tab.push_back(e.invweight);
         tab.push_back(0.0f);
+        tab.push_back((float)e.eq_id);
         n_out++;
     }
     return tab;
@@ -478,7 +549,7 @@ static std::vector<float> build_solver_equality_table(const Model& m, int& n_out
 // connect/weld型の等式拘束(1本あたり3行/6行)の静的な構造とfloat表(1本24float)。表の並びはmkx_kernels::gen_cw_blockが読む:
 // a1(3: body1側アンカー), a2(3: body2側アンカー), relquat(4), torquescale, solref(2), solimp(5), invweight並進, invweight回転, 予備4。
 // MuJoCoのmjModel.eq_dataはconnectが[body1アンカー, body2アンカー]、weldが[body2アンカー, body1アンカー, relpose(pos3+quat4), torquescale]の並び(weldは入れ替わる)。
-static std::vector<mkx_kernels::EqCwSpec> build_solver_cw_specs(const Model& m, std::vector<float>& tab) {
+static std::vector<mkx_kernels::EqCwSpec> build_solver_cw_specs(const Model& m, std::vector<float>& tab, bool toggle) {
     std::vector<mkx_kernels::EqCwSpec> specs;
     tab.clear();
     if ((m.opt.disableflags & DisableBit::EQUALITY) || m.cache.equality_cache.empty()) return specs;
@@ -487,7 +558,9 @@ static std::vector<mkx_kernels::EqCwSpec> build_solver_cw_specs(const Model& m, 
     const float* biw = m.body_invweight0.data<float>();
     for (const auto& e : m.cache.equality_cache) {
         if (e.type != 0 && e.type != 1) continue;
+        if (!e.active0 && !toggle) continue;
         mkx_kernels::EqCwSpec s;
+        s.eq_id = e.eq_id;
         s.weld = e.type == 1;
         s.b1 = e.id1; s.b2 = e.id2 < 0 ? 0 : e.id2;
         for (int side = 0; side < 2; side++) {
@@ -636,12 +709,17 @@ using KernelFn = mkx::fast::Kernel<>;
 
 struct BatchedStepContext {
     std::shared_ptr<EnvRand> er;  // nullptrならランダム化なし(カーネルは従来のまま)
+    std::shared_ptr<EqToggle> et;  // nullptrなら等式のenv別on/offなし(カーネルは従来のまま)
+    bool eq_toggle_in_kernel = false;  // 実際にsolverカーネルがeq_active入力を持つ(等式行が1本以上ある時)
+    std::shared_ptr<MocapBuf> mocap;  // nullptrならmocapなし(運動学カーネルは従来のまま)
     std::optional<KernelFn> kin_kernel;
     std::optional<KernelFn> euler_kernel;
     std::optional<KernelFn> euler_devmem_kernel;
+    std::vector<KernelFn> rk4_advance;  // RK4のみ(空ならEuler等): 段1..3と最終のqpos,qvel前進(mj_integratePos相当)。係数(A/B)はkernelごとのコンパイル時定数
     std::optional<KernelFn> euler_acc_kernel;  // solverのqaccをそのまま積分する軽量版(コレスキーをやり直さない)
     std::optional<KernelFn> forward_kernel;
     bool uses_devmem_euler = false;
+    bool euler_uses_ten = false, euler_uses_ctrl = false;  // implicit/implicitfastでtendon経由のD(ten_out)/gain2(ctrl)をEulerカーネルに渡す(無ければ従来の5入力)
     bool uses_gpu_forward = false;
 
     mx::array body_parentid = mx::zeros({1}, mx::int32);
@@ -677,6 +755,8 @@ struct BatchedStepContext {
     std::optional<KernelFn> collision_kernel;
     bool uses_gpu_collision = false;
     mx::array coll_pair_data = mx::zeros({1});
+    mx::array coll_hf_data = mx::zeros({1});  // hfield標高(hfieldがあるモデルだけ衝突カーネルに渡す)
+    bool coll_has_hfield = false;
     mx::array coll_mesh_verts = mx::zeros({1});
     mx::array coll_sdf_info = mx::zeros({1});
     mx::array coll_sdf_grid = mx::zeros({1});
@@ -704,9 +784,19 @@ struct BatchedStepContext {
     int nbody = 0, njnt = 0, nq = 0, nv = 0, nu = 0, ngeom = 0;
 };
 
-static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr, bool cfrc_wrench = false) {
+// 運動学カーネルの入力(mocapがあるモデルだけ末尾にmocap配列を足す)
+static std::vector<mx::array> kin_inputs(const BatchedStepContext& c, const mx::array& qpos_flat) {
+    std::vector<mx::array> v = {c.body_parentid, c.body_pos, c.body_quat, c.body_ipos, c.body_iquat, c.body_jntadr, c.body_jntnum,
+        c.jnt_type_arr, c.jnt_qposadr_arr, c.jnt_pos_arr, c.jnt_axis_arr, c.qpos0, c.geom_bodyid_arr, c.geom_pos_arr, c.geom_quat_arr, qpos_flat};
+    if (c.mocap) v.push_back(c.mocap->arr);
+    return v;
+}
+
+static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false, std::shared_ptr<EqToggle> et = nullptr) {
     auto ctx = std::make_shared<BatchedStepContext>();
     ctx->er = er;
+    ctx->mocap = mocap;
+    ctx->et = et;
     ctx->nbody = m.nbody;
     ctx->njnt = m.njnt;
     ctx->nq = m.nq;
@@ -749,7 +839,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     // large, we skip the GPU kernel and fall back to the scalar CPU path.
     int stack_bytes = m.nbody * 7 * 4;
     if (stack_bytes <= 24000) {
-        ctx->kin_kernel = mkx_kernels::make_kinematics_kernel(m.nbody, m.njnt, m.nq, m.ngeom);
+        ctx->kin_kernel = mkx_kernels::make_kinematics_kernel(m.nbody, m.njnt, m.nq, m.ngeom, mocap ? mocap->body : std::vector<int>{});
     }
 
     // Extract joint integration plan (shared by both euler kernel variants)
@@ -774,54 +864,105 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
 
     auto damp_ptr = m.dof_damping.data<float>();
     std::vector<float> damp_vals(damp_ptr, damp_ptr + m.nv);
+    std::vector<float> damp_joint = damp_vals;  // 関節damping分だけ(env別倍率の対象。actuator速度項は含まない)
     // MuJoCoのEulerは関節dampingだけを陰的に扱い、`eulerdamp`を無効にした模型(Go2など)ではそれも陽的になる。CPUと挙動を合わせるため、
     // Eulerかつeulerdamp無効のときは陰的dampingを入れない。implicit/implicitfastはactuatorの速度項も含めて陰的に扱う(下のブロック)。
     const bool integ_implicit = (m.opt.integrator == IntegratorType::IMPLICIT || m.opt.integrator == IntegratorType::IMPLICITFAST);
-    const bool euler_damp_off = (m.opt.integrator == IntegratorType::EULER) && (m.opt.disableflags & DisableBit::EULERDAMP);
-    if (euler_damp_off) std::fill(damp_vals.begin(), damp_vals.end(), 0.0f);
+    const bool is_rk4 = (m.opt.integrator == IntegratorType::RK4);
+    // RK4は陽的(mj_RungeKuttaは陰的dampingを使わない)なので、euler系カーネルのqaccをそのまま各段の加速度として使えるよう陰的dampingは入れない。
+    const bool euler_damp_off = ((m.opt.integrator == IntegratorType::EULER) && (m.opt.disableflags & DisableBit::EULERDAMP)) || is_rk4;
+    if (euler_damp_off) { std::fill(damp_vals.begin(), damp_vals.end(), 0.0f); std::fill(damp_joint.begin(), damp_joint.end(), 0.0f); }
 
-    // mujoco本家のimplicit/implicitfast(mj_implicitSkip https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_forward.c#L1799 がactuatorVelDeriv https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_derivative.c#L2503 でd(qfrc_actuator)/d(qvel)を陰的に畳み込む)相当をdof_dampingと同じ機構に便乗させて再現(本カーネルはintegrator設定無視でexplicitのままだったためUR5eのimplicitfast前提PDゲインが発散していた)。
-    if (integ_implicit && m.nu > 0 && m.actuator_biastype.size() > 0) {
-        mx::eval(m.actuator_biastype, m.actuator_biasprm, m.actuator_gaintype, m.actuator_gainprm,
-                 m.actuator_trntype, m.actuator_trnid, m.actuator_gear);
-        auto biastype_ptr = m.actuator_biastype.data<int32_t>();
-        auto biasprm_ptr = m.actuator_biasprm.data<float>();
-        auto gaintype_ptr = m.actuator_gaintype.data<int32_t>();
-        auto gainprm_ptr = m.actuator_gainprm.data<float>();
-        auto atrntype_ptr = m.actuator_trntype.data<int32_t>();
-        auto atrnid_ptr = m.actuator_trnid.data<int32_t>();
-        auto agear_ptr = m.actuator_gear.data<float>();
-        int bias_ncol = (int)m.actuator_biasprm.shape(1);
-        int gain_ncol = (int)m.actuator_gainprm.shape(1);
-        int gear_ncol = (int)m.actuator_gear.shape(1);
-        for (int ai = 0; ai < m.nu; ai++) {
-            int trnt = atrntype_ptr[ai];
-            if (trnt != 0 && trnt != 1) continue;  // JOINT/JOINTINPARENT以外(TENDON/SITE)は対象外
-            int ji = atrnid_ptr[ai * 2];
-            if (ji < 0 || ji >= m.njnt) continue;
-            float bias_vel = (biastype_ptr[ai] == 1) ? biasprm_ptr[ai * bias_ncol + 2] : 0.0f;  // 1=AFFINE
-            float gain_vel = (gaintype_ptr[ai] == 1) ? gainprm_ptr[ai * gain_ncol + 2] : 0.0f;   // 1=AFFINE
-            if (gain_vel != 0.0f) continue;  // gain2利用時はctrl依存になり定数補正では表現不可、未対応のまま安全側にスキップ
-            if (bias_vel == 0.0f) continue;
-            float gear = agear_ptr[ai * gear_ncol];
-            int da = da_ptr[ji];
-            damp_vals[da] += -bias_vel * gear * gear;
+    // mujoco本家のimplicit/implicitfast(mj_implicitSkip https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_forward.c#L1799)は (M - h*D) qacc = qfrc_smooth + qfrc_constraint を解く。
+    // D = d(qfrc_smooth)/d(qvel) = -diag(dof_damping) - sum_t damping_t J_t J_t^T + sum_a (bias_vel_a + gain_vel_a*ctrl_a) m_a m_a^T (m_a = gear*J_tendon または gear*e_dof。mjd_passive_vel / mjd_actuator_vel)。
+    // 対角分(関節damping、JOINT transmissionのbias_vel)はdof_dampingと同じ機構に畳み込む(従来のGLSLと同一)。tendon経由の分とgain2(ctrl依存)の分はImplicitDense(dense D)で実行時に足す。
+    // 未対応: Coriolis微分(mjd_rne_vel。implicitのみ。implicitfastはMuJoCoも省略)、SITE/SLIDERCRANK transmission、muscle gain、fluid受動力、forcerange飽和時の微分0化。
+    auto idd = std::make_shared<mkx_kernels::ImplicitDense>();
+    if (integ_implicit) {
+        idd->nu = m.nu;
+        idd->nten = m.ntendon;
+        idd->ctrl_limited.assign(std::max(m.nu, 1), 0);
+        idd->ctrl_lo.assign(std::max(m.nu, 1), 0.0f);
+        idd->ctrl_hi.assign(std::max(m.nu, 1), 0.0f);
+        std::vector<mkx_kernels::ImplicitDense::Ten> tens(m.ntendon);
+        std::vector<char> ten_used(m.ntendon, 0);
+        if (m.ntendon > 0) {
+            auto th = build_tendon_host(m);
+            for (int t = 0; t < m.ntendon; t++) {
+                tens[t].t = t;
+                tens[t].c0 = th.damping[t];
+                if (th.damping[t] != 0.0f) ten_used[t] = 1;
+                const int adr = th.adr[t], num = th.num[t];
+                if (th.wtype[adr] == mkx_kernels::TW_JOINT)  // 固定tendon: Jの非零はwrapしている関節のdofだけ
+                    for (int j = 0; j < num; j++) tens[t].dofs.push_back(th.jnt_dofadr[th.wobj[adr + j]]);
+            }
         }
+        if (m.nu > 0 && m.actuator_biastype.size() > 0) {
+            mx::eval(m.actuator_biastype, m.actuator_biasprm, m.actuator_gaintype, m.actuator_gainprm,
+                     m.actuator_trntype, m.actuator_trnid, m.actuator_gear, m.actuator_ctrllimited, m.actuator_ctrlrange);
+            auto biastype_ptr = m.actuator_biastype.data<int32_t>();
+            auto biasprm_ptr = m.actuator_biasprm.data<float>();
+            auto gaintype_ptr = m.actuator_gaintype.data<int32_t>();
+            auto gainprm_ptr = m.actuator_gainprm.data<float>();
+            auto atrntype_ptr = m.actuator_trntype.data<int32_t>();
+            auto atrnid_ptr = m.actuator_trnid.data<int32_t>();
+            auto agear_ptr = m.actuator_gear.data<float>();
+            auto clim_ptr = m.actuator_ctrllimited.data<int32_t>();
+            auto crange_ptr = m.actuator_ctrlrange.data<float>();
+            int bias_ncol = (int)m.actuator_biasprm.shape(1);
+            int gain_ncol = (int)m.actuator_gainprm.shape(1);
+            int gear_ncol = (int)m.actuator_gear.shape(1);
+            for (int ai = 0; ai < m.nu; ai++) {
+                int trnt = atrntype_ptr[ai];
+                if (trnt != 0 && trnt != 1 && trnt != 3) continue;  // JOINT/JOINTINPARENT/TENDON以外(SITE等)は対象外
+                int tid = atrnid_ptr[ai * 2];
+                if (trnt == 3 ? (tid < 0 || tid >= m.ntendon) : (tid < 0 || tid >= m.njnt)) continue;
+                float bias_vel = (biastype_ptr[ai] == 1) ? biasprm_ptr[ai * bias_ncol + 2] : 0.0f;  // 1=AFFINE
+                float gain_vel = (gaintype_ptr[ai] == 1) ? gainprm_ptr[ai * gain_ncol + 2] : 0.0f;   // 1=AFFINE
+                if (bias_vel == 0.0f && gain_vel == 0.0f) continue;
+                float gear = agear_ptr[ai * gear_ncol];
+                float g2 = gear * gear;
+                if (gain_vel != 0.0f) {  // ctrlでクランプした値を使う(mjd_actuator_velと同じ)
+                    idd->ctrl_limited[ai] = clim_ptr[ai] != 0;
+                    idd->ctrl_lo[ai] = crange_ptr[ai * 2]; idd->ctrl_hi[ai] = crange_ptr[ai * 2 + 1];
+                }
+                if (trnt == 3) {
+                    tens[tid].c0 += -bias_vel * g2;
+                    if (gain_vel != 0.0f) tens[tid].ck.push_back({ai, -gain_vel * g2});
+                    ten_used[tid] = 1;
+                } else {
+                    int da = da_ptr[tid];
+                    damp_vals[da] += -bias_vel * g2;
+                    if (gain_vel != 0.0f) idd->diags.push_back({da, {{ai, -gain_vel * g2}}});
+                }
+            }
+        }
+        for (int t = 0; t < m.ntendon; t++) if (ten_used[t] && (tens[t].c0 != 0.0f || !tens[t].ck.empty())) idd->tens.push_back(tens[t]);
     }
+
+    const bool rand_damp = er && (er->flags & mkx_kernels::DR_DAMPING);
+    ctx->euler_uses_ten = idd->uses_ten();
+    ctx->euler_uses_ctrl = idd->uses_ctrl();
 
     // Build Euler kernel — two tiers:
     //   nv ≤ 80:   thread-local kernel (fastest, everything in registers/stack)
     //   nv ≤ 2048: device-memory kernel (L in global GPU memory, vectors thread-local)
     int euler_stack = 2 * m.nv * m.nv + 4 * m.nv + m.nq;
     if (euler_stack * 4 <= 24000 && m.nv <= 80) {
-        ctx->euler_kernel = mkx_kernels::make_euler_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals);
+        ctx->euler_kernel = mkx_kernels::make_euler_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get());
         // 陰的なdamping/actuator速度項が無ければEulerの加速度は M^-1(qfrc_smooth+qfrc_constraint) でsolverのqaccと同じ。solverは収束許容まで解いているので再計算を省く
-        bool no_implicit = std::all_of(damp_vals.begin(), damp_vals.end(), [](float v) { return v == 0.0f; });
+        bool no_implicit = idd->empty() && std::all_of(damp_vals.begin(), damp_vals.end(), [](float v) { return v == 0.0f; });
         if (no_implicit && mkx_kernels::solver_use_shared(m.nv) && !getenv("MJMLX_EULER_EXACT"))
             ctx->euler_acc_kernel = mkx_kernels::make_euler_from_qacc_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj);
     } else if (m.nv <= EULER_DEVMEM_MAX_NV) {
-        ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals);
+        ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get());
         ctx->uses_devmem_euler = true;
+    }
+
+    if (is_rk4) {
+        // 係数: 段1..3は A={1/2,1/2,1}で直前の段のみ、最終は B={1/6,1/3,1/3,1/6}。
+        const float C[4][4] = {{0.5f, 0, 0, 0}, {0, 0.5f, 0, 0}, {0, 0, 1.0f, 0}, {1.0f / 6, 1.0f / 3, 1.0f / 3, 1.0f / 6}};
+        for (int k = 0; k < 4; k++) ctx->rk4_advance.push_back(mkx_kernels::make_rk4_advance_kernel(m.nv, m.nq, m.opt.timestep, C[k], C[k], s_qa, s_da, fj, bj));
     }
 
     // Build all-GLSL forward kernel whenever there's anything to collide (see ponytail note above the collision/solver gates below for why nv alone no longer excludes this path).
@@ -836,6 +977,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
 
         ForwardHostConsts fc = extract_forward_host_consts(m);
         ctx->ten = build_tendon_host(m);
+        const mkx_kernels::FluidHost fluid_host = build_fluid_host(m);
         ctx->forward_kernel = mkx_kernels::make_forward_kernel(
             m.nbody, m.nv, m.nq, m.nu, m.njnt, m.opt.timestep, fc.gravity,
             fc.body_parentid, fc.body_rootid, fc.body_mass, fc.body_inertia,
@@ -843,7 +985,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
             fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.body_dofs, fc.jnt_dofadr0,
             fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
-            fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er != nullptr, er ? er->free_dof : std::vector<int>{}, &fc.act_lim);
+            fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er ? er->flags : 0, er ? er->free_dof : std::vector<int>{}, &fc.act_lim, fluid_host.on ? &fluid_host : nullptr);
         ctx->uses_gpu_forward = true;
     }
 
@@ -868,10 +1010,30 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         mx::eval(ctx->coll_mesh_verts, ctx->coll_mesh_vertadr,
                  ctx->coll_mesh_vertnum, ctx->coll_geom_dataid, ctx->coll_geom_size);
 
+        // hfieldを含むペアのうち sphere/capsule/box のものだけ専用経路で処理する(他は接触なし。validate_modelが警告)。hfieldが無ければnullptrのまま。
+        mkx_kernels::HfieldHost hf_host;
+        for (const auto& cp : m.cache.collision_pairs) if (cp.type1 == 1 || cp.type2 == 1) ctx->coll_has_hfield = true;
+        if (ctx->coll_has_hfield) {
+            mx::eval(m.hfield_nrow, m.hfield_ncol, m.hfield_adr, m.hfield_size, m.hfield_data, m.geom_dataid);
+            const int* hn = m.hfield_nrow.data<int>(); const int* hc = m.hfield_ncol.data<int>(); const int* ha = m.hfield_adr.data<int>();
+            const float* hs = m.hfield_size.data<float>();
+            hf_host.nrow.assign(hn, hn + m.nhfield); hf_host.ncol.assign(hc, hc + m.nhfield); hf_host.adr.assign(ha, ha + m.nhfield);
+            hf_host.size.assign(hs, hs + 4 * m.nhfield);
+            const int* gdi = m.geom_dataid.data<int>();
+            for (int p = 0; p < (int)m.cache.collision_pairs.size(); p++) {
+                const auto& cp = m.cache.collision_pairs[p];
+                if (cp.type1 == 1 && (cp.type2 == 2 || cp.type2 == 3 || cp.type2 == 6))
+                    hf_host.pairs.push_back({cp.g1, cp.g2, cp.type2, p, gdi[cp.g1], cp.margin});
+            }
+            ctx->coll_hf_data = mx::astype(mx::flatten(m.hfield_data), mx::float32);
+            mx::eval(ctx->coll_hf_data);
+        }
+
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] collision: ngeom=%d pairs=%d\n", m.ngeom, (int)m.cache.collision_pairs.size());
         ctx->collision_kernel = mkx_kernels::make_collision_kernel(
             m.ngeom, (int)m.cache.collision_pairs.size(), MAX_CONTACTS_PER_ENV,
-            m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>());
+            m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>(),
+            ctx->coll_has_hfield ? &hf_host : nullptr, er ? er->flags : 0);
         ctx->uses_gpu_collision = true;
     }
 
@@ -892,14 +1054,16 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             ctx->ten_lim_tab = mx::array(tl.data(), {(int)tl.size()}, mx::float32);
             ctx->ten_fric_tab = mx::array(tf.data(), {(int)tf.size()}, mx::float32);
             mx::eval(ctx->ten_lim_tab, ctx->ten_fric_tab);
-            auto et = build_solver_equality_table(m, ctx->solver_neq, ctx->solver_nteq);
-            if (et.empty()) et.push_back(0.0f);
-            ctx->solver_eq_tab = mx::array(et.data(), {(int)et.size()}, mx::float32);
+            auto eqt = build_solver_equality_table(m, ctx->solver_neq, ctx->solver_nteq, et != nullptr);
+            if (eqt.empty()) eqt.push_back(0.0f);
+            ctx->solver_eq_tab = mx::array(eqt.data(), {(int)eqt.size()}, mx::float32);
             mx::eval(ctx->solver_eq_tab);
             std::vector<float> cwt;
-            ctx->solver_cw = build_solver_cw_specs(m, cwt);
+            ctx->solver_cw = build_solver_cw_specs(m, cwt, et != nullptr);
+            ctx->eq_toggle_in_kernel = et != nullptr && (ctx->solver_neq > 0 || !ctx->solver_cw.empty());
             if (!cwt.empty()) { ctx->solver_cw_tab = mx::array(cwt.data(), {(int)cwt.size()}, mx::float32); mx::eval(ctx->solver_cw_tab); }
         }
+        const bool use_elliptic = solver_use_elliptic(m);
         int raw_si = (solver_iters_override > 0) ? solver_iters_override : std::max(m.opt.iterations, 1);
         // モデル既定のiterations(CPU厳密Cholesky向けに100等)はGPUのCGソルバでは過大なので3で頭打ちにする。呼び出し側がsolver_iterationsで明示した値は尊重する(接触が複数重なると3回では収束せず速度が発散する場合がある)。
         // SDF接触は1ペアで多数点(sdf_initpoints)になり剛性も高いため、3回ではNewtonが収束せず発散/脱落する(SDFギアは5回以上で一致)。
@@ -907,17 +1071,26 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         int cgi = getenv("MJMLX_CGITERS") ? atoi(getenv("MJMLX_CGITERS")) : 30;  // CPUとの差を小さくするため十分に回す(CG_TOLで早期終了する)
         // frictionloss拘束(区分二次で飽和する)は有効/無効の切り替わりを反復で辿るため、3回では静止付近で1e-2級のずれが残る(8回で1e-4)。速度優先ならconfigのsolver_iterationsで下げられる。
         if (ctx->solver_nfl > 0 || ctx->solver_ntfl > 0) si = std::max(si, std::min(raw_si, 8));
-        ctx->solver_scratch_size = solver_scratch_per_env(m);
-        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, mkx_kernels::solver_max_efc_for(m.nv))) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
+        // 楕円錐は摩擦の側面/頂点/底面の切り替わりを反復で辿る(非共有メモリ版のCG近似Newtonでは3回だと静止摩擦が1e-2級ずれ、6回で厳密に一致する)。
+        if (use_elliptic && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 8));
+        ctx->solver_scratch_size = solver_scratch_per_env(m, use_elliptic);
+        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, mkx_kernels::solver_max_efc_for(m.nv), use_elliptic)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
         ctx->solver_pair_props = build_solver_pair_props(m);
         ctx->solver_body_dof_masks = build_body_dof_masks(m);
         ctx->solver_body_rootid = build_body_rootid(m);
+        if (er && (er->flags & mkx_kernels::DR_INVWEIGHT)) {
+            mx::eval(m.body_invweight0);
+            std::vector<float> iw(m.nbody);
+            for (int b = 0; b < m.nbody; b++) iw[b] = m.body_invweight0.data<float>()[b * 2];
+            er->body_iw = mx::array(iw.data(), {m.nbody}, mx::float32);
+            mx::eval(er->body_iw);
+        }
         mx::eval(ctx->solver_pair_props, ctx->solver_body_dof_masks, ctx->solver_body_rootid);
 
-        bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL);
+        bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL) || (m.opt.cone == ConeType::ELLIPTIC && !use_elliptic);  // 楕円錐非対応のモデルはピラミッド錐にフォールバック
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
         ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV)
                                            : mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
@@ -957,11 +1130,51 @@ static std::vector<mx::array> mkx_vmap_batch0(
     return results;
 }
 
+// mj_RungeKutta(engine_forward.c)相当: 状態(qpos,qvel)を中間値にして1step分のkernel列(kin->forward->collision->solver)を4回回し、
+// F=(qvel_k, qacc_k)の重み付き平均で最終状態を作る。各段は A={1/2,1/2,1}、最終は B={1/6,1/3,1/3,1/6}。
+// 位置は平均速度でmj_integratePos(quat正規化を含む)、速度は qvel0+h*平均加速度。
+// ponytail: actは各stepにつきEulerのまま(activationカーネルが段の外)。段ごとのactを進めるには各段でact_stepを呼ぶ必要がある。
+template <class MakeStage>
+static std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
+make_rk4_step(const std::shared_ptr<BatchedStepContext>& ctx, int B, int nq, int nv, MakeStage make_stage) {
+    using StepFn = std::function<std::vector<mx::array>(const std::vector<mx::array>&)>;
+    std::vector<StepFn> stage;
+    for (int k = 0; k < 4; k++) stage.push_back(make_stage(k + 1));
+    return [ctx, stage, B, nq, nv](const std::vector<mx::array>& state) -> std::vector<mx::array> {
+        auto qpos0 = mx::astype(mx::flatten(state[0]), mx::float32);
+        auto qvel0 = mx::astype(mx::flatten(state[1]), mx::float32);
+        auto grid = std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1};
+        auto tgroup = std::array<uint32_t, 3>{env_threadgroup(B), 1, 1};
+        // 段kの状態 = advance(k): a_0..a_(k-1), v_1..v_(k-1)から係数付きで作る(未使用入力はダミーのqvel0を渡す)
+        auto advance = [&](int k, const std::vector<mx::array>& a, const std::vector<mx::array>& v) {
+            std::vector<mx::array> in = {qpos0, qvel0};
+            for (int j = 0; j < 4; j++) in.push_back(j < (int)a.size() ? a[j] : qvel0);
+            for (int j = 1; j < 4; j++) in.push_back(j < (int)v.size() ? v[j] : qvel0);
+            auto raw = ctx->rk4_advance[k](mx::fast::kernel_inputs(in),
+                mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}}), grid, tgroup);
+            return mx::fast::kernel_outputs(raw);
+        };
+        auto o0 = stage[0]({qpos0, qvel0, state[2]});
+        std::vector<mx::array> v = {qvel0}, a = {o0[9]};
+        for (int k = 1; k <= 3; k++) {
+            auto nx = advance(k - 1, a, v);
+            v.push_back(nx[1]);
+            a.push_back(stage[k]({nx[0], nx[1], state[2]})[9]);
+        }
+        auto fin = advance(3, a, v);
+        std::vector<mx::array> out = {mx::reshape(fin[0], {B, nq}), mx::reshape(fin[1], {B, nv}), o0[2], o0[3], o0[4], o0[5], o0[6], o0[7], o0[8]};
+        // 1stepで4段分のグラフ(中間バッファ多数)になるので、step_nで未評価のまま積み上がってVkDeviceMemory枯渇しないよう毎step評価する。
+        for (const auto& o : out) mx::eval(o);
+        return out;
+    };
+}
+
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override, const void* owner,
-                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, bool cfrc_wrench) {
+                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, std::shared_ptr<MocapBuf> mocap, bool cfrc_wrench, std::shared_ptr<EqToggle> eq_toggle) {
     m.init_cache();
-    auto ctx = build_context(m, solver_iterations_override, env_rand, cfrc_wrench);
+    auto ctx = build_context(m, solver_iterations_override, env_rand, mocap, cfrc_wrench, eq_toggle);
+    if (mocap && !ctx->kin_kernel) throw std::runtime_error("mocap needs the GPU kinematics kernel");
     if (env_rand && !ctx->uses_gpu_forward) throw std::runtime_error("domain_rand needs the GPU forward kernel (the model must have collision pairs)");
     int B = num_envs;
 
@@ -1000,9 +1213,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                     (ng > 0) ? mx::Shape{B * ng * 3} : mx::Shape{1}, (ng > 0) ? mx::Shape{B * ng * 9} : mx::Shape{1},
                 };
                 auto raw = (*ctx->kin_kernel)(
-                    mx::fast::kernel_inputs({ctx->body_parentid, ctx->body_pos, ctx->body_quat, ctx->body_ipos, ctx->body_iquat,
-                     ctx->body_jntadr, ctx->body_jntnum, ctx->jnt_type_arr, ctx->jnt_qposadr_arr, ctx->jnt_pos_arr, ctx->jnt_axis_arr,
-                     ctx->qpos0, ctx->geom_bodyid_arr, ctx->geom_pos_arr, ctx->geom_quat_arr, mx::astype(mx::flatten(qpos), mx::float32)}),
+                    mx::fast::kernel_inputs(kin_inputs(*ctx, mx::astype(mx::flatten(qpos), mx::float32))),
                     mx::fast::kernel_shapes(shapes),
                     std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "KIN", 64u), 1, 1});
                 return mx::fast::kernel_outputs(raw);
@@ -1047,8 +1258,11 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             };
         }
 
-        std::function<std::vector<mx::array>(const std::vector<mx::array>&)> pipeline =
-            [ctx, vmapped_fwd, model_override, use_gpu_fwd, B, nq, nv, nu, nb, nj, ng, owner](
+        // kRk4はコンパイル時定数(Eulerでは従来と同じコードのまま、RK4のときだけ各段のqaccを末尾に追加で返す)。ownerは段ごとに別にする(MX_MARK_PERSISTENTのバッファが段間で衝突しないように)。
+        using StepFn = std::function<std::vector<mx::array>(const std::vector<mx::array>&)>;
+        auto make_pipeline = [&](auto rk4_tag, const void* owner) -> StepFn {
+        constexpr bool kRk4 = decltype(rk4_tag)::value;
+        return [ctx, vmapped_fwd, model_override, use_gpu_fwd, B, nq, nv, nu, nb, nj, ng, owner](
                 const std::vector<mx::array>& state) -> std::vector<mx::array>
         {
             auto qpos_batch = state[0];
@@ -1066,14 +1280,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 (ng > 0) ? mx::Shape{B * ng * 9} : mx::Shape{1},
             };
             auto kin_raw = (*ctx->kin_kernel)(
-                mx::fast::kernel_inputs({ctx->body_parentid, ctx->body_pos, ctx->body_quat,
-                 ctx->body_ipos, ctx->body_iquat,
-                 ctx->body_jntadr, ctx->body_jntnum,
-                 ctx->jnt_type_arr, ctx->jnt_qposadr_arr,
-                 ctx->jnt_pos_arr, ctx->jnt_axis_arr,
-                 ctx->qpos0,
-                 ctx->geom_bodyid_arr, ctx->geom_pos_arr, ctx->geom_quat_arr,
-                 qpos_flat}),
+                mx::fast::kernel_inputs(kin_inputs(*ctx, qpos_flat)),
                 mx::fast::kernel_shapes(kin_shapes),
                 std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "KIN", 64u), 1, 1}
             );
@@ -1103,12 +1310,15 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             mx::array qM_flat = mx::zeros({1});
             mx::array qfrc_smooth_flat = mx::zeros({1});
             mx::array qfrc_constraint_flat = mx::zeros({1});
+            mx::array ten_flat = mx::zeros({1});  // forwardのten_out(implicitのtendon経由Dに使う)
             mx::array solver_qacc = mx::zeros({1});
             bool have_solver_qacc = false;
             // touchセンサがあるときだけ接触配列(collision/solverの出力)をstepの出力に足す(無ければ追加コストなし)
             const BatchedSim* bsim = static_cast<const BatchedSim*>(owner);
             const bool want_con = bsim && bsim->sensor && sensor_needs_contacts(*bsim->sensor);
             std::optional<mx::array> con_data_o, con_cnt_o, con_fn_o;
+            bool have_ovf = false;
+            mx::array ovf_coll = mx::zeros({1}), ovf_solver = mx::zeros({1});  // 上限超過で落とした接触数(env別)。GPU衝突+ソルバ経路でだけ有効
             mx::array cfrc_ext_flat = mx::zeros({1});  // 接触が無い経路でだけ下でB*nb*6のゼロ配列にする(毎substep 1.4MBのホストでのゼロ埋めは約250us)
             mx::array subtree_com_out = mx::zeros({1});
             mx::array cinert_out = mx::zeros({1});
@@ -1134,7 +1344,14 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         fwd_shapes.push_back({B * mkx_kernels::tendon_scratch_floats(ctx->ten.nten, nv)});
                         if (ctx->ten.has_spatial) { fwd_in.push_back(mx::flatten(xpos)); fwd_in.push_back(mx::flatten(kin[7])); fwd_in.push_back(mx::flatten(kin[8])); }
                     }
-                    if (ctx->er) { fwd_in.push_back(ctx->er->mass_a); fwd_in.push_back(ctx->er->com_a); fwd_in.push_back(ctx->er->gain_a); if (ctx->er->nfree > 0) fwd_in.push_back(ctx->er->drag_a); }
+                    if (ctx->er) {
+                        const int rf = ctx->er->flags;
+                        if (rf & mkx_kernels::DR_BASE) { fwd_in.push_back(ctx->er->mass_a); fwd_in.push_back(ctx->er->com_a); fwd_in.push_back(ctx->er->gain_a); if (ctx->er->nfree > 0) fwd_in.push_back(ctx->er->drag_a); }
+                        if (rf & mkx_kernels::DR_DAMPING) fwd_in.push_back(ctx->er->dscale_a);
+                        if (rf & mkx_kernels::DR_ARMATURE) fwd_in.push_back(ctx->er->ascale_a);
+                        if (rf & mkx_kernels::DR_STIFFNESS) fwd_in.push_back(ctx->er->kscale_a);
+                        if (rf & mkx_kernels::DR_GRAVITY) fwd_in.push_back(ctx->er->grav_a);
+                    }
                     auto fwd_raw = (*ctx->forward_kernel)(
                         mx::fast::kernel_inputs(fwd_in),
                         mx::fast::kernel_shapes(fwd_shapes),
@@ -1156,6 +1373,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
 
                 qM_flat = fwd[0];
                 qfrc_smooth_flat = fwd[1];
+                if (has_ten) ten_flat = fwd[8];
                 // forwardの出力はSoA(成分*B+env)。solver/eulerはSoAのまま読み、state出力は転置してAoSに戻す。
                 auto fwd_aos = [&](int idx, int per, mx::Shape shp) { return mx::reshape(mx::transpose(mx::reshape(fwd[idx], {per, B})), shp); };
                 subtree_com_out = fwd_aos(2, nb * 3, {B, nb, 3});
@@ -1174,20 +1392,26 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                     int con_buf_sz = B * MAX_CONTACTS_PER_ENV * CONTACT_STRIDE;
                     std::vector<mx::array> coll;
                     {
-                        auto coll_raw = (*ctx->collision_kernel)(
-                            mx::fast::kernel_inputs({geom_xpos_flat, geom_xmat_flat,
+                        std::vector<mx::array> coll_in = {geom_xpos_flat, geom_xmat_flat,
                              ctx->coll_mesh_verts, ctx->coll_pair_data,
                              ctx->coll_mesh_vertadr, ctx->coll_mesh_vertnum,
                              ctx->coll_geom_dataid, ctx->coll_geom_size,
-                             ctx->coll_sdf_info, ctx->coll_sdf_grid}),
-                            mx::fast::kernel_shapes({{con_buf_sz}, {B}}),
+                             ctx->coll_sdf_info, ctx->coll_sdf_grid};
+                        if (ctx->coll_has_hfield) coll_in.push_back(ctx->coll_hf_data);
+                        if (ctx->er && (ctx->er->flags & mkx_kernels::DR_GEOM_SIZE)) coll_in.push_back(ctx->er->gsize_a);
+                        auto coll_raw = (*ctx->collision_kernel)(
+                            mx::fast::kernel_inputs(coll_in),
+                            mx::fast::kernel_shapes({{con_buf_sz}, {B}, {B}}),
                             std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
                         );
                         // shapeはcon_buf_sz(=B*MAX_CONTACTS_PER_ENV*CONTACT_STRIDE)固定のため永続化(issue #14)。
                         MX_MARK_PERSISTENT(coll_raw[0], owner);
                         MX_MARK_PERSISTENT(coll_raw[1], owner);
+                        MX_MARK_PERSISTENT(coll_raw[2], owner);
                         coll = mx::fast::kernel_outputs(coll_raw);
                         prof_stage("collision", coll);
+                        ovf_coll = coll[2];
+                        have_ovf = true;
                     }
 
                     if (ctx->uses_gpu_solver) {
@@ -1204,10 +1428,16 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                                  ctx->solver_limit_tab, ctx->solver_fric_tab, ctx->solver_eq_tab};
                             if (ctx->solver_ntlim + ctx->solver_ntfl + ctx->solver_nteq > 0) { solver_in.push_back(fwd[8]); solver_in.push_back(ctx->ten_lim_tab); solver_in.push_back(ctx->ten_fric_tab); }
                             if (!ctx->solver_cw.empty()) { solver_in.push_back(ctx->solver_cw_tab); solver_in.push_back(mx::flatten(kin[0])); solver_in.push_back(mx::flatten(kin[2])); solver_in.push_back(mx::flatten(kin[1])); }
-                            if (ctx->er) solver_in.push_back(ctx->er->fric_a);
+                            if (ctx->eq_toggle_in_kernel) solver_in.push_back(ctx->et->act_a);
+                            if (ctx->er) {
+                                const int rf = ctx->er->flags;
+                                if (rf & mkx_kernels::DR_BASE) solver_in.push_back(ctx->er->fric_a);
+                                if (rf & mkx_kernels::DR_CONTACT) solver_in.push_back(ctx->er->csr_a);
+                                if (rf & mkx_kernels::DR_INVWEIGHT) { solver_in.push_back(ctx->er->body_iw); solver_in.push_back(ctx->er->mass_a); }
+                            }
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
-                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}}),
+                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
                                 std::array<uint32_t, 3>{static_cast<uint32_t>(B * nv), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(nv), 1, 1}
                             );
                             // shapeは毎step固定のため永続化(issue #14)。
@@ -1215,15 +1445,17 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             MX_MARK_PERSISTENT(solver_raw[1], owner);
                             MX_MARK_PERSISTENT(solver_raw[2], owner);
                             MX_MARK_PERSISTENT(solver_raw[3], owner);
+                            MX_MARK_PERSISTENT(solver_raw[4], owner);
                             solver = mx::fast::kernel_outputs(solver_raw);
                             solver_qacc = solver[3];
+                            ovf_solver = solver[4];
                             have_solver_qacc = true;
                         }
                         qfrc_constraint_flat = solver[0];
                         prof_stage("solver", solver);
-                        if (want_con) { con_data_o = coll[0]; con_cnt_o = coll[1]; con_fn_o = solver[2]; }
                         std::vector<mx::array> cfrc_in = {coll[0], coll[1], solver[2], ctx->solver_pair_props};
                         if (ctx->cfrc_wrench) { cfrc_in.push_back(mx::flatten(subtree_com_out)); cfrc_in.push_back(ctx->solver_body_rootid); }
+                        if (want_con) { con_data_o = coll[0]; con_cnt_o = coll[1]; con_fn_o = solver[2]; }
                         auto cfrc_raw = (*ctx->cfrc_ext_kernel)(
                             mx::fast::kernel_inputs(cfrc_in),
                             mx::fast::kernel_shapes({{B * nb * 6}}),
@@ -1267,6 +1499,9 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 mx::astype(mx::flatten(qvel_batch), mx::float32),
                 mx::astype(mx::flatten(qpos_batch), mx::float32)
             };
+            if (ctx->er && (ctx->er->flags & mkx_kernels::DR_DAMPING)) euler_inputs.push_back(ctx->er->dscale_a);
+            if (ctx->euler_uses_ten) euler_inputs.push_back(ten_flat);
+            if (ctx->euler_uses_ctrl) euler_inputs.push_back(mx::astype(mx::flatten(ctrl_batch), mx::float32));
             std::vector<mx::array> euler;
             auto grid = std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1};
             auto tgroup = std::array<uint32_t, 3>{env_threadgroup(B), 1, 1};
@@ -1300,16 +1535,24 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             if (cfrc_ext_flat.size() != static_cast<int64_t>(B) * nb * 6) cfrc_ext_flat = mx::zeros({B * nb * 6});
             auto cfrc_ext_out = mx::reshape(cfrc_ext_flat, {B, nb, 6});
 
-            std::vector<mx::array> outs = {new_qpos, new_qvel, xpos_out, xquat_out,
+            std::vector<mx::array> out = {new_qpos, new_qvel, xpos_out, xquat_out,
                     subtree_com_out, cinert_out, cvel_out,
                     qfrc_actuator_out, cfrc_ext_out};
+            if constexpr (kRk4) out.push_back(euler[2]);  // この状態のqacc(AoS、B*nv)。RK4は[9]を固定で読むので超過カウンタより前
+            if (have_ovf || want_con) { out.push_back(ovf_coll); out.push_back(ovf_solver); }  // touch用の接触配列が続くときは位置固定のため常に出す(超過経路が無ければsize 1のダミー)
             if (want_con) {  // 接触が無いモデルは空配列(size 0)を返す
-                outs.push_back(con_data_o ? *con_data_o : mx::zeros({0}));
-                outs.push_back(con_cnt_o ? *con_cnt_o : mx::zeros({0}));
-                outs.push_back(con_fn_o ? *con_fn_o : mx::zeros({0}));
+                out.push_back(con_data_o ? *con_data_o : mx::zeros({0}));
+                out.push_back(con_cnt_o ? *con_cnt_o : mx::zeros({0}));
+                out.push_back(con_fn_o ? *con_fn_o : mx::zeros({0}));
             }
-            return outs;
+            return out;
         };
+        };
+        StepFn pipeline = make_pipeline(std::false_type{}, owner);
+        if (!ctx->rk4_advance.empty()) {
+            if (!use_gpu_fwd) throw std::runtime_error("RK4 needs the GPU forward kernel");
+            pipeline = make_rk4_step(ctx, B, nq, nv, [&](int k) { return make_pipeline(std::true_type{}, static_cast<const char*>(owner) + k); });
+        }
 
         // mx::compile fuses ops (reshape, astype, etc.) in the computation graph.
         // For nv≤80 (vmap path), this provides significant speedup by fusing many
@@ -1435,24 +1678,41 @@ void EnvRand::upload() {
         for (int e = 0; e < B; e++) for (int k = 0; k < per; k++) t[(size_t)k * B + e] = h[(size_t)e * per + k];
         return mx::array(t.data(), {(int)t.size()}, mx::float32);
     };
-    mass_a = soa(mass, nb);
-    com_a = soa(com, nb * 3);
-    fric_a = mx::array(fric.data(), {B}, mx::float32);
-    gain_a = soa(gain, std::max(nu, 1));
-    if (nfree > 0) drag_a = soa(drag, nfree);
-    mx::eval(mass_a, com_a, fric_a, gain_a);
-    if (nfree > 0) mx::eval(drag_a);
+    std::vector<mx::array> ev;
+    if (flags & mkx_kernels::DR_BASE) {
+        mass_a = soa(mass, nb);
+        com_a = soa(com, nb * 3);
+        fric_a = mx::array(fric.data(), {B}, mx::float32);
+        gain_a = soa(gain, std::max(nu, 1));
+        ev.insert(ev.end(), {mass_a, com_a, fric_a, gain_a});
+        if (nfree > 0) { drag_a = soa(drag, nfree); ev.push_back(drag_a); }
+    }
+    if (flags & mkx_kernels::DR_DAMPING) { dscale_a = soa(dscale, nv); ev.push_back(dscale_a); }
+    if (flags & mkx_kernels::DR_ARMATURE) { ascale_a = soa(ascale, nv); ev.push_back(ascale_a); }
+    if (flags & mkx_kernels::DR_STIFFNESS) { kscale_a = soa(kscale, nv); ev.push_back(kscale_a); }
+    if (flags & mkx_kernels::DR_GRAVITY) { grav_a = soa(grav, 3); ev.push_back(grav_a); }
+    if (flags & mkx_kernels::DR_GEOM_SIZE) { gsize_a = soa(gsize, ng * 3); ev.push_back(gsize_a); }
+    if (flags & mkx_kernels::DR_CONTACT) { csr_a = mx::array(csr.data(), {(int)csr.size()}, mx::float32); ev.push_back(csr_a); }
+    for (auto& a : ev) mx::eval(a);
+}
+
+void EqToggle::upload() {
+    std::vector<float> t(act.size());
+    for (int e = 0; e < B; e++) for (int k = 0; k < neq; k++) t[(size_t)k * B + e] = act[(size_t)e * neq + k];
+    act_a = mx::array(t.data(), {(int)std::max<size_t>(t.size(), 1)}, mx::float32);
+    mx::eval(act_a);
 }
 
 // FILTER/FILTEREXACT/INTEGRATORのactuatorがあればactivationカーネルを作ってsim.act/act_stepを設定する。無ければ何もしない(追加コスト0)。
 static void setup_activation(BatchedSim& sim, const Model& m) {
     if (m.nu == 0 || m.na == 0 || m.actuator_dyntype.size() == 0 || m.actuator_actadr.size() == 0) return;
-    mx::eval(m.actuator_dyntype, m.actuator_dynprm, m.actuator_actadr, m.actuator_actlimited, m.actuator_actrange, m.actuator_ctrllimited, m.actuator_ctrlrange);
+    mx::eval(m.actuator_dyntype, m.actuator_dynprm, m.actuator_actadr, m.actuator_actlimited, m.actuator_actearly, m.actuator_actrange, m.actuator_ctrllimited, m.actuator_ctrlrange);
     const int* dyn = m.actuator_dyntype.data<int>();
     const float* prm = m.actuator_dynprm.data<float>();
     const int* adr = m.actuator_actadr.data<int>();
     const int* alim = m.actuator_actlimited.data<int>();
     const float* arange = m.actuator_actrange.data<float>();
+    const int* early = m.actuator_actearly.data<int>();
     const int* clim = m.actuator_ctrllimited.data<int>();
     const float* crange = m.actuator_ctrlrange.data<float>();
     const bool clamp_ctrl = !(m.opt.disableflags & DisableBit::CLAMPCTRL);
@@ -1460,11 +1720,11 @@ static void setup_activation(BatchedSim& sim, const Model& m) {
     bool any = false;
     for (int i = 0; i < m.nu; i++) {
         auto& a = acts[i];
-        a.dyntype = dyn[i]; a.adr = adr[i]; a.tau = prm[i * 10];
-        a.ctrllimited = clamp_ctrl && clim[i]; a.actlimited = alim[i] != 0;
+        a.dyntype = dyn[i]; a.adr = adr[i]; a.tau = prm[i * 10]; a.tau_deact = prm[i * 10 + 1]; a.smoothing = prm[i * 10 + 2];
+        a.ctrllimited = clamp_ctrl && clim[i]; a.actlimited = alim[i] != 0; a.actearly = early[i] != 0;
         a.ctrlrange[0] = crange[i * 2]; a.ctrlrange[1] = crange[i * 2 + 1];
         a.actrange[0] = arange[i * 2]; a.actrange[1] = arange[i * 2 + 1];
-        if (a.adr >= 0 && a.dyntype >= 1 && a.dyntype <= 3) any = true;
+        if (a.adr >= 0 && a.dyntype >= 1 && a.dyntype <= 4) any = true;
     }
     if (!any) return;
     const int B = sim.num_envs, nu = m.nu, na = m.na;
@@ -1556,23 +1816,81 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
             }
 
             if (config->domain_rand) {
+                namespace dr = mjmlx::mkx_kernels;
+                static_assert(MJMLX_DR_BASE == dr::DR_BASE && MJMLX_DR_DAMPING == dr::DR_DAMPING && MJMLX_DR_ARMATURE == dr::DR_ARMATURE && MJMLX_DR_STIFFNESS == dr::DR_STIFFNESS &&
+                              MJMLX_DR_GRAVITY == dr::DR_GRAVITY && MJMLX_DR_CONTACT == dr::DR_CONTACT && MJMLX_DR_GEOM_SIZE == dr::DR_GEOM_SIZE && MJMLX_DR_INVWEIGHT == dr::DR_INVWEIGHT, "MJMLX_DR_*とカーネル側のビットがずれている");
+                const int flags = config->domain_rand;
+                if ((flags & dr::DR_INVWEIGHT) && !(flags & dr::DR_BASE)) {
+                    fprintf(stderr, "mjmlx_batched_create error: MJMLX_DR_INVWEIGHT needs MJMLX_DR_BASE (mass scale)\n");
+                    delete handle;
+                    return nullptr;
+                }
                 auto er = std::make_shared<mjmlx::EnvRand>();
-                er->B = B; er->nb = model->model.nbody; er->nu = model->model.nu;
+                er->flags = flags;
+                er->B = B; er->ng = model->model.ngeom; er->nb = model->model.nbody; er->nu = model->model.nu; er->nv = nv;
                 er->mass.assign((size_t)B * er->nb, 1.0f);
                 er->com.assign((size_t)B * er->nb * 3, 0.0f);
                 er->fric.assign((size_t)B, 1.0f);
                 er->gain.assign((size_t)B * std::max(er->nu, 1), 1.0f);
-                if (model->mj_model) {
+                if ((flags & dr::DR_BASE) && model->mj_model) {
                     for (int j = 0; j < model->mj_model->njnt; j++)
                         if (model->mj_model->jnt_type[j] == mjJNT_FREE) er->free_dof.push_back(model->mj_model->jnt_dofadr[j]);
                 }
                 er->nfree = (int)er->free_dof.size();
                 er->drag.assign((size_t)B * er->nfree, 0.0f);
+                er->dscale.assign((size_t)B * nv, 1.0f);
+                er->ascale.assign((size_t)B * nv, 1.0f);
+                er->kscale.assign((size_t)B * nv, 1.0f);
+                er->grav.resize((size_t)B * 3);
+                for (int e = 0; e < B; e++) for (int k = 0; k < 3; k++) er->grav[e * 3 + k] = model->model.opt.gravity.size() > 0 ? (mx::eval(model->model.opt.gravity), model->model.opt.gravity.data<float>()[k]) : 0.0f;
+                // 接触solref/solimpの初期値: 最初の接触ペアの値(ペアが無ければMuJoCo既定)
+                float c0[7] = {0.02f, 1.0f, 0.9f, 0.95f, 0.001f, 0.5f, 2.0f};
+                model->model.init_cache();
+                if (!model->model.cache.collision_pairs.empty()) {
+                    const auto& cp = model->model.cache.collision_pairs[0];
+                    c0[0] = cp.solref[0]; c0[1] = cp.solref[1];
+                    for (int k = 0; k < 5; k++) c0[2 + k] = cp.solimp[k];
+                }
+                if (flags & dr::DR_GEOM_SIZE) {
+                    if (!model->mj_model) { fprintf(stderr, "mjmlx_batched_create error: DR_GEOM_SIZE needs the mjModel\n"); delete handle; return nullptr; }
+                    er->gsize.resize((size_t)B * er->ng * 3);
+                    for (int e = 0; e < B; e++) for (int k = 0; k < er->ng * 3; k++) er->gsize[(size_t)e * er->ng * 3 + k] = (float)model->mj_model->geom_size[k];
+                }
+                er->csr.resize((size_t)B * 7);
+                for (int e = 0; e < B; e++) std::copy(c0, c0 + 7, er->csr.begin() + e * 7);
                 er->upload();
                 handle->sim.env_rand = er;
             }
+            if (config->eq_toggle) {
+                auto et = std::make_shared<mjmlx::EqToggle>();
+                et->B = B; et->neq = model->model.neq;
+                et->act.resize((size_t)B * et->neq);
+                for (int e = 0; e < B; e++)
+                    for (int k = 0; k < et->neq; k++)
+                        et->act[(size_t)e * et->neq + k] = (model->model.eq_active0.empty() || model->model.eq_active0[k]) ? 1.0f : 0.0f;
+                et->upload();
+                handle->sim.eq_toggle = et;
+            }
+            if (model->mj_model && model->mj_model->nmocap > 0) {
+                const mjModel* mm = model->mj_model;
+                auto mc = std::make_shared<mjmlx::MocapBuf>();
+                mc->B = B; mc->nmocap = (int)mm->nmocap;
+                mc->body.assign(mc->nmocap, 0);
+                mc->init.assign((size_t)mc->nmocap * 7, 0.f);
+                for (int b = 0; b < mm->nbody; b++) {
+                    int k = mm->body_mocapid[b];
+                    if (k < 0) continue;
+                    mc->body[k] = b;
+                    for (int i = 0; i < 3; i++) mc->init[k * 7 + i] = (float)mm->body_pos[b * 3 + i];
+                    for (int i = 0; i < 4; i++) mc->init[k * 7 + 3 + i] = (float)mm->body_quat[b * 4 + i];
+                }
+                mc->host.resize((size_t)B * mc->nmocap * 7);
+                for (int e = 0; e < B; e++) std::copy(mc->init.begin(), mc->init.end(), mc->host.begin() + (size_t)e * mc->nmocap * 7);
+                mc->upload();
+                handle->sim.mocap = mc;
+            }
             handle->sim.compiled_step = mjmlx::make_batched_step(
-                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, config->cfrc_wrench != 0);
+                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, handle->sim.mocap, config->cfrc_wrench != 0, handle->sim.eq_toggle);
             handle->mj_model = model->mj_model;
             handle->sim.sensor = mjmlx::make_sensor_ctx(model->mj_model, B);
             mjmlx::setup_activation(handle->sim, model->model);
@@ -1582,6 +1900,21 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
     } catch (const std::exception& e) {
         fprintf(stderr, "mjmlx_batched_create error: %s\n", e.what());
         return nullptr;
+    }
+}
+
+// MJMLX_WARN_OVERFLOW=1のときだけ、step毎に超過カウンタをevalして(同期あり)初回超過で1回だけstderrに警告する。既定では何もしない。
+static bool warn_overflow_on() { static const bool on = getenv("MJMLX_WARN_OVERFLOW") && atoi(getenv("MJMLX_WARN_OVERFLOW")) != 0; return on; }
+static void check_overflow_warn(const mjmlx::BatchedSim& s) {
+    static bool warned = false;
+    if (warned || s.overflow_coll.size() != s.num_envs || s.overflow_solver.size() != s.num_envs) return;
+    mx::array c = s.overflow_coll, v = s.overflow_solver;
+    mx::eval(c, v);
+    double tc = 0, tv = 0; int ne = 0;
+    for (int e = 0; e < s.num_envs; e++) { tc += c.data<float>()[e]; tv += v.data<float>()[e]; if (c.data<float>()[e] + v.data<float>()[e] > 0) ne++; }
+    if (tc + tv > 0) {
+        warned = true;
+        fprintf(stderr, "[mjmlx WARNING] contact overflow: %d env(s), %.0f contact(s) dropped by collision buffer (max %d/env), %.0f by solver rows (shallowest penetrations dropped first). Raise MJMLX_MAX_EFC or reduce contacts. See mjmlx_batched_get_contact_overflow.\n", ne, tc, mjmlx::MAX_CONTACTS_PER_ENV, tv);
     }
 }
 
@@ -1605,7 +1938,7 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
     // 同じctrlをn回使うので配列は1つだけ作る(substepごとに作るとホスト->GPU転送のたびにキューの完了待ちが入る)
     mx::array ctrl = (ctrl_flat && nu > 0)
         ? mx::reshape(mx::array(ctrl_flat, {B * nu}, mx::float32), {B, nu})
-        : mx::zeros({B, ctrl_dim});
+        : (s.ctrl_held.size() > 0 ? s.ctrl_held : mx::zeros({B, ctrl_dim}));
 
     for (int i = 0; i < n; i++) {
         if (s.sensor) mjmlx::sensor_before_step(*s.sensor, s);
@@ -1625,14 +1958,16 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
         if (results.size() > 6) s.cvel = results[6];
         if (results.size() > 7) s.qfrc_actuator = results[7];
         if (results.size() > 8) s.cfrc_ext = results[8];
-        if (results.size() > 11) { s.con_data = results[9]; s.con_cnt = results[10]; s.con_fn = results[11]; }
+        if (results.size() > 10) { s.overflow_coll = results[9]; s.overflow_solver = results[10]; }
+        if (results.size() > 13) { s.con_data = results[11]; s.con_cnt = results[12]; s.con_fn = results[13]; }
+        if (warn_overflow_on()) check_overflow_warn(s);
     }
 }
 
 MJMLX_API void mjmlx_batched_step(MjmlxBatchedSim* sim, const float* ctrl_flat) { mjmlx_batched_step_n(sim, ctrl_flat, 1); }
 
 MJMLX_API int mjmlx_batched_set_env_params(MjmlxBatchedSim* sim, const int* env_idx, int n, const float* mass_scale, const float* com_delta, const float* friction_scale, const float* gain_scale) {
-    if (!sim || sim->cpu_mode || !sim->sim.env_rand || n < 0) return -1;
+    if (!sim || sim->cpu_mode || !sim->sim.env_rand || n < 0 || !(sim->sim.env_rand->flags & mjmlx::mkx_kernels::DR_BASE)) return -1;
     auto& er = *sim->sim.env_rand;
     if (!env_idx && n != er.B) return -1;
     for (int i = 0; i < n; i++) if (env_idx && (env_idx[i] < 0 || env_idx[i] >= er.B)) return -2;
@@ -1643,6 +1978,29 @@ MJMLX_API int mjmlx_batched_set_env_params(MjmlxBatchedSim* sim, const int* env_
         if (com_delta) std::copy(com_delta + (size_t)i * er.nb * 3, com_delta + (size_t)(i + 1) * er.nb * 3, er.com.begin() + e * er.nb * 3);
         if (friction_scale) er.fric[e] = friction_scale[i];
         if (gain_scale && er.nu > 0) std::copy(gain_scale + (size_t)i * er.nu, gain_scale + (size_t)(i + 1) * er.nu, er.gain.begin() + e * nug);
+    }
+    er.upload();
+    return 0;
+}
+
+MJMLX_API int mjmlx_batched_set_env_params_ex(MjmlxBatchedSim* sim, const int* env_idx, int n, const MjmlxEnvParamsEx* p) {
+    namespace dr = mjmlx::mkx_kernels;
+    if (!sim || sim->cpu_mode || !sim->sim.env_rand || n < 0 || !p) return -1;
+    auto& er = *sim->sim.env_rand;
+    if (!env_idx && n != er.B) return -1;
+    for (int i = 0; i < n; i++) if (env_idx && (env_idx[i] < 0 || env_idx[i] >= er.B)) return -2;
+    if ((p->dof_damping_scale && !(er.flags & dr::DR_DAMPING)) || (p->dof_armature_scale && !(er.flags & dr::DR_ARMATURE)) || (p->dof_stiffness_scale && !(er.flags & dr::DR_STIFFNESS)) ||
+        (p->gravity && !(er.flags & dr::DR_GRAVITY)) || (p->geom_size && !(er.flags & dr::DR_GEOM_SIZE)) || ((p->contact_solref || p->contact_solimp) && !(er.flags & dr::DR_CONTACT))) return -1;
+    for (int i = 0; i < n; i++) {
+        size_t e = env_idx ? (size_t)env_idx[i] : (size_t)i;
+        auto cp = [&](const float* src, int per, std::vector<float>& dst) { if (src) std::copy(src + (size_t)i * per, src + (size_t)(i + 1) * per, dst.begin() + e * per); };
+        cp(p->dof_damping_scale, er.nv, er.dscale);
+        cp(p->dof_armature_scale, er.nv, er.ascale);
+        cp(p->dof_stiffness_scale, er.nv, er.kscale);
+        cp(p->gravity, 3, er.grav);
+        cp(p->geom_size, er.ng * 3, er.gsize);
+        if (p->contact_solref) std::copy(p->contact_solref + (size_t)i * 2, p->contact_solref + (size_t)(i + 1) * 2, er.csr.begin() + e * 7);
+        if (p->contact_solimp) std::copy(p->contact_solimp + (size_t)i * 5, p->contact_solimp + (size_t)(i + 1) * 5, er.csr.begin() + e * 7 + 2);
     }
     er.upload();
     return 0;
@@ -1662,6 +2020,25 @@ MJMLX_API int mjmlx_batched_set_free_drag(MjmlxBatchedSim* sim, const int* env_i
     er.upload();
     return 0;
 }
+
+// 等式拘束のenv別on/off。env_idx<0で全env。eq_toggle=1で作ったGPUシムのみ。戻り値: 0=OK, -1=無効/CPUモード, -2=env_idxかeq_idが範囲外。
+MJMLX_API int mjmlx_batched_set_eq_active(MjmlxBatchedSim* sim, int env_idx, int eq_id, int active) {
+    if (!sim || sim->cpu_mode || !sim->sim.eq_toggle) return -1;
+    auto& et = *sim->sim.eq_toggle;
+    if (env_idx >= et.B || eq_id < 0 || eq_id >= et.neq) return -2;
+    for (int e = (env_idx < 0 ? 0 : env_idx); e < (env_idx < 0 ? et.B : env_idx + 1); e++) et.act[(size_t)e * et.neq + eq_id] = active ? 1.0f : 0.0f;
+    et.upload();
+    return 0;
+}
+
+MJMLX_API int mjmlx_batched_get_eq_active(const MjmlxBatchedSim* sim, int env_idx, int eq_id) {
+    if (!sim || sim->cpu_mode || !sim->sim.eq_toggle) return -1;
+    auto& et = *sim->sim.eq_toggle;
+    if (env_idx < 0 || env_idx >= et.B || eq_id < 0 || eq_id >= et.neq) return -2;
+    return et.act[(size_t)env_idx * et.neq + eq_id] > 0.5f ? 1 : 0;
+}
+
+MJMLX_API int mjmlx_batched_num_eq(const MjmlxBatchedSim* sim) { return (sim && sim->sim.eq_toggle) ? sim->sim.eq_toggle->neq : 0; }
 
 MJMLX_API int mjmlx_batched_num_free_joints(const MjmlxBatchedSim* sim) {
     return (sim && sim->sim.env_rand) ? sim->sim.env_rand->nfree : 0;
@@ -1789,6 +2166,19 @@ MJMLX_API const float* mjmlx_batched_get_qfrc_actuator(const MjmlxBatchedSim* si
     mx::eval(sim->sim.qfrc_actuator);
     if (n_out) *n_out = sim->sim.num_envs * sim->sim.model->nv;
     return (sim->sim.qfrc_actuator.size() > 0) ? sim->sim.qfrc_actuator.data<float>() : nullptr;
+}
+
+// 直近のstepで上限超過のため落とした接触数をenv別に返す。coll_out: 衝突カーネルのバッファ(128/env)あふれ、solver_out: ソルバの拘束行(72/256)あふれ(各B要素、不要ならNULL)。
+// 呼ぶとevalして同期するので毎stepは呼ばないこと。戻り値: 0=成功, -1=無効(CPUモード/GPU衝突+ソルバ経路でない)。
+MJMLX_API int mjmlx_batched_get_contact_overflow(const MjmlxBatchedSim* sim, float* coll_out, float* solver_out) {
+    if (!sim || sim->cpu_mode) return -1;
+    const auto& s = sim->sim;
+    if (s.overflow_coll.size() != s.num_envs || s.overflow_solver.size() != s.num_envs) return -1;
+    mx::array c = s.overflow_coll, v = s.overflow_solver;
+    mx::eval(c, v);
+    if (coll_out) std::copy(c.data<float>(), c.data<float>() + s.num_envs, coll_out);
+    if (solver_out) std::copy(v.data<float>(), v.data<float>() + s.num_envs, solver_out);
+    return 0;
 }
 
 MJMLX_API const float* mjmlx_batched_get_cfrc_ext(const MjmlxBatchedSim* sim, int* n_out) {
@@ -2057,6 +2447,12 @@ MJMLX_API void mjmlx_batched_reset(MjmlxBatchedSim* sim, const int* reset_mask) 
 
     s.qpos = mx::reshape(mx::array(qp.data(), {B * nq}, mx::float32), {B, nq});
     s.qvel = mx::reshape(mx::array(qv.data(), {B * nv}, mx::float32), {B, nv});
+    if (s.mocap) {  // mj_resetDataと同じく、mocapはbody_pos/body_quatに戻る
+        auto& mc = *s.mocap;
+        size_t n = (size_t)mc.nmocap * 7;
+        for (int i = 0; i < B; i++) if (reset_mask[i]) std::copy(mc.init.begin(), mc.init.end(), mc.host.begin() + i * n);
+        mc.upload();
+    }
     if (s.act_step) {
         int na = s.model->na;
         mx::eval(s.act);
@@ -2065,6 +2461,114 @@ MJMLX_API void mjmlx_batched_reset(MjmlxBatchedSim* sim, const int* reset_mask) 
             if (reset_mask[i]) std::fill(ac.begin() + i * na, ac.begin() + (i + 1) * na, 0.0f);
         s.act = mx::reshape(mx::array(ac.data(), {B * na}, mx::float32), {B, na});
     }
+}
+
+MJMLX_API int mjmlx_batched_num_mocap(const MjmlxBatchedSim* sim) {
+    if (!sim) return 0;
+    return sim->cpu_mode ? sim->cpu_model->nmocap : (sim->sim.mocap ? sim->sim.mocap->nmocap : 0);
+}
+
+// env_idx>=0: そのenvの nmocap*3 / nmocap*4。env_idx<0: 全env分(env主: [env][nmocap][3 or 4])。
+MJMLX_API int mjmlx_batched_set_mocap(MjmlxBatchedSim* sim, int env_idx, const float* pos, const float* quat) {
+    if (!sim) return -1;
+    const int nm = mjmlx_batched_num_mocap(sim), B = sim->cpu_mode ? (int)sim->cpu_datas.size() : sim->sim.num_envs;
+    if (nm == 0 || env_idx >= B) return -1;
+    const int e0 = env_idx < 0 ? 0 : env_idx, e1 = env_idx < 0 ? B : env_idx + 1;
+    for (int e = e0; e < e1; e++) {
+        const size_t o = (size_t)(e - e0);
+        if (sim->cpu_mode) {
+            mjData* d = sim->cpu_datas[e];
+            if (pos) for (int i = 0; i < nm * 3; i++) d->mocap_pos[i] = pos[o * nm * 3 + i];
+            if (quat) for (int i = 0; i < nm * 4; i++) d->mocap_quat[i] = quat[o * nm * 4 + i];
+        } else {
+            auto& h = sim->sim.mocap->host;
+            for (int k = 0; k < nm; k++) {
+                if (pos) for (int i = 0; i < 3; i++) h[((size_t)e * nm + k) * 7 + i] = pos[(o * nm + k) * 3 + i];
+                if (quat) for (int i = 0; i < 4; i++) h[((size_t)e * nm + k) * 7 + 3 + i] = quat[(o * nm + k) * 4 + i];
+            }
+        }
+    }
+    if (!sim->cpu_mode) sim->sim.mocap->upload();
+    return 0;
+}
+
+MJMLX_API int mjmlx_batched_get_mocap(const MjmlxBatchedSim* sim, int env_idx, float* pos, float* quat) {
+    if (!sim) return -1;
+    const int nm = mjmlx_batched_num_mocap(sim), B = sim->cpu_mode ? (int)sim->cpu_datas.size() : sim->sim.num_envs;
+    if (nm == 0 || env_idx >= B) return -1;
+    const int e0 = env_idx < 0 ? 0 : env_idx, e1 = env_idx < 0 ? B : env_idx + 1;
+    for (int e = e0; e < e1; e++) {
+        const size_t o = (size_t)(e - e0);
+        for (int k = 0; k < nm; k++) {
+            if (sim->cpu_mode) {
+                const mjData* d = sim->cpu_datas[e];
+                if (pos) for (int i = 0; i < 3; i++) pos[(o * nm + k) * 3 + i] = (float)d->mocap_pos[k * 3 + i];
+                if (quat) for (int i = 0; i < 4; i++) quat[(o * nm + k) * 4 + i] = (float)d->mocap_quat[k * 4 + i];
+            } else {
+                const auto& h = sim->sim.mocap->host;
+                if (pos) for (int i = 0; i < 3; i++) pos[(o * nm + k) * 3 + i] = h[((size_t)e * nm + k) * 7 + i];
+                if (quat) for (int i = 0; i < 4; i++) quat[(o * nm + k) * 4 + i] = h[((size_t)e * nm + k) * 7 + 3 + i];
+            }
+        }
+    }
+    return 0;
+}
+
+MJMLX_API int mjmlx_batched_num_keyframes(const MjmlxBatchedSim* sim) {
+    if (!sim) return 0;
+    const mjModel* m = sim->cpu_mode ? sim->cpu_model : sim->mj_model;
+    return m ? (int)m->nkey : 0;
+}
+
+// mj_resetDataKeyframeのbatched版。key_ids[env]が0以上のenvだけ、そのkeyframeのqpos/qvel/act/mocap/ctrlをコピーする(負のenvは変更しない)。
+// ctrlはstepにctrl=NULLを渡したときに使われる(stepがctrlを引数で受ける設計のため)。戻り値: 0=OK, -1=不正, -2=key idが範囲外。
+MJMLX_API int mjmlx_batched_reset_keyframe(MjmlxBatchedSim* sim, const int* key_ids) {
+    if (!sim || !key_ids) return -1;
+    const mjModel* mm = sim->cpu_mode ? sim->cpu_model : sim->mj_model;
+    if (!mm) return -1;
+    const int B = sim->cpu_mode ? (int)sim->cpu_datas.size() : sim->sim.num_envs;
+    for (int e = 0; e < B; e++) if (key_ids[e] >= mm->nkey) return -2;
+    if (sim->cpu_mode) {
+        for (int e = 0; e < B; e++) if (key_ids[e] >= 0) mj_resetDataKeyframe(mm, sim->cpu_datas[e], key_ids[e]);
+        cpu_gather_state(sim);
+        return 0;
+    }
+    auto& s = sim->sim;
+    const int nq = mm->nq, nv = mm->nv, nu = mm->nu, na = mm->na, nm = (int)mm->nmocap, ncd = std::max(nu, 1);
+    mx::eval(s.qpos, s.qvel);
+    std::vector<float> qp(s.qpos.data<float>(), s.qpos.data<float>() + (size_t)B * nq);
+    std::vector<float> qv(s.qvel.data<float>(), s.qvel.data<float>() + (size_t)B * nv);
+    std::vector<float> ac, ct;
+    const bool has_act = s.act_step && na > 0;
+    if (has_act) { mx::eval(s.act); ac.assign(s.act.data<float>(), s.act.data<float>() + (size_t)B * na); }
+    const bool has_ctrl = nu > 0;
+    if (has_ctrl) {
+        if (s.ctrl_held.size() > 0) { mx::eval(s.ctrl_held); ct.assign(s.ctrl_held.data<float>(), s.ctrl_held.data<float>() + (size_t)B * ncd); }
+        else ct.assign((size_t)B * ncd, 0.f);
+    }
+    std::vector<int> reset_one(B, 0);
+    for (int e = 0; e < B; e++) {
+        const int k = key_ids[e];
+        if (k < 0) continue;
+        reset_one[e] = 1;
+        for (int i = 0; i < nq; i++) qp[(size_t)e * nq + i] = (float)mm->key_qpos[(size_t)k * nq + i];
+        for (int i = 0; i < nv; i++) qv[(size_t)e * nv + i] = (float)mm->key_qvel[(size_t)k * nv + i];
+        if (has_act) for (int i = 0; i < na; i++) ac[(size_t)e * na + i] = (float)mm->key_act[(size_t)k * na + i];
+        if (has_ctrl) for (int i = 0; i < nu; i++) ct[(size_t)e * ncd + i] = (float)mm->key_ctrl[(size_t)k * nu + i];
+        if (s.mocap) {
+            for (int j = 0; j < nm; j++) {
+                for (int i = 0; i < 3; i++) s.mocap->host[((size_t)e * nm + j) * 7 + i] = (float)mm->key_mpos[((size_t)k * nm + j) * 3 + i];
+                for (int i = 0; i < 4; i++) s.mocap->host[((size_t)e * nm + j) * 7 + 3 + i] = (float)mm->key_mquat[((size_t)k * nm + j) * 4 + i];
+            }
+        }
+    }
+    if (s.sensor) mjmlx::sensor_mark_reset(*s.sensor, reset_one.data(), B);
+    s.qpos = mx::reshape(mx::array(qp.data(), {B * nq}, mx::float32), {B, nq});
+    s.qvel = mx::reshape(mx::array(qv.data(), {B * nv}, mx::float32), {B, nv});
+    if (has_act) s.act = mx::reshape(mx::array(ac.data(), {B * na}, mx::float32), {B, na});
+    if (has_ctrl) s.ctrl_held = mx::reshape(mx::array(ct.data(), {B * ncd}, mx::float32), {B, ncd});
+    if (s.mocap) s.mocap->upload();
+    return 0;
 }
 
 MJMLX_API int mjmlx_batched_num_act(const MjmlxBatchedSim* sim) {
