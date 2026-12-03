@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Model I/O: load MuJoCo C models and convert to MLX arrays.
+// Model I/O: load MuJoCo C models and convert to GPU arrays.
 // Port of Python mjmlx._src.io (put_model, make_data, put_data).
 
 #include "internal.h"
@@ -281,6 +281,7 @@ static Model convert_model(mjModel* m) {
     model.opt.solver = static_cast<SolverType>(m->opt.solver);
     model.opt.disableflags = m->opt.disableflags;
     model.opt.impratio = static_cast<float>(m->opt.impratio);
+    model.opt.cone = (m->opt.cone == mjCONE_ELLIPTIC) ? ConeType::ELLIPTIC : ConeType::PYRAMIDAL;
     model.opt.wind = to_mx_f(m->opt.wind, 3);
     model.opt.viscosity = static_cast<float>(m->opt.viscosity);
     model.opt.density = static_cast<float>(m->opt.density);
@@ -430,6 +431,7 @@ static Model convert_model(mjModel* m) {
         model.geom_solref = to_mx_f2(m->geom_solref, (int)m->ngeom, 2);
         model.geom_solimp = to_mx_f2(m->geom_solimp, (int)m->ngeom, 5);
         model.geom_priority = to_mx_i(m->geom_priority, (int)m->ngeom);
+        model.geom_fluid = to_mx_f2(m->geom_fluid, (int)m->ngeom, 12);
         model.geom_margin = to_mx_f(m->geom_margin, (int)m->ngeom);
         model.geom_gap = to_mx_f(m->geom_gap, (int)m->ngeom);
         model.geom_contype = to_mx_i(m->geom_contype, (int)m->ngeom);
@@ -558,16 +560,31 @@ static void validate_model(const mjModel* m) {
     }
 
     // batched GPU経路が無視する機能。いずれもモデルは読めるが結果はMuJoCoと一致しない。
-    // integratorはEuler/implicit/implicitfastのみ(RK4はスカラー経路のみ。batchedではEulerとして積分される)。
-    if (m->opt.integrator == mjINT_RK4)
-        fprintf(stderr, "[mjmlx WARNING] integrator=RK4 -- the batched GPU path integrates with Euler instead (RK4 only in the scalar path).\n");
-    // elliptic coneはbatched GPUソルバが法線行のみ(摩擦行なし)で解くため、摩擦が効かない。
-    if (m->opt.cone == mjCONE_ELLIPTIC)
-        fprintf(stderr, "[mjmlx WARNING] cone=elliptic -- the batched GPU solver builds only normal rows (no friction rows), so contact friction is ignored; use cone=pyramidal.\n");
-    if (has_hfield)
-        fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms -- the batched GPU collision kernel ignores them (no contacts; cameras still render them).\n");
-    if (m->opt.density != 0 || m->opt.viscosity != 0 || m->opt.wind[0] != 0 || m->opt.wind[1] != 0 || m->opt.wind[2] != 0)
-        fprintf(stderr, "[mjmlx WARNING] opt.wind/density/viscosity are non-zero -- fluid forces are not computed (ignored).\n");
+    // integratorはEuler/RK4/implicit/implicitfastに対応。RK4はmj_RungeKutta相当で位置・速度を4段で進めるが、actuatorのactivation(na>0)は各step Euler(1段)のまま。
+    if (m->opt.integrator == mjINT_RK4 && m->na > 0)
+        fprintf(stderr, "[mjmlx WARNING] integrator=RK4 with na=%d activation states -- qpos/qvel use RK4 but act is advanced once per step (Euler), not per RK4 stage.\n", (int)m->na);
+    // elliptic coneはbatched GPUソルバがcondim 1/3(法線+接線2)のペアだけ対応する。condim 2/4/6を含むモデルは全体をピラミッド錐で解く(batched.cpp solver_use_elliptic)。スカラー/vmapパスは常にピラミッド錐。
+    if (m->opt.cone == mjCONE_ELLIPTIC) {
+        bool other_condim = false;
+        for (int g = 0; g < m->ngeom; g++) other_condim |= (m->geom_condim[g] != 1 && m->geom_condim[g] != 3);
+        for (int p = 0; p < m->npair; p++) other_condim |= (m->pair_dim[p] != 1 && m->pair_dim[p] != 3);
+        if (other_condim)
+            fprintf(stderr, "[mjmlx WARNING] cone=elliptic with condim other than 1/3 -- the batched GPU solver supports elliptic cones only for condim 1/3, so the whole model is solved with pyramidal cones instead.\n");
+    }
+    // hfieldはsphere/capsule/boxとの接触だけbatched GPU衝突カーネルが対応する。他の形状(contype/conaffinityが合うもの)との接触は出ない。
+    if (has_hfield) {
+        bool unsupported = false;
+        for (int h = 0; h < m->ngeom && !unsupported; h++) {
+            if (m->geom_type[h] != mjGEOM_HFIELD) continue;
+            for (int g = 0; g < m->ngeom; g++) {
+                int t = m->geom_type[g];
+                if (g == h || t == mjGEOM_SPHERE || t == mjGEOM_CAPSULE || t == mjGEOM_BOX || t == mjGEOM_PLANE) continue;
+                if ((m->geom_contype[h] & m->geom_conaffinity[g]) || (m->geom_contype[g] & m->geom_conaffinity[h])) { unsupported = true; break; }
+            }
+        }
+        if (unsupported)
+            fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms that can collide with ellipsoid/cylinder/mesh/hfield/sdf geoms -- the batched GPU collision kernel supports hfield only against sphere/capsule/box (those other pairs give no contacts; cameras still render them).\n");
+    }
 
     // sensorはbatched経路(mjmlx_batched_get_sensordata)のみ対応。単体経路では計算しない。
     if (m->nsensor > 0)
