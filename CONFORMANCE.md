@@ -17,7 +17,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | implicit / implicitfast | Partial | M - h*D を解く(D = 関節damping + JOINT/TENDON transmissionのactuator速度微分(bias_vel, gain2*ctrl) + tendon damper。tendon経由は密なD)。implicitはCoriolis微分(mjd_rne_vel)を省略しimplicitfastと同じ近似。SITE transmission/muscle/fluid/forcerange飽和時の微分は未対応 |
 | RK4 | Partial | `mj_RungeKutta` equivalent (4 stages, full forward incl. collision/solver per stage; ball/free quaternions via `mj_integratePos`), ~3-4x the step cost. Actuator activation (`na>0`) is still advanced once per step (Euler), not per stage (warns at load) |
 | Actuators: position/velocity/motor (stateless), gear, ctrl/force limits | Yes | `ctrlrange` (honours `clampctrl` disable) and `forcerange` clamps are compile-time `#define`s in the forward kernel (zero cost without limits); `test_actuator_limits`. `actrange` is handled by the activation kernel |
-| Actuator activation dynamics (FILTER/FILTEREXACT/INTEGRATOR), actrange, actearly | Yes (batched GPU) | `act` is integrated per substep by a generated kernel (per-actuator dyntype expanded at kernel build time; zero cost when `na==0`); `mjmlx_batched_get_act/set_act/num_act`, reset zeroes it; validated vs `mj_step` in `test_actuator_activation`. `actearly=true` passes the next activation (`mj_nextActivation`, actrange-clamped) to the force, validated in `test_actuator_actearly`. Not supported: MUSCLE/USER dyntype, `actnum>1` (a warning is printed for MUSCLE) |
+| Actuator activation dynamics (FILTER/FILTEREXACT/INTEGRATOR), actrange, actearly | Yes (batched GPU) | `act` is integrated per substep by a generated kernel (per-actuator dyntype expanded at kernel build time; zero cost when `na==0`); `mjmlx_batched_get_act/set_act/num_act`, reset zeroes it; validated vs `mj_step` in `test_actuator_activation`. `actearly=true` passes the next activation (`mj_nextActivation`, actrange-clamped) to the force, validated in `test_actuator_actearly`. Not supported: MUSCLE dyntype (warns), and USER dyntype / `actnum>1` (warns). `actnum>1` only occurs with USER dyntype (standard dyntypes have `actnum<=1`), whose `mjcb_act_dyn` is a CPU callback that cannot run in the GPU batch, so it is out of scope by design |
 | MUSCLE | No | warns at load |
 | Transmission: JOINT, TENDON, SITE | Yes | `gpu_vs_cpu_tendon_*` |
 
@@ -33,7 +33,8 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | plane vs sphere / ellipsoid / mesh | Yes | generic support function の1ペア1接触 (mesh は最深頂点のみ。MuJoCo C は複数点) |
 | sphere/capsule vs box | Yes | analytic closest point |
 | sphere-sphere, sphere-capsule, capsule-capsule | Yes | analytic (MuJoCo `mjc_SphereSphere` 等相当)。`test_contact_compare` で接触数・法線(geom1→geom2)・dist を MuJoCo C と比較。平行カプセルは重なり区間の両端の最大2点 (MuJoCo C は部分重なりで端点を斜めに結ぶ癖があり位置が異なる) |
-| convex pairs (box, cylinder, ellipsoid, mesh) | Partial | GJK/EPA の1ペア1接触 (MuJoCo C の `mjc_BoxBox` 等は複数点)。分離側(margin内)の法線は geom1→geom2 |
+| box vs box / capsule vs box | Yes | MuJoCo `mjc_BoxBox`(面クリップ・辺-辺、最大16点で打ち切り、ドライバ側の外側/重複接触除去込み)と `mjc_CapsuleBox`(最近接点+低角度時の2点目、最大2点)の移植。`test_contact_compare` のシナリオとランダム姿勢fuzzで接触数・位置・法線・dist がCと一致 |
+| convex pairs (cylinder, ellipsoid, mesh, sphere-cylinder等) | Partial | GJK/EPA の1ペア1接触。MuJoCo C も multiccd off(既定)では `mjc_Convex` が1点なので接触数は一致。接触位置はEPAの実装差でCと数cmずれうる(法線・distは一致)。分離側(margin内)の法線は geom1→geom2 |
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
 | Heightfield contacts | Partial | hfield vs sphere / capsule / box (`test_hfield_contact`, per-triangle-prism GJK, up to 50 contacts per pair like MuJoCo). hfield vs ellipsoid / cylinder / mesh gives no contacts (warns at load); cameras render hfields |
 | Contacts per env | Partial | collision buffer holds 128 contacts/env and solver rows are capped (72 for `nv <= 32`, else 256; `MJMLX_MAX_EFC` lowers it). Surplus contacts are dropped **shallowest penetration first** (equality/frictionloss/limit rows are always kept before contacts); MuJoCo C keeps all. Dropped counts per env: `mjmlx_batched_get_contact_overflow`; `MJMLX_WARN_OVERFLOW=1` prints a one-time `[mjmlx WARNING]` (syncs every step). `MJMLX_OVERFLOW_PRIORITY=0` restores the old index-order truncation. `test_contact_overflow` |
@@ -56,7 +57,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 
 ## Sensors (batched only)
 
-IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint and ball pos/vel, actuator pos/vel, subtreecom: 19 types, `test_sensors`, G1's built-in MJCF sensors in `model_sensors_g1`. Not supported: force, torque, touch, rangefinder, camera sensors.
+IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint and ball pos/vel, actuator pos/vel, subtreecom, touch, rangefinder, camprojection: 22 types, `test_sensors`, G1's built-in MJCF sensors in `model_sensors_g1`. Not supported: force, torque, other camera sensors.
 
 ## Robots in the RL environments
 

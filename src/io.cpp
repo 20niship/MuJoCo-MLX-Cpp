@@ -538,6 +538,12 @@ static void validate_model(const mjModel* m) {
     }
     if (has_site_trn && m->nsite == 0)
         fprintf(stderr, "[mjmlx WARNING] Model has SITE transmission but no sites -- actuator will produce zero force.\n");
+    // 標準dyntype(none/integrator/filter/filterexact/muscle)のactnumは<=1。actnum>1になるのはUSER dyntype(mjcb_act_dynコールバック)だけ。
+    for (int i = 0; i < m->nu; i++)
+        if (m->actuator_dyntype[i] == mjDYN_USER || m->actuator_actnum[i] > 1) {
+            fprintf(stderr, "[mjmlx WARNING] Model has USER dyntype / actnum>1 actuators -- unsupported in the batched path (mjcb_act_dyn is a CPU callback that cannot run on the GPU); activation stays at zero.\n");
+            break;
+        }
     if (has_muscle)
         fprintf(stderr, "[mjmlx WARNING] Model has MUSCLE actuators -- act_dot not computed, activation stays at zero.\n");
 
