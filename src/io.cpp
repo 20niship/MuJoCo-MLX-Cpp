@@ -386,6 +386,8 @@ static Model convert_model(mjModel* m) {
         model.actuator_forcerange = to_mx_f2(m->actuator_forcerange, (int)m->nu, 2);
         model.actuator_actadr = to_mx_i(m->actuator_actadr, (int)m->nu);
         model.actuator_actnum = to_mx_i(m->actuator_actnum, (int)m->nu);
+        model.actuator_lengthrange = to_mx_f2(m->actuator_lengthrange, (int)m->nu, 2);
+        model.actuator_acc0 = to_mx_f(m->actuator_acc0, (int)m->nu);
         model.actuator_actearly = to_mx_byte(m->actuator_actearly, (int)m->nu);
         model.actuator_actlimited = to_mx_byte(m->actuator_actlimited, (int)m->nu);
         model.actuator_actrange = to_mx_f2(m->actuator_actrange, (int)m->nu, 2);
@@ -528,11 +530,10 @@ static void validate_model(const mjModel* m) {
     // CYLINDER geom collision is now supported (Phase 3.2)
 
     // Check for unsupported actuator types
-    bool has_tendon_trn = false, has_muscle = false, has_site_trn = false;
+    bool has_tendon_trn = false, has_site_trn = false;
     for (int i = 0; i < m->nu; i++) {
         if (m->actuator_trntype[i] == mjTRN_TENDON) has_tendon_trn = true;
         if (m->actuator_trntype[i] == mjTRN_SITE) has_site_trn = true;
-        if (m->actuator_gaintype[i] == mjGAIN_MUSCLE) has_muscle = true;
     }
     if (has_site_trn && m->nsite == 0)
         fprintf(stderr, "[mjmlx WARNING] Model has SITE transmission but no sites -- actuator will produce zero force.\n");
@@ -542,8 +543,6 @@ static void validate_model(const mjModel* m) {
             fprintf(stderr, "[mjmlx WARNING] Model has USER dyntype / actnum>1 actuators -- unsupported in the batched path (mjcb_act_dyn is a CPU callback that cannot run on the GPU); activation stays at zero.\n");
             break;
         }
-    if (has_muscle)
-        fprintf(stderr, "[mjmlx WARNING] Model has MUSCLE actuators -- act_dot not computed, activation stays at zero.\n");
 
     // Check for spatial tendons (wrapping geometry types other than JOINT)
     if (m->nwrap > 0) {
