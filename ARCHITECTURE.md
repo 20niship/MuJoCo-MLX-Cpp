@@ -81,6 +81,7 @@ Subtle pitfall: per-thread early-exit decisions must be uniform across the workg
 - Physics and rendering share one `VkQueue` and both are GPU-bound, so an async pipeline would only hide the render share (2 of 11 ms for front 64 px) at the cost of observation lag; not implemented. Re-running kinematics before rendering costs 0.2-0.3 ms at 4096 envs, so reusing physics outputs was also dropped.
 - The camera Vulkan device is injected into mkx at model load (`MJMLX_CAMERA_DEVICE=0` disables). `MJMLX_BUILD_CAMERA=OFF` swaps in `camera_stub.cpp`.
 - Spatial tendons are drawn as cylinders from per-(env, tendon) paths computed on the GPU.
+- Lights and cameras follow `mj_camlight` (fixed/track/trackcom/targetbody/targetbodycom) per env and frame: a compute pass writes `light_pos/dir` per (env, light) from body `xpos/xmat`, and `subtree_com` is rebuilt in the shader from a static (body, mass, ipos) table (`comtab`). Models whose lights sit on the world body in fixed mode (and have no trackcom camera) build the shader without `DYN_LIGHTS`/`HAS_COM`, so they keep the old static-light path. Spot cones and attenuation are not modelled (every light is a point/directional light).
 
 ## Sensors
 
