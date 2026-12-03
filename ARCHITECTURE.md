@@ -5,7 +5,7 @@ Design notes for MuJoCo-MLX-Cpp: how the batched GPU simulation is structured an
 ## Scope
 
 - **GPU backend: Vulkan only.** Tensors and kernels run on [`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan) (MKX, an MLX-style API on Vulkan compute; GLSL kernels via `mkx::fast`). The earlier Metal/MLX backend was removed (#30).
-- **Batched only.** The single-env pipeline (`mjmlx_step`, `mjmlx_forward`, scalar RK4/implicit, ...) was removed; those entry points throw ("Single-env MLX pipeline removed"). Everything runs through `mjmlx_batched_*` / `mjb_batched_*`. A batch of 1 is valid.
+- **Batched only.** The single-env pipeline (`mjmlx_step`, `mjmlx_forward`, scalar RK4/implicit, ...) was removed, and the `mjmlx_step/forward/step1/step2/kinematics/rne_post_constraint/grad_step` declarations are gone from `mjmlx.h`. `mjb_step` etc. on an MLX-backend `MjbData` only print an error to stderr. Everything runs through `mjmlx_batched_*` / `mjb_batched_*`. A batch of 1 is valid.
 - **float32 on the GPU**, compared against MuJoCo C (float64) in tests.
 - `src/smooth.cpp`, `solver.cpp`, `constraint.cpp`, `collision.cpp`, `passive.cpp`, `scan.cpp` are leftovers of the removed single-env pipeline and are **not built** (see `MJMLX_SOURCES` in `CMakeLists.txt`).
 
@@ -96,7 +96,7 @@ The GPU engine is checked against MuJoCo C by running both on the same model and
 
 ## Known issues and future work
 
-- Not in the batched path: equality constraints, actuator activation dynamics (FILTER/INTEGRATOR/MUSCLE), RK4, heightfield contacts, inverse dynamics, islands/noslip/sleep, differentiable physics (`mjmlx_grad_step` is a stub).
+- Not in the batched path: equality constraints, actuator activation dynamics (FILTER/INTEGRATOR/MUSCLE), RK4, heightfield contacts, inverse dynamics, islands/noslip/sleep, differentiable physics (`mjmlx_batched_grad_step` is a stub).
 - Constraint rows capped at 72/env on the shared-memory solver path.
 - `robust_known_issue_*` tests track configurations that still disagree with MuJoCo C.
 - Performance headroom (see [README](README.md#detailed-performance-log)): solver shared-memory instruction count (32 threads/env instead of 18, sparse unit rows for friction loss/limits), host graph build, third-person camera vertex stage (meshlet culling, back-face culling, Hi-Z).
