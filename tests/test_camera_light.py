@@ -112,8 +112,10 @@ run("track_dir", scene(f'<light pos="0 0 0" dir="1 0.5 -1" directional="true" mo
 child = '<body pos="0 0 -1.2"><geom type="sphere" size="0.1" mass="20" rgba="0.5 0.5 0.5 1" contype="0" conaffinity="0"/></body>'
 run("trackcom_point", scene(f'<light pos="0 0 0" dir="0 0 -1" mode="trackcom" {LIGHT_ATTR}/>', child), [[0.0], [2.5]], 8.0)
 # 4) targetbody / targetbodycom: 向きが目標bodyを追う(spot)。
-tgt = '<body name="tgt" pos="3 -2 0.3"><joint type="slide" axis="0 1 0"/><geom type="sphere" size="0.1" mass="1" contype="0" conaffinity="0"/>' \
-      '<body pos="0 0 3"><geom type="sphere" size="0.1" mass="30" contype="0" conaffinity="0"/></body></body>'
+tgt = (
+    '<body name="tgt" pos="3 -2 0.3"><joint type="slide" axis="0 1 0"/><geom type="sphere" size="0.1" mass="1" contype="0" conaffinity="0"/>'
+    '<body pos="0 0 3"><geom type="sphere" size="0.1" mass="30" contype="0" conaffinity="0"/></body></body>'
+)
 xml4 = scene(f'<light pos="0 0 0" mode="targetbodycom" target="tgt" {LIGHT_ATTR}/>').replace("</worldbody>", tgt + "</worldbody>")
 run("targetbodycom_point", xml4, [[0.0, 0.0], [2.5, 0.0]], 8.0, min_effect=0.0)
 
