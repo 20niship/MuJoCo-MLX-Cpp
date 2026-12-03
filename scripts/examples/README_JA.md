@@ -42,7 +42,9 @@ tensorboard --logdir runs/
 
 主なオプション: `--reward-preset {relaxed,isaac_flat}`、`--device cuda`、`--no-self-collision --max-condim 3`(高速モード)、`--use-sensors`(batchedのIMU/接触センサ経由の観測)、`--cpu`(GPUエンジンの代わりにMuJoCo C)。`MJMLX_GO2_INTEGRATOR=implicitfast`でPDアクチュエータを陰的に積分する。
 
-Isaac Lab版からの簡略化: height_scannerなし(盲目方策)、env別ドメインランダマイズは`--domain-rand`のみ(起動時に1回サンプル)、地形カリキュラムなし、`cmd_vel`はheading方式でなく`||cmd_vel||`範囲の直接サンプリング。
+height scan(`MjmlxGo2Env(height_scan=True)` / `train_go2_ppo.py --height-scan`、既定オフ): Isaac Labの`Isaac-Velocity-Rough-Unitree-Go2-v0`のheight scannerに相当。1.6 x 1.0mを0.1m間隔(17 x 11 = 187本、yaw整列)のグリッドで、baseの20m上から下向きに`scripts/mjmlx_sensors.RayCaster`で撃ち(当たるのは地形geom=`geomgroup` 0のみ)、`clip(base_z - 命中点z - 0.5, -1, 1)`(地形に当たらないレイは-1)を観測の末尾に足す。観測は48次元から235次元になる。base姿勢は(リセット直後に古い)`xpos`ではなく`qpos`から取るので、リセットしたenvのscanも正しい。他の観測と同様、一様センサノイズ(+-0.1)は付けない。値は`tests/test_go2_height_scan.py`(`ctest -R go2_height_scan`)で地形の解析的な期待値と比較している。スモークのみで、scan付きの長時間学習は未実施。
+
+Isaac Lab版からの簡略化: 既定ではheight_scannerなし(盲目方策。`--height-scan`で追加)、env別ドメインランダマイズは`--domain-rand`のみ(起動時に1回サンプル)、地形カリキュラムなし、`cmd_vel`はheading方式でなく`||cmd_vel||`範囲の直接サンプリング。
 
 学習済み方策の再生(Go2、平地、`isaac_flat`、500 iteration、前後左右に0.5 m/sで指令。後退・左・右は追従するが前進だけ静止するので途中経過):
 

@@ -42,7 +42,9 @@ tensorboard --logdir runs/
 
 Useful flags: `--reward-preset {relaxed,isaac_flat}`, `--device cuda`, `--no-self-collision --max-condim 3` (fast mode), `--use-sensors` (observations via the batched IMU / contact sensors), `--cpu` (MuJoCo C instead of the GPU engine). `MJMLX_GO2_INTEGRATOR=implicitfast` integrates PD actuators implicitly.
 
-Simplifications versus Isaac Lab: no height scanner (blind policy), per-env domain randomization only via `--domain-rand` (sampled once at start), no terrain curriculum, `cmd_vel` sampled directly in a norm range instead of heading-command mode.
+Height scan (`MjmlxGo2Env(height_scan=True)` / `train_go2_ppo.py --height-scan`, default off): the Isaac Lab `Isaac-Velocity-Rough-Unitree-Go2-v0` height scanner. A 1.6 x 1.0 m grid at 0.1 m spacing (17 x 11 = 187 rays, yaw-aligned) is cast downward from 20 m above the base with `scripts/mjmlx_sensors.RayCaster` (only terrain geoms, `geomgroup` 0, are hit) and appended to the observation: `clip(base_z - hit_z - 0.5, -1, 1)` (rays that miss the terrain give -1), observation size 48 -> 235. The base pose is taken from `qpos` (not the stale `xpos` after a reset), so scans of reset envs are correct. Not added: the +-0.1 uniform sensor noise, like the other observations. Values are checked against an analytic terrain model in `tests/test_go2_height_scan.py` (`ctest -R go2_height_scan`). Smoke-tested only; no long training with the scan was run.
+
+Simplifications versus Isaac Lab: no height scanner by default (blind policy; `--height-scan` adds it), per-env domain randomization only via `--domain-rand` (sampled once at start), no terrain curriculum, `cmd_vel` sampled directly in a norm range instead of heading-command mode.
 
 Trained policy rollout (Go2, flat ground, `isaac_flat` preset, 500 iterations, commands forward/back/left/right at 0.5 m/s; the policy tracks back/left/right but stays still for forward, so this is a work in progress):
 
