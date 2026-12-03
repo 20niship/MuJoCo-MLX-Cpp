@@ -1,0 +1,22 @@
+<mujoco model="contact_no_overflow">
+  <!-- 上限を超えない小さな山(12接触=48行)。従来と同じ結果になること(回帰)の確認用。 -->
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <body name="pile" pos="0 0 0">
+      <freejoint/>
+      <geom type="sphere" size="0.05" pos="0.6000 -0.1800 0.0498877" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.6000 -0.0600 0.0498876" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.6000 0.0600 0.0498875" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.6000 0.1800 0.0498874" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.7200 -0.1800 0.0450000" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.7200 -0.0600 0.0498866" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.7200 0.0600 0.0498865" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.7200 0.1800 0.0450000" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.8400 -0.1800 0.0450000" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.8400 -0.0600 0.0498856" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.8400 0.0600 0.0498855" margin="0.02" mass="0.01"/>
+      <geom type="sphere" size="0.05" pos="0.8400 0.1800 0.0450000" margin="0.02" mass="0.01"/>
+    </body>
+  </worldbody>
+</mujoco>

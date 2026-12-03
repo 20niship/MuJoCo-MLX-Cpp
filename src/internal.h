@@ -184,6 +184,9 @@ struct Model {
     mx::array actuator_forcerange = mx::array({});
     mx::array actuator_actadr = mx::array({});      // (nu,) int: first activation address (-1 = stateless)
     mx::array actuator_actnum = mx::array({});      // (nu,) int: number of activation variables
+    mx::array actuator_lengthrange = mx::array({});  // (nu,2) MUSCLE gain/biasで使う
+    mx::array actuator_acc0 = mx::array({});         // (nu,)
+    mx::array actuator_actearly = mx::array({});    // (nu,) byte: force uses the next activation (actearly)
     mx::array actuator_actlimited = mx::array({});  // (nu,) byte: has activation limits
     mx::array actuator_actrange = mx::array({});    // (nu, 2) float: activation limits
 
@@ -220,6 +223,7 @@ struct Model {
     mx::array geom_solref = mx::array({});
     mx::array geom_solimp = mx::array({});
     mx::array geom_priority = mx::array({});  // MuJoCo C: geom_priority (contact param mixing rule)
+    mx::array geom_fluid = mx::array({});     // (ngeom, 12) 流体力係数(mjNFLUID)
     mx::array geom_margin = mx::array({});
     mx::array geom_gap = mx::array({});
     mx::array geom_contype = mx::array({});
@@ -258,7 +262,7 @@ struct Model {
     mx::array pair_solimp = mx::array({});
 
     // Equality constraint properties
-    std::vector<int> eq_active0;  // MJCF <equality active=...>の初期値(neq個)。実行中の切替は未対応
+    std::vector<int> eq_active0;  // MJCF <equality active=...>の初期値(neq個)。実行中の切替はGPUバッチ版の MjmlxBatchedConfig::eq_toggle=1 + mjmlx_batched_set_eq_active
     mx::array eq_type = mx::array({});
     mx::array eq_obj1id = mx::array({});
     mx::array eq_obj2id = mx::array({});
@@ -457,6 +461,8 @@ struct Model {
 
         // Equality constraint cache (for zero-eval vmap constraint)
         struct EqualityCache {
+            int eq_id = 0;        // mjModelでの等式番号
+            bool active0 = true;  // MJCF active属性の初期値。eq_toggle無効のGPU/vmap経路ではfalseの等式を行ごと作らない
             int type;     // mjEQ_CONNECT=0, mjEQ_WELD=1, mjEQ_JOINT=2
             int id1, id2; // body IDs (CONNECT/WELD) or joint IDs (JOINT)
             float data[11];
@@ -569,7 +575,14 @@ struct SensorCtx;  // sensor.cpp。モデルにsensorがあるときだけ確保
 
 // env別の物理ランダム化(MjmlxBatchedConfig::domain_rand=1の時だけ作る)。ホスト側はenv主(AoS)、GPU側はカーネルが読むSoA(成分*B+env)。
 struct EnvRand {
-    int B = 0, nb = 0, nu = 0;
+    int flags = 0;  // MJMLX_DR_*。有効な項目のバッファだけ作ってカーネルに渡す
+    int B = 0, nb = 0, nu = 0, nv = 0, ng = 0;
+    std::vector<float> gsize;  // DR_GEOM_SIZE: (B,ng,3) env別のgeom_size。GPUはSoA gsize_a[(g*3+k)*B+env]
+    mx::array gsize_a = mx::array({});
+    // 拡張項目(dofごとの倍率はdamping/armature/stiffness、重力、接触のsolref(2)+solimp(5))。ホストはenv主、GPUはdof/重力がSoA、接触はenv主(solverがworkgroup=envで読む)。
+    std::vector<float> dscale, ascale, kscale, grav, csr;
+    mx::array dscale_a = mx::array({}), ascale_a = mx::array({}), kscale_a = mx::array({}), grav_a = mx::array({}), csr_a = mx::array({});
+    mx::array body_iw = mx::array({});  // DR_INVWEIGHT: 名目のbody_invweight0(並進)
     // 自由関節ボール等の二乗空気抵抗: F=-k|v|v を自由関節の並進DOFへ掛ける。drag(B,nfree)は[N s^2/m^2]で既定0(抵抗なし)。free_dofは各自由関節の先頭DOF。
     int nfree = 0;
     std::vector<int> free_dof;
@@ -578,6 +591,24 @@ struct EnvRand {
     std::vector<float> mass, com, fric, gain;  // (B,nb) 質量スケール / (B,nb,3) body座標系のCOMずれ[m] / (B) 摩擦スケール / (B,nu) アクチュエータ出力スケール
     mx::array mass_a = mx::array({}), com_a = mx::array({}), fric_a = mx::array({}), gain_a = mx::array({});
     void upload();
+};
+
+// 等式拘束のenv別on/off(MjmlxBatchedConfig::eq_toggle=1の時だけ作る)。ホスト側はenv主、GPU側はカーネルが読むSoA(eq*B+env)。値は0/1。
+struct EqToggle {
+    int B = 0, neq = 0;
+    std::vector<float> act;
+    mx::array act_a = mx::array({});
+    void upload();
+};
+
+// mocap body(nmocap>0のモデルだけ作る)。host主(env主AoS: [env][mocapid][pos3,quat4])で、upload()がGPUへ上げる配列arrを作り直す。運動学カーネルが読む。
+struct MocapBuf {
+    int B = 0, nmocap = 0;
+    std::vector<int> body;       // mocapid -> body id
+    std::vector<float> init;     // 初期値(1env分 nmocap*7: body_pos/body_quat。mj_resetDataと同じ)
+    std::vector<float> host;     // B*nmocap*7
+    mx::array arr = mx::array({});
+    void upload() { arr = mx::array(host.data(), {B * nmocap * 7}, mx::float32); mx::eval(arr); }
 };
 
 struct BatchedSim {
@@ -597,6 +628,7 @@ struct BatchedSim {
     mx::array cvel = mx::array({});          // (B, nbody, 6)
     mx::array qfrc_actuator = mx::array({}); // (B, nv)
     mx::array cfrc_ext = mx::array({});      // (B, nbody, 6)
+    mx::array overflow_coll = mx::array({}), overflow_solver = mx::array({});  // 直近stepで上限超過により落とした接触数(B)。GPU衝突+ソルバ経路のみ
 
     // Compiled+vmapped step function
     std::function<std::vector<mx::array>(const std::vector<mx::array>&)> compiled_step;
@@ -607,8 +639,25 @@ struct BatchedSim {
     // sensor (MJCF <sensor>)。nsensor==0なら空で、stepに追加コストはない
     std::shared_ptr<SensorCtx> sensor;
 
+    // 直近substepの接触(touchセンサがあるときだけstepが出力する): contact_data(B*MAX_CON*8: pos3,normal3,dist,pair)、接触数(B)、接触ごとの法線力(B*MAX_CON)
+    mx::array con_data = mx::array({});
+    mx::array con_cnt = mx::array({});
+    mx::array con_fn = mx::array({});
+
     // env別の物理ランダム化。nullptrならカーネルにバッファを足さない(従来と同一のシェーダ)
     std::shared_ptr<EnvRand> env_rand;
+
+    // 等式拘束のenv別on/off。nullptrならカーネルにバッファを足さない(従来と同一のシェーダ)
+    std::shared_ptr<EqToggle> eq_toggle;
+
+    // actuatorのactivation(B, na)。act_stepはna>0かつ動力学ありのactuatorがある時だけ設定され、{ctrl, act}から{forwardに渡すctrl, 次のact}を返す
+    mx::array act = mx::array({});
+    std::function<std::vector<mx::array>(const mx::array&, const mx::array&)> act_step;
+
+    // mocap body(nmocap>0のときだけ非null)
+    std::shared_ptr<MocapBuf> mocap;
+    // mjmlx_batched_reset_keyframeが設定するctrl(B, max(nu,1))。stepにctrl=NULLを渡したときに使う(空ならゼロ)。
+    mx::array ctrl_held = mx::array({});
 };
 
 // sensor.cpp
@@ -617,6 +666,7 @@ void sensor_before_step(SensorCtx& ctx, const BatchedSim& sim);  // step前の�
 void sensor_mark_reset(SensorCtx& ctx, const int* reset_mask, int num_envs);
 void sensor_compute(SensorCtx& ctx, const BatchedSim& sim, std::vector<float>& out);  // (B, nsensordata)をhostで計算
 int sensor_nsensordata(const SensorCtx& ctx);
+bool sensor_needs_contacts(const SensorCtx& ctx);  // touchセンサがあるとき、stepが接触配列(con_*)を出力する
 
 // ── Module functions (internal C++ API) ──────────────────────
 
@@ -663,18 +713,11 @@ mx::array xfrc_accumulate(const Model& m, const Data& d);
 std::pair<mx::array, mx::array> jac(const Model& m, const Data& d,
                                      const mx::array& point, int body_id);
 
-// forward.cpp
-Data forward(const Model& m, Data d);
-Data step(const Model& m, Data d);
-Data step1(const Model& m, Data d);
-Data step2(const Model& m, Data d);
-Data rne_post_constraint(const Model& m, Data d);
-
 // batched.cpp
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
                   std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr,
-                  std::shared_ptr<EnvRand> env_rand = nullptr);
+                  std::shared_ptr<EnvRand> env_rand = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false, std::shared_ptr<EqToggle> eq_toggle = nullptr);
 
 // ── Vmap-compatible functions (pure MLX graph, no eval/data) ──
 

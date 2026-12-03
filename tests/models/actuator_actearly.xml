@@ -1,0 +1,29 @@
+<mujoco>
+  <!-- actearly=true のactuator(filter / filterexact / integrator+actrange)と、actearlyなしのfilterを混在させる。 -->
+  <option timestep="0.002" integrator="Euler" gravity="0 0 -9.81"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <body pos="0 0 1.5">
+      <joint name="j1" type="hinge" axis="0 1 0" damping="0.3"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/>
+      <body pos="0.3 0 0">
+        <joint name="j2" type="hinge" axis="0 1 0" damping="0.3"/>
+        <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/>
+        <body pos="0.3 0 0">
+          <joint name="j3" type="hinge" axis="0 1 0" damping="0.3"/>
+          <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/>
+          <body pos="0.3 0 0">
+            <joint name="j4" type="hinge" axis="0 1 0" damping="0.3"/>
+            <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <general name="filter_early" joint="j1" dyntype="filter" dynprm="0.05" gaintype="fixed" gainprm="30" biastype="affine" biasprm="0 -30 0" ctrlrange="-1 1" ctrllimited="true" actearly="true"/>
+    <general name="filterexact_early" joint="j2" dyntype="filterexact" dynprm="0.08" gaintype="fixed" gainprm="20" biastype="affine" biasprm="0 -20 0" actearly="true"/>
+    <general name="integrator_early" joint="j3" dyntype="integrator" gaintype="fixed" gainprm="15" biastype="none" actlimited="true" actrange="-0.6 0.6" actearly="true"/>
+    <general name="filter_late" joint="j4" dyntype="filter" dynprm="0.05" gaintype="fixed" gainprm="30" biastype="affine" biasprm="0 -30 0"/>
+  </actuator>
+</mujoco>

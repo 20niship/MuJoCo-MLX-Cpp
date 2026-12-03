@@ -79,13 +79,27 @@ typedef struct {
     int ncon;     // max contacts
 } MjmlxModelInfo;
 
+// MjmlxBatchedConfig::domain_rand のビット。項目の設定はmjmlx_batched_set_env_params(BASE)とmjmlx_batched_set_env_params_ex(その他)。
+enum {
+    MJMLX_DR_BASE = 1,        // 質量/慣性スケール・COMずれ・摩擦スケール・アクチュエータゲイン
+    MJMLX_DR_DAMPING = 2,     // dofごとのdampingスケール
+    MJMLX_DR_ARMATURE = 4,    // dofごとのarmatureスケール
+    MJMLX_DR_STIFFNESS = 8,   // dofごとのstiffnessスケール
+    MJMLX_DR_GRAVITY = 16,    // 重力ベクトル
+    MJMLX_DR_CONTACT = 32,    // 接触のsolref/solimp(全geom共通の値を設定する)
+    MJMLX_DR_GEOM_SIZE = 128, // sphere/capsule/boxのsizeをenv別にする(衝突のみ。質量/慣性は連動しないのでMJMLX_DR_BASEのmass_scaleで別途指定する)
+    MJMLX_DR_INVWEIGHT = 64,  // 質量スケールから接触のinvweightを 1/mass_scale で近似更新する(MJMLX_DR_BASEが必要。mj_setConstの再計算ではない)
+};
+
 // Batched simulation config
 typedef struct {
     int num_envs;                     // number of parallel environments
     MjmlxIntegrator integrator;       // integration method
     int use_gpu;                      // 1 = use GPU GPU, 0 = CPU
     int solver_iterations;            // 0 = use model default, >0 = override solver iterations
-    int domain_rand;                  // 1 = env別の物理ランダム化(mjmlx_batched_set_env_params)を有効にする(GPUパスのみ。カーネルのバッファ読みが少し増える)。0 = 従来どおり
+    int domain_rand;                  // env別の物理ランダム化の項目をMJMLX_DR_*のビットで選ぶ(GPUパスのみ)。0 = 従来どおり。1 = 質量/COM/摩擦/ゲイン(mjmlx_batched_set_env_params)。無効な項目はバッファもGLSLも増えない
+    int cfrc_wrench;                  // 1 = cfrc_extに摩擦力とトルク(ねじり/転がり)も含める(MuJoCo mj_rnePostConstraint相当。solverが接触ごとの6Dを書くぶん少し重い)。0 = 法線力のみ(従来)
+    int eq_toggle;                    // 1 = 等式拘束のenv別on/off(mjmlx_batched_set_eq_active)を有効にする(GPUソルバのみ。拘束行のDにeq_activeを掛けるバッファ読みが増える)。0 = 従来どおり(追加コスト0)
 } MjmlxBatchedConfig;
 
 
