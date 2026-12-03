@@ -125,6 +125,7 @@ struct RlBatchedSim {
     FloatArray qpos() { int n; auto* p = mjmlx_batched_get_qpos(handle, &n); return copy_out(p, n, num_envs); }
     FloatArray qvel() { int n; auto* p = mjmlx_batched_get_qvel(handle, &n); return copy_out(p, n, num_envs); }
     FloatArray xpos() { int n; auto* p = mjmlx_batched_get_xpos(handle, &n); return copy_out(p, n, num_envs); }
+    FloatArray xquat() { int n; auto* p = mjmlx_batched_get_xquat(handle, &n); return copy_out(p, n, num_envs); }
     FloatArray cfrc_ext() { int n; auto* p = mjmlx_batched_get_cfrc_ext(handle, &n); return copy_out(p, n, num_envs); }
     // (num_envs, nsensordata)。MJCFの<sensor>をMuJoCoのsensor_adr順に並べたもの。sensorが無ければ(num_envs, 0)。
     FloatArray sensordata() {
@@ -261,6 +262,7 @@ NB_MODULE(vkmujoco, m) {
         .def("qpos", &RlBatchedSim::qpos)
         .def("qvel", &RlBatchedSim::qvel)
         .def("xpos", &RlBatchedSim::xpos)
+        .def("xquat", &RlBatchedSim::xquat)
         .def("cfrc_ext", &RlBatchedSim::cfrc_ext)
         .def("sensordata", &RlBatchedSim::sensordata)
         .def("qfrc_actuator", &RlBatchedSim::qfrc_actuator)
