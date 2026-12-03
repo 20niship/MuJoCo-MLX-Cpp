@@ -81,6 +81,7 @@ Subtle pitfall: per-thread early-exit decisions must be uniform across the workg
 - Physics and rendering share one `VkQueue` and both are GPU-bound, so an async pipeline would only hide the render share (2 of 11 ms for front 64 px) at the cost of observation lag; not implemented. Re-running kinematics before rendering costs 0.2-0.3 ms at 4096 envs, so reusing physics outputs was also dropped.
 - The camera Vulkan device is injected into mkx at model load (`MJMLX_CAMERA_DEVICE=0` disables). `MJMLX_BUILD_CAMERA=OFF` swaps in `camera_stub.cpp`.
 - Spatial tendons are drawn as cylinders from per-(env, tendon) paths computed on the GPU.
+- Translucent geoms (`geom_rgba` alpha < 1, real geoms only; tendons stay opaque) are moved behind the opaque ones in the geom table. Only models that have any build the extra pieces (`ntr > 0`): a per-(env, cam) compute sort by camera depth (far first) that writes a second indirect-draw block, then two blended draws after the opaque draw (back faces, then front faces, as MuJoCo does) with depth write off. The linear depth image takes the nearest surface including translucent ones (MIN blend), like MuJoCo's depth buffer. Models without translucent geoms use exactly the old pipeline and draw call count.
 
 ## Sensors
 
