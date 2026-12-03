@@ -52,8 +52,21 @@ std::vector<Scn> scenarios() {
         {"plane_ellipsoid", world(fb("0 0 0.045", "0 0 0", ELL))},
         {"box_box_flat", two(fb("0 0 0", "0 0 0", BOX), fb("0.03 0.02 0.115", "0 0 25", BOX))},
         {"box_box_tilt", two(fb("0 0 0", "0 0 0", BOX), fb("0.03 0.02 0.12", "20 10 25", BOX))},
+        {"box_box_edge_face", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0.01 0.12", "0 45 0", BOX))},
+        {"box_box_edge_edge", two(fb("0 0 0", "0 0 0", BOX), fb("0.01 0.02 0.15", "45 0 0", "<geom type='box' size='0.1 0.08 0.06'/>"))},
+        {"box_box_cross_edges", two(fb("0 0 0", "0 0 0", BOX), fb("0.0 0.0 0.14", "45 35 10", BOX))},
+        {"box_box_side", two(fb("0 0 0", "0 0 0", BOX), fb("0.19 0.03 0.0", "5 0 12", BOX))},
+        {"box_box_margin", two(fb("0 0 0", "0 0 0", "<geom type='box' size='0.1 0.08 0.06' margin='0.02'/>"), fb("0.02 0.01 0.135", "0 0 30", BOX))},
+        {"box_box_offcenter", two(fb("0 0 0", "0 0 0", BOX), fb("0.17 0.05 0.11", "2 -3 15", BOX))},
         {"box_capsule", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.1", "0 90 0", CAP))},
+        {"box_capsule_tilt", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0.01 0.1", "0 70 20", CAP))},
+        {"box_capsule_edge", two(fb("0 0 0", "0 0 0", BOX), fb("0.1 0 0.1", "0 60 0", CAP))},
+        {"box_capsule_cross_edge", two(fb("0 0 0", "0 0 0", BOX), fb("0.0 0.02 0.095", "90 0 40", CAP))},
+        {"box_capsule_upright", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.19", "0 0 0", CAP))},
+        {"box_capsule_inside", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.03", "0 70 0", CAP))},
         {"box_cylinder", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.15", "0 0 0", CYL))},
+        {"mesh_mesh", "<mujoco><option gravity='0 0 0'/><asset><mesh name='c' vertex='-.1 -.1 -.1  .1 -.1 -.1  -.1 .1 -.1  .1 .1 -.1  -.1 -.1 .1  .1 -.1 .1  -.1 .1 .1  .1 .1 .1'/></asset><worldbody>"
+            "<body><freejoint/><geom type='mesh' mesh='c'/></body><body pos='0.03 0.02 0.19' euler='0 0 20'><freejoint/><geom type='mesh' mesh='c'/></body></worldbody></mujoco>"},
         {"cylinder_cylinder", two(fb("0 0 0", "0 0 0", CYL), fb("0.03 0 0.19", "0 0 0", CYL))},
         {"sphere_box", two(fb("0 0 0", "0 0 0", BOX), fb("0.03 0 0.15", "0 0 0", SPH))},
         {"ellipsoid_box", two(fb("0 0 0", "0 0 0", BOX), fb("0.03 0 0.1", "0 0 0", ELL))},
@@ -65,10 +78,8 @@ const char* known_diff(const std::string& n) {
     static const std::map<std::string, const char*> k = {
         {"capsule_capsule_parallel", "MuJoCo Cは部分重なりで端点を斜めに結ぶ癖があり、GPUは重なり区間の両端で最大2点"},
         {"capsule_capsule_antiparallel", "同上"},
+        {"mesh_mesh", "比較ハーネスがメッシュ頂点バッファを渡さない。Cは1点(multiccd off)であることの記録のみ"},
         {"capsule_capsule_endtoend", "MuJoCo Cは同一接触を2個出す"},
-        
-        
-        {"box_box_flat", "凸-凸 多点化(別PR)"}, {"box_box_tilt", "凸-凸 多点化(別PR)"}, {"box_capsule", "凸-凸 多点化(別PR)"},
     };
     auto it = k.find(n);
     return it == k.end() ? nullptr : it->second;
@@ -105,21 +116,69 @@ int main(int argc, char** argv) {
                 CHECK(r.nc == r.ng, "contact count equals MuJoCo C");
                 CHECK(r.max_ndeg < 1.0, "contact normal (1->2) matches MuJoCo C");
                 CHECK(r.max_ddist < 1e-3, "contact dist matches MuJoCo C");
+                if (strncmp(s.name, "box_box", 7) == 0 || strncmp(s.name, "box_capsule", 11) == 0) CHECK(r.max_dpos < 1e-3, "box-box contact position matches MuJoCo C");
             }
         }
         TEST_END();
         mj_deleteData(d); mj_deleteModel(m); mj_deleteSpec(spec);
     }
 
+    // ランダム姿勢: 接触数・位置・法線・distがCと全サンプルで一致するか(MuJoCo mjc_BoxBox/mjc_CapsuleBox の移植の網羅確認)。
+    const struct { const char* name; const char* geom; } fuzz[] = {
+        {"box_box_fuzz", "<geom type='box' size='0.09 0.07 0.05'/>"},
+        {"box_capsule_fuzz", "<geom type='capsule' size='0.04 0.1'/>"},
+    };
+    for (auto& fz : fuzz) {
+        printf("[%s]\n", fz.name);
+        std::string xml = two("<geom type='box' size='0.1 0.08 0.06' euler='10 20 30'/>", std::string("<body><freejoint/>") + fz.geom + "</body>");
+        mjSpec* spec = mj_parseXMLString(xml.c_str(), nullptr, nullptr, 0);
+        mjModel* m = mj_compile(spec, nullptr);
+        mjData* d = mj_makeData(m);
+        srand(12345);
+        auto U = [](double a, double b) { return a + (b - a) * (rand() / (double)RAND_MAX); };
+        int nsamp = 0, ncontact = 0, nbad = 0; double wn = 0, wd = 0, wp = 0;
+        for (int it = 0; it < 400; it++) {
+            double q[4] = {U(-1, 1), U(-1, 1), U(-1, 1), U(-1, 1)};
+            double nq = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+            if (nq < 1e-3) continue;
+            double R = it % 2 ? 0.17 : 0.3;
+            d->qpos[0] = U(-R, R); d->qpos[1] = U(-R, R); d->qpos[2] = U(-R, R);
+            for (int i = 0; i < 4; i++) d->qpos[3 + i] = q[i] / nq;
+            mj_forward(m, d);
+            auto C = cc::c_contacts(m, d); auto G = cc::gpu_contacts(m, d);
+            if (C.empty() && G.empty()) continue;
+            nsamp++; ncontact += (int)C.size();
+            for (auto& r : cc::compare(C, G)) {
+                wn = std::max(wn, r.max_ndeg); wd = std::max(wd, r.max_ddist); wp = std::max(wp, r.max_dpos);
+                if (r.nc != r.ng) { nbad++; if (getenv("CC_VERBOSE")) printf("  it=%d nC=%d nG=%d\n", it, r.nc, r.ng); }
+            }
+        }
+        printf("  samples=%d C_contacts=%d count_mismatch=%d max_normal=%.3fdeg max_dist=%.2e max_pos=%.2e\n", nsamp, ncontact, nbad, wn, wd, wp);
+        TEST_BEGIN(fz.name);
+        CHECK(nsamp > 100, "enough overlapping samples");
+        CHECK(nbad <= nsamp / 100, "contact count matches MuJoCo C (<=1% mismatch from float32 boundary cases)");
+        CHECK(wn < 1.0, "normal matches MuJoCo C");
+        CHECK(wd < 1e-3, "dist matches MuJoCo C");
+        CHECK(wp < 2e-3, "position matches MuJoCo C");
+        TEST_END();
+        mj_deleteData(d); mj_deleteModel(m); mj_deleteSpec(spec);
+    }
+
     // 静止接触: 1接触だと角に力が集中して回るため、多点化の効果をqposのMuJoCo C差で見る(重力あり、400step)。
-    struct Rest { const char* name; const char* geom; const char* euler; const char* pos; };
+    struct Rest { const char* name; const char* bodies; int nbody; };
     const Rest rests[] = {
-        {"rest_box", "<geom type='box' size='0.1 0.08 0.06' mass='1'/>", "8 5 0", "0 0 0.12"},
-        {"rest_capsule", "<geom type='capsule' size='0.05 0.15' mass='1'/>", "0 90 0", "0 0 0.09"},
-        {"rest_cylinder", "<geom type='cylinder' size='0.08 0.1' mass='1'/>", "6 0 0", "0 0 0.12"},
+        {"rest_box", "<body pos='0 0 0.12' euler='8 5 0'><freejoint/><geom type='box' size='0.1 0.08 0.06' mass='1'/></body>", 1},
+        {"rest_capsule", "<body pos='0 0 0.09' euler='0 90 0'><freejoint/><geom type='capsule' size='0.05 0.15' mass='1'/></body>", 1},
+        {"rest_cylinder", "<body pos='0 0 0.12' euler='6 0 0'><freejoint/><geom type='cylinder' size='0.08 0.1' mass='1'/></body>", 1},
+        // 箱の山: 3段、少しずらして重ねる。1接触だと角に力が集中して崩れる。
+        {"rest_box_stack", "<body pos='0 0 0.06'><freejoint/><geom type='box' size='0.15 0.15 0.06' mass='1'/></body>"
+                           "<body pos='0.03 0.02 0.181' euler='0 0 20'><freejoint/><geom type='box' size='0.1 0.1 0.06' mass='1'/></body>"
+                           "<body pos='-0.01 0.01 0.302' euler='0 0 -15'><freejoint/><geom type='box' size='0.08 0.08 0.06' mass='1'/></body>", 3},
+        {"rest_capsule_on_box", "<body pos='0 0 0.06'><freejoint/><geom type='box' size='0.2 0.2 0.06' mass='2'/></body>"
+                                "<body pos='0.02 0 0.171' euler='0 90 0'><freejoint/><geom type='capsule' size='0.05 0.15' mass='1'/></body>", 2},
     };
     for (auto& r : rests) {
-        std::string xml = "<mujoco><option timestep='0.005'/><worldbody><geom type='plane' size='5 5 0.1'/><body pos='" + std::string(r.pos) + "' euler='" + r.euler + "'><freejoint/>" + r.geom + "</body></worldbody></mujoco>";
+        std::string xml = "<mujoco><option timestep='0.005'/><worldbody><geom type='plane' size='5 5 0.1'/>" + std::string(r.bodies) + "</worldbody></mujoco>";
         printf("[%s]\n", r.name);
         MjScope mj(xml.c_str());
         auto path = write_temp_xml(xml.c_str());
@@ -140,8 +199,12 @@ int main(int argc, char** argv) {
             mjmlx_batched_free(bs);
         }
         int n; const float* q = mjmlx_batched_get_qpos(sim, &n);
-        double dq = 0; for (int i = 0; i < 3; i++) dq = std::max(dq, std::abs((double)q[i] - mj.d->qpos[i]));
-        double qd = 0; for (int i = 0; i < 4; i++) qd += (double)q[3 + i] * mj.d->qpos[3 + i];
+        double dq = 0, qd = 1;
+        for (int b = 0; b < r.nbody; b++) {
+            for (int i = 0; i < 3; i++) dq = std::max(dq, std::abs((double)q[7*b + i] - mj.d->qpos[7*b + i]));
+            double dot = 0; for (int i = 0; i < 4; i++) dot += (double)q[7*b + 3 + i] * mj.d->qpos[7*b + 3 + i];
+            qd = std::min(qd, std::abs(dot));
+        }
         printf("  pos_diff=%.2e quat_dot=%.6f\n", dq, std::abs(qd));
         TEST_BEGIN(r.name);
         CHECK(dq < 5e-3, "resting position matches MuJoCo C");

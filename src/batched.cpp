@@ -1294,6 +1294,10 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             mx::array ten_flat = mx::zeros({1});  // forwardのten_out(implicitのtendon経由Dに使う)
             mx::array solver_qacc = mx::zeros({1});
             bool have_solver_qacc = false;
+            // touchセンサがあるときだけ接触配列(collision/solverの出力)をstepの出力に足す(無ければ追加コストなし)
+            const BatchedSim* bsim = static_cast<const BatchedSim*>(owner);
+            const bool want_con = bsim && bsim->sensor && sensor_needs_contacts(*bsim->sensor);
+            std::optional<mx::array> con_data_o, con_cnt_o, con_fn_o;
             bool have_ovf = false;
             mx::array ovf_coll = mx::zeros({1}), ovf_solver = mx::zeros({1});  // 上限超過で落とした接触数(env別)。GPU衝突+ソルバ経路でだけ有効
             mx::array cfrc_ext_flat = mx::zeros({1});  // 接触が無い経路でだけ下でB*nb*6のゼロ配列にする(毎substep 1.4MBのホストでのゼロ埋めは約250us)
@@ -1418,6 +1422,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         prof_stage("solver", solver);
                         std::vector<mx::array> cfrc_in = {coll[0], coll[1], solver[2], ctx->solver_pair_props};
                         if (ctx->cfrc_wrench) { cfrc_in.push_back(mx::flatten(subtree_com_out)); cfrc_in.push_back(ctx->solver_body_rootid); }
+                        if (want_con) { con_data_o = coll[0]; con_cnt_o = coll[1]; con_fn_o = solver[2]; }
                         auto cfrc_raw = (*ctx->cfrc_ext_kernel)(
                             mx::fast::kernel_inputs(cfrc_in),
                             mx::fast::kernel_shapes({{B * nb * 6}}),
@@ -1500,7 +1505,12 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                     subtree_com_out, cinert_out, cvel_out,
                     qfrc_actuator_out, cfrc_ext_out};
             if constexpr (kRk4) out.push_back(euler[2]);  // この状態のqacc(AoS、B*nv)。RK4は[9]を固定で読むので超過カウンタより前
-            if (have_ovf) { out.push_back(ovf_coll); out.push_back(ovf_solver); }
+            if (have_ovf || want_con) { out.push_back(ovf_coll); out.push_back(ovf_solver); }  // touch用の接触配列が続くときは位置固定のため常に出す(超過経路が無ければsize 1のダミー)
+            if (want_con) {  // 接触が無いモデルは空配列(size 0)を返す
+                out.push_back(con_data_o ? *con_data_o : mx::zeros({0}));
+                out.push_back(con_cnt_o ? *con_cnt_o : mx::zeros({0}));
+                out.push_back(con_fn_o ? *con_fn_o : mx::zeros({0}));
+            }
             return out;
         };
         };
@@ -1859,6 +1869,7 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
         if (results.size() > 7) s.qfrc_actuator = results[7];
         if (results.size() > 8) s.cfrc_ext = results[8];
         if (results.size() > 10) { s.overflow_coll = results[9]; s.overflow_solver = results[10]; }
+        if (results.size() > 13) { s.con_data = results[11]; s.con_cnt = results[12]; s.con_fn = results[13]; }
         if (warn_overflow_on()) check_overflow_warn(s);
     }
 }
