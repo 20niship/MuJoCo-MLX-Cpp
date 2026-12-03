@@ -252,6 +252,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_equality_gpu tests/test_equality_gpu.cpp)
+    target_link_libraries(test_equality_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_equality_gpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_contact_overflow tests/test_contact_overflow.cpp)
     target_link_libraries(test_contact_overflow PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_contact_overflow PRIVATE
@@ -430,10 +437,16 @@ if(MJMLX_BUILD_TESTS)
     set_tests_properties(actuator_activation PROPERTIES LABELS "correctness")
 
     # tendon(固定/空間)のGPUバッチ vs MuJoCo C。arm26はcylinder wrap+sidesite+2geom、sphereは球wrap+sidesite+spring、pulleyは滑車+limit+frictionloss+tendon駆動actuator。
-    # MJCF <equality>(joint / tendon)のGPUソルバ vs MuJoCo C。connect/weldはGPUソルバ非対応(実装予定なし)。
+    # MJCF <equality>(joint / tendon)のGPUソルバ vs MuJoCo C。
     add_test(NAME gpu_vs_cpu_equality_joint COMMAND test_gpu_vs_cpu ${_M}/equality_joint.xml --seconds 2 --ctrl sin --tol-joint 1e-2)
     add_test(NAME gpu_vs_cpu_equality_tendon COMMAND test_gpu_vs_cpu ${_M}/equality_tendon.xml --seconds 2 --ctrl sin --tol-joint 1e-3)
     set_tests_properties(gpu_vs_cpu_equality_joint gpu_vs_cpu_equality_tendon PROPERTIES LABELS "correctness")
+    # 等式拘束 connect(4節リンクの閉ループ+worldへのball)/ weld(アーム先端のボディ+worldへのweld, torquescale)のGPUバッチ vs MuJoCo C(mj_step)。
+    # --min-effect: 等式無効のMuJoCo Cと十分違う(GPUが拘束を無視していない)こと。inactiveはactive=falseが壊れていない確認。
+    add_test(NAME equality_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --min-effect 0.05)
+    add_test(NAME equality_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --min-effect 0.05)
+    add_test(NAME equality_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400)
+    set_tests_properties(equality_connect_gpu equality_weld_gpu equality_inactive_gpu PROPERTIES LABELS "correctness")
     add_test(NAME gpu_vs_cpu_tendon_arm26 COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml --seconds 2 --ctrl sin --tol-joint 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_arm26_step COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml 1e-4 1e-4 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_sphere COMMAND test_gpu_vs_cpu ${_M}/tendon_sphere.xml 1e-4 1e-4 1e-2)

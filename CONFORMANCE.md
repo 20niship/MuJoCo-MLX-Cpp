@@ -43,7 +43,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | DOF friction loss | Yes | |
 | Fixed tendons (length, Jacobian, spring/damper, limits, friction loss) | Yes | |
 | Spatial tendons (sites, pulleys, sphere/cylinder wrap, sidesites) | Yes | `gpu_vs_cpu_tendon_sphere/_pulley` |
-| Equality constraints (connect/weld/joint/tendon) | Partial | joint / tendon (polycoef) run in the GPU solver (`gpu_vs_cpu_equality_joint/_tendon`, piper/openarm gripper mimic). connect/weld exist only in the vmap path and are ignored by the GPU solver (not planned). `active="false"` is honoured at load time; runtime toggling is not supported |
+| Equality constraints (connect/weld/joint/tendon) | Yes | all four types run in the GPU solver. joint / tendon (polycoef): `gpu_vs_cpu_equality_joint/_tendon`, piper/openarm gripper mimic. connect (3 rows) / weld (3+3 rows, `torquescale`, `relpose`, body-to-body or body-to-world, per-constraint `solref`/`solimp`): `equality_connect_gpu`, `equality_weld_gpu` (GPU batch vs MuJoCo C `mj_step`, 400 steps, 4 envs with different poses). connect/weld rows are emitted as unrolled GLSL per constraint (body ids and dof lists are compile-time literals), so models without them generate the same kernel as before. `active="false"` is honoured at load time (`equality_inactive_gpu`); runtime toggling is not supported. Like all solver features, requires at least one collision pair so that the GPU solver is built |
 | Newton solver with exact line search | Yes | direction by shared-memory Cholesky |
 | CG solver | Partial | `MJMLX_SOLVER_CG=1` uses CG for the Newton direction; no separate PGS/CG solver types |
 | noslip, islands, sleep | No | |
