@@ -8,6 +8,7 @@ scripts/examples/
   go2/             Unitree Go2: mjmlx_go2_env.py, go2_terrain.py, train_go2_ppo.py, play_go2_cmd_vel.py,
                    compare_cpu_gpu_go2.py, example_go2_camera.py, example_go2_sensors.py
   g1/              Unitree G1: mjmlx_g1_env.py, train_g1_ppo.py, play_g1_cmd_vel.py, eval_g1_forward.py, compare_cpu_gpu_g1.py
+  h1/              Unitree H1: mjmlx_h1_env.py, train_h1_ppo.py
   halfcheetah/     train_ppo.py, mjmlx_halfcheetah_vec_env.py(stable-baselines3のサンプル)
 ```
 
@@ -86,7 +87,7 @@ uv run python scripts/examples/g1/compare_cpu_gpu_g1.py                         
 
 **最初の約150 iterationは曲線が近いが、その後Isaac LabのG1は倒れずに立ち続ける(エピソード長が1000のうち約970)ようになるのに対し、本リポジトリは学習が進まない(約87 step=約1.7秒で転倒)。Isaac Labの挙動は再現できていない。** 原因は未特定。分かっていること: 零action(既定姿勢・上記PDゲイン)だと、menagerieのG1はMuJoCo Cでも本エンジンでも約1.5秒で倒れるので、GPUエンジン固有の問題ではない。CPU/GPUの一致は、接触なしの1 stepで平均2.5e-6 rad、足の接触で立っている状態で約5e-5 radで、衝撃を含むランダムaction状態では平均5.8e-4 / p95 2.3e-3 rad(Go2は3.6e-5。solver反復数・condimが原因ではない)。未検証の候補: menagerieモデルとIsaacのG1 USDの質量・慣性・足形状の違い(手、4球の足)、PhysXとの接触の柔らかさの違い、effort limit未適用、接触サンプリングが制御stepに1回であること。300 iterationの方策を`scripts/examples/g1/play_g1_cmd_vel.py`で再生すると、4つの指令すべてで約1.5秒後に転倒する。
 
-G1の物理は現状このエンジンで**遅い**: 約4〜5K env-steps/s(nv=35。1024 envsでsolverが1 substepあたり約50ms、Newton約8反復を超えても遅くならない。Go2はenvあたり約100倍速い)。1024 envで1 iterationあたり本環境は約5秒、Isaac Labは空いたGPUで約1秒で、既定の1500 iteration x 4096 envは数時間以上かかる。共有メモリsolverの上限をnv<=32から40に上げる試行は効果が無く戻した。H1は未対応。
+G1の物理は現状このエンジンで**遅い**: 約4〜5K env-steps/s(nv=35。1024 envsでsolverが1 substepあたり約50ms、Newton約8反復を超えても遅くならない。Go2はenvあたり約100倍速い)。1024 envで1 iterationあたり本環境は約5秒、Isaac Labは空いたGPUで約1秒で、既定の1500 iteration x 4096 envは数時間以上かかる。共有メモリsolverの上限をnv<=32から40に上げる試行は効果が無く戻した。H1は次の節。
 
 ### 前進専用タスク(`--forward-only`): G1が歩く
 
@@ -125,6 +126,21 @@ uv run python scripts/examples/g1/play_g1_cmd_vel.py --forward-only --logdir run
 | **v3: Aの重みで+400 it(最終)** | 0.4 %(256中1、7秒で転倒) | 0.51 | -0.00 | **0.06** | 0.29 | **-2.6度(絶対値4.0)** | 10.2 m / 0.74 m | **4.1度** |
 
 (yaw速度はrad/s、速度はm/s。横方向の変位=20秒時点の開始時の向きの直線からの横ずれの絶対値の平均。)同じ150 iterationでは強い重み(B)の方が悪かった。最終方策はほぼ直線で歩く(20秒で向きは約4度しか変わらない。再生のタイルでも軌跡はほぼ直線で、指令0.8では9.5 mで最大約0.6 mの片寄りがある)。yaw速度の平均は0.06 rad/s(目標は約0.1)。絶対値の平均(0.29)は歩容の左右の揺れであり、旋回ではない。前進速度は指令に届かない(0.51 / 0.60 m/s、最大指令では0.60 / 0.80)ことと、256 envのうち1つが転倒したことは未解決。動画(ローカル、commitしない): `runs/video/g1_forward_straight.mp4`(横から、市松模様の床、20秒)と`runs/video/g1_forward_straight_topdown.mp4`(真上から、胴体の軌跡を赤、1 m刻みの基準線)。
+
+## H1の学習(PPO、rsl_rl。Isaac Lab `Isaac-Velocity-Flat-H1-v0` 相当)
+
+```bash
+uv sync --group build --group go2 && just fetch-models        # menagerie unitree_h1(19DoF、git管理外)
+PYTHONPATH=<torch-cu126 etc.> uv run python scripts/examples/h1/train_h1_ppo.py --device cuda --envs 4096 --max-iterations 1000 --logdir runs/h1_flat
+python tests/test_h1_env.py    # スモークテスト(モデルが無ければskip)。ctest -R h1_env
+```
+
+`scripts/examples/h1/mjmlx_h1_env.py`は`mjmlx_g1_env.py`に倣う。出典: Isaac Lab v2.3.2の`config/h1/{rough,flat}_env_cfg.py`、`agents/rsl_rl_ppo_cfg.py`(`H1FlatPPORunnerCfg`)、`isaaclab_assets/robots/unitree.py`の`H1_CFG`。
+- 観測69 = base線/角速度、重力方向、指令、関節角/速度(各19)、前回action。Isaac Labと同じ一様観測ノイズ。dt 0.005 x decimation 4、20秒エピソード、action = 既定姿勢 + 0.5 x action、heading方式の指令(vx 0..1、vy 0、wz -1..1、2%静止、10秒ごとに再サンプル)、既定姿勢(hip_pitch -0.28、knee 0.79、ankle -0.52、shoulder_pitch 0.28、elbow 0.52)・x/y +-0.5m・ランダムyawでリセット。
+- 報酬(各項に制御周期を掛ける): termination -200、`track_lin_vel_xy_exp` 1.0(yaw座標系、std 0.5)、`track_ang_vel_z_exp` 1.0(世界座標)、ang_vel_xy -0.05、dof_acc -1.25e-7、action_rate -0.005、feet_air_time 1.0(二足、閾値0.6秒)、feet_slide -0.25、flat_orientation -1.0、足首の`dof_pos_limits` -1.0(ソフトリミット係数0.9)、股関節yaw/roll偏差 -0.2、腕偏差 -0.2、胴体(torso)偏差 -0.1。IsaacのH1設定どおり`lin_vel_z`は無効、`dof_torques`は重み0(ログのみ)。終了条件は胴体(torso_link)の接触。
+- PDゲインは`H1_CFG`(hip yaw/roll 150/5、hip pitch/knee/torso 200/5、足首 20/4、腕 40/10)、`forcerange`は`effort_limit_sim`(300、足首100)。PPOはactor/critic [128, 128, 128] ELU、lr 1e-3 adaptive、24 steps/env。
+- 差分: IsaacのUSDの代わりにmenagerieの`h1.xml`を使う(関節のdamping 1 / armature 0.1はモデルのまま)。床と衝突するのは足と胴体のgeomだけ(`H1_MINIMAL_CFG`相当)。pelvisの初期高さは足が床に触れるよう計算する。PD項はimplicitfast積分。報酬のトルクと関節加速度はPD式と制御周期ごとの差分から計算する。
+- 状況: スモークのみ(512 envs x 30 iterationがNaNなしで動き、報酬は有限)。収束は**確認していない**。零actionでは既定姿勢のまま約2秒以内に倒れる(足首kp 20。G1全方向タスクと同じ制約)。
 
 ### env別の物理ランダム化
 
