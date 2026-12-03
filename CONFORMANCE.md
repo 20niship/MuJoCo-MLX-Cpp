@@ -27,9 +27,11 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Pyramidal friction, condim 3 / 4 / 6 | Yes | torsion and rolling rows |
 | margin / gap, solref/solimp, impratio, refsafe | Yes | |
 | contype/conaffinity, exclude, parent-child filtering | Yes | |
-| plane vs sphere / capsule / box / cylinder / ellipsoid / mesh | Yes | generic GJK/EPA support functions |
+| plane vs capsule / box / cylinder | Yes | analytic multi-point (MuJoCo `mjc_PlaneCapsule` 等相当: capsule 最大2 / box 最大4 / cylinder 最大3+端)。`test_contact_compare` で接触数・位置・法線・dist がCと一致 |
+| plane vs sphere / ellipsoid / mesh | Yes | generic support function の1ペア1接触 (mesh は最深頂点のみ。MuJoCo C は複数点) |
 | sphere/capsule vs box | Yes | analytic closest point |
-| convex pairs (box, cylinder, ellipsoid, mesh) | Yes | GJK/EPA |
+| sphere-sphere, sphere-capsule, capsule-capsule | Yes | analytic (MuJoCo `mjc_SphereSphere` 等相当)。`test_contact_compare` で接触数・法線(geom1→geom2)・dist を MuJoCo C と比較。平行カプセルは重なり区間の両端の最大2点 (MuJoCo C は部分重なりで端点を斜めに結ぶ癖があり位置が異なる) |
+| convex pairs (box, cylinder, ellipsoid, mesh) | Partial | GJK/EPA の1ペア1接触 (MuJoCo C の `mjc_BoxBox` 等は複数点)。分離側(margin内)の法線は geom1→geom2 |
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
 | Heightfield contacts | No | ignored by the batched collision kernel (warns at load); cameras do render hfields |
 | Contacts per env | Partial | solver rows are capped (72 for `nv <= 32`, else 256); surplus contacts are dropped |
@@ -74,6 +76,7 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 - Go2, one control step from the same contact state, joint angles: mean 3.6e-5 rad, p95 8e-7 rad. With `max_condim=3` applied to both sides: mean 1.4e-5 rad, p95 5e-7 rad (`scripts/examples/go2/compare_cpu_gpu_go2.py`).
 - Long trajectories with contact diverge chaotically; tests bound them per model rather than expecting bitwise agreement. Arms (piper, openarm) match over the whole video; go2/g1 diverge after landing.
 - Camera vs MuJoCo's renderer (third person, 16 envs, 128 px): robot silhouette IoU 0.965, depth error 14.9 mm mean / 37.9 mm p95 at the default LOD.
+- Known issue (`ctest -L known_issue`): pendulum chain pressed into a plane (`test_robustness --cfg contact`, 10 steps, 8 envs) deviates from MuJoCo C when the Newton solver runs only its default 3 iterations (the cap in `batched.cpp`; the XML says 50). Max qpos error (merged with the plane multi-contact change): nv=7 7.8e-3, nv=16 8.3e-3, nv=32 7.7e-2, nv=33 6.7e-2 rad (limit 5e-3); with `MJMLX_SOLVER_SHARED=0` also nv=8/17 (6.2e-3 / 1.1e-2). Not divergence or nondeterminism: all finite, `dup=0`, B=1 == batched. Passes with `--iters 8` (`robust_full_contact_iters8`; all 4e-4..1.7e-3), so it is solver convergence, not a kernel bug. Repro: `ROBUST_VERBOSE=1 test_robustness --cfg contact --nv 7,16,32,33` vs `... --iters 8`. The older limit / frictionloss / tendon (nv up to 33) known issues no longer reproduce and moved to `robust_full_*`.
 - `ctest -L correctness` (sensors, SDF, tendons, humanoid/high-DOF/contact stress), `-L robust` / `robust_full` (nv x constraint sweep), `-L models` (real robots, local only), `-L known_issue` (tracked failures).
 
 ## Silent-failure checks

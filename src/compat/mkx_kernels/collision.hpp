@@ -231,7 +231,23 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
      << "vec3 GP[NG];\n"
      << "for (int g = 0; g < NG; g++) GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);\n\n";
 
+  // 球-球/球-カプセル/カプセル-カプセルの解析接触は、該当ペアがあるモデルだけシェーダに含める(無ければ従来と同じGLSL)。
+  bool has_spherical = pair_data_host == nullptr;
+  for (int p = 0; pair_data_host && p < npairs; p++) {
+    int a = int(pair_data_host[p * 6 + 2]), b = int(pair_data_host[p * 6 + 3]);
+    if ((a == 2 || a == 3) && (b == 2 || b == 3)) has_spherical = true;
+  }
+  if (has_spherical) ss << "#define MJMLX_HAS_SPHERICAL\n";
+  // plane vs capsule/cylinder/box の解析多点接触(MuJoCo mjc_PlaneCapsule/PlaneCylinder/PlaneBox相当)も、該当ペアがあるモデルだけ含める。
+  bool has_plane_multi = pair_data_host == nullptr;
+  for (int p = 0; pair_data_host && p < npairs; p++) {
+    int a = int(pair_data_host[p * 6 + 2]), b = int(pair_data_host[p * 6 + 3]);
+    if ((a == 0 && (b == 3 || b == 5 || b == 6)) || (b == 0 && (a == 3 || a == 5 || a == 6))) has_plane_multi = true;
+  }
+  if (has_plane_multi) ss << "#define MJMLX_HAS_PLANE_MULTI\n";
+
   ss << R"GLSLBODY(
+#define MJMLX_EMIT(P, N, D) if (ncon < MAX_CON) { int ei_ = int(con_off) + ncon * STRIDE; contact_data[ei_+0]=(P).x; contact_data[ei_+1]=(P).y; contact_data[ei_+2]=(P).z; contact_data[ei_+3]=(N).x; contact_data[ei_+4]=(N).y; contact_data[ei_+5]=(N).z; contact_data[ei_+6]=(D); contact_data[ei_+7]=float(p); ncon++; }
 for (int p = 0; p < NUM_PAIRS; p++) {
     int pd = p * PAIR_STRIDE;
     PAIR_LOAD
@@ -321,14 +337,58 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         int adr = (xt == 7) ? int(mesh_vertadr_buf[mesh_id]) : 0;
         int nverts = (xt == 7) ? int(mesh_vertnum_buf[mesh_id]) : 0;
 
+#ifdef MJMLX_HAS_PLANE_MULTI
+        if (xt == 3 || xt == 5 || xt == 6) {
+            vec3 ax = vec3(xR[2], xR[5], xR[8]);
+            if (xt == 3) {
+                // カプセル: 両端球それぞれがmargin内なら接触(最大2点)
+                for (int k = 0; k < 2; k++) {
+                    vec3 e = xpos_ + ax * ((k == 0) ? xsize.y : -xsize.y);
+                    float d = msl_dot(e - ppos, normal) - xsize.x;
+                    if (d < pair_margin) { vec3 cp = e - normal * (xsize.x + 0.5 * d); MJMLX_EMIT(cp, normal, d); }
+                }
+            } else if (xt == 6) {
+                // 箱: 中心より下側(法線方向成分<=0)の角でmargin内のものを最大4点
+                float dc = msl_dot(xpos_ - ppos, normal);
+                int nb = 0;
+                for (int i = 0; i < 8 && nb < 4; i++) {
+                    vec3 lv = vec3(((i & 1) != 0) ? xsize.x : -xsize.x, ((i & 2) != 0) ? xsize.y : -xsize.y, ((i & 4) != 0) ? xsize.z : -xsize.z);
+                    vec3 corner = vec3(xR[0]*lv.x+xR[1]*lv.y+xR[2]*lv.z, xR[3]*lv.x+xR[4]*lv.y+xR[5]*lv.z, xR[6]*lv.x+xR[7]*lv.y+xR[8]*lv.z);
+                    float ld = msl_dot(normal, corner);
+                    float cd = dc + ld;
+                    if (cd > pair_margin || ld > 0.0) continue;
+                    vec3 cp = xpos_ + corner - normal * (0.5 * cd);
+                    MJMLX_EMIT(cp, normal, cd);
+                    nb++;
+                }
+            } else {
+                // 円柱: 下側の端面の最深リム点と、その両側120度の2点(平らに置いたとき3点)、上側端面の最深リム点(横倒しで2端)。各点はmargin内のものだけ。
+                float pa = msl_dot(normal, ax);
+                vec3 lat = -(normal - pa * ax);
+                float ll = msl_len(lat);
+                lat = (ll > 1e-4) ? lat / ll : vec3(xR[0], xR[3], xR[6]);
+                float sg = (pa > 0.0) ? 1.0 : -1.0;
+                vec3 cl = xpos_ - ax * (sg * xsize.y), cu = xpos_ + ax * (sg * xsize.y);
+                vec3 perp = msl_cross(ax, lat);
+                for (int k = 0; k < 4; k++) {
+                    vec3 dir = (k == 0 || k == 3) ? lat : (lat * -0.5 + perp * ((k == 1) ? 0.8660254 : -0.8660254));
+                    vec3 pt = ((k == 3) ? cu : cl) + dir * xsize.x;
+                    float d = msl_dot(pt - ppos, normal);
+                    if (d < pair_margin) { vec3 cp = pt - normal * (0.5 * d); MJMLX_EMIT(cp, normal, d); }
+                }
+            }
+        } else
+#endif
+        {
         vec3 best_w = mjmlx_support(xt, xpos_, xR, xsize, adr, nverts, -normal);
         float best_d = msl_dot(best_w - ppos, normal);
         if (best_d < pair_margin) {
-            vec3 cp = best_w - normal * best_d;
+            vec3 cp = best_w - normal * (0.5 * best_d);
             c_pos[0]=cp.x; c_pos[1]=cp.y; c_pos[2]=cp.z;
             c_norm[0]=normal.x; c_norm[1]=normal.y; c_norm[2]=normal.z;
             c_dist = best_d;
             has_contact = true;
+        }
         }
     } else {
         vec3 pos1 = GP[g1];
@@ -345,6 +405,54 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         int nv2 = (t2 == 7) ? int(mesh_vertnum_buf[mid2]) : 0;
 
         bool sphere_box = ((t1 == 2 || t1 == 3) && t2 == 6) || (t1 == 6 && (t2 == 2 || t2 == 3));
+#ifdef MJMLX_HAS_SPHERICAL
+        // 球-球 / 球-カプセル / カプセル-カプセル: MuJoCo mjc_SphereSphere/SphereCapsule/CapsuleCapsule相当の解析接触。法線はgeom1->geom2、平行カプセルは重なり区間の両端で最大2点。
+        if ((t1 == 2 || t1 == 3) && (t2 == 2 || t2 == 3)) {
+            float r1 = size1.x, r2 = size2.x;
+            vec3 ax1 = vec3(R1[2], R1[5], R1[8]), ax2 = vec3(R2[2], R2[5], R2[8]);
+            vec3 q1 = pos1, q2 = pos2;
+            vec3 q1b = pos1, q2b = pos2;
+            bool two_pts = false;
+            if (t1 == 2 && t2 == 3) {
+                q2 = pos2 + ax2 * clamp(dot(ax2, pos1 - pos2), -size2.y, size2.y);
+            } else if (t1 == 3 && t2 == 3) {
+                float h1 = size1.y, h2 = size2.y;
+                vec3 dif = pos1 - pos2;
+                float bb = dot(ax1, ax2), d1 = dot(ax1, dif), d2 = dot(ax2, dif);
+                float det = 1.0 - bb * bb;
+                float s1, s2;
+                if (det > 1e-6) {
+                    s1 = clamp((bb * d2 - d1) / det, -h1, h1);
+                    s2 = clamp(d2 + bb * s1, -h2, h2);
+                    s1 = clamp(bb * s2 - d1, -h1, h1);
+                } else {
+                    // 平行: s2 = d2 + bb*s1 が[-h2,h2]に入るs1区間と[-h1,h1]の交差
+                    float ea = (-h2 - d2) / bb, eb = (h2 - d2) / bb;
+                    float lo = max(-h1, min(ea, eb)), hi = min(h1, max(ea, eb));
+                    if (lo <= hi) {
+                        s1 = lo;
+                        two_pts = (hi - lo) > 1e-6;
+                        q1b = pos1 + ax1 * hi; q2b = pos2 + ax2 * clamp(d2 + bb * hi, -h2, h2);
+                    } else {
+                        s1 = (min(ea, eb) > h1) ? h1 : -h1;
+                    }
+                    s2 = clamp(d2 + bb * s1, -h2, h2);
+                }
+                q1 = pos1 + ax1 * s1; q2 = pos2 + ax2 * s2;
+            }
+            for (int k = 0; k < (two_pts ? 2 : 1); k++) {
+                vec3 a = (k == 0) ? q1 : q1b, b = (k == 0) ? q2 : q2b;
+                vec3 cd = b - a;
+                float cl = length(cd);
+                vec3 nn = cl > 1e-12 ? cd / cl : vec3(0.0, 0.0, 1.0);
+                float sd = cl - r1 - r2;
+                if (sd < pair_margin) {
+                    vec3 cp = a + nn * (r1 + 0.5 * sd);
+                    MJMLX_EMIT(cp, nn, sd);
+                }
+            }
+        } else
+#endif
         if (sphere_box) {
             // 球/カプセル-箱は解析解で求める。GJK/EPAは貫入数mmの接触で重なり判定を外し法線が不定になり、足先が平坦な箱天面に触れた瞬間に横方向の衝撃を出していた。カプセルは軸線上で箱に最も近い点を球とみなす(接触は1点)。
             bool sph_first = (t1 != 6);
@@ -445,7 +553,7 @@ for (int p = 0; p < NUM_PAIRS; p++) {
             if (gap_d < pair_margin) {
                 vec3 wa=sa_pts[0]+(sa_pts[min(sn-1,1)]-sa_pts[0])*t;
                 vec3 wb=sb_pts[0]+(sb_pts[min(sn-1,1)]-sb_pts[0])*t;
-                vec3 n=msl_norm(wa-wb);
+                vec3 n=msl_norm(wb-wa);  // geom1->geom2向き(分離時のwa-wbは2->1向き)
                 vec3 cp=(wa+wb)*0.5f;
                 c_pos[0]=cp.x;c_pos[1]=cp.y;c_pos[2]=cp.z;
                 c_norm[0]=n.x;c_norm[1]=n.y;c_norm[2]=n.z;
@@ -490,13 +598,9 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         }
     }
 
-    if (has_contact && ncon < MAX_CON) {
-        int idx = int(con_off) + ncon * STRIDE;
-        contact_data[idx+0]=c_pos[0]; contact_data[idx+1]=c_pos[1]; contact_data[idx+2]=c_pos[2];
-        contact_data[idx+3]=c_norm[0]; contact_data[idx+4]=c_norm[1]; contact_data[idx+5]=c_norm[2];
-        contact_data[idx+6]=c_dist;
-        contact_data[idx+7]=float(p);
-        ncon++;
+    if (has_contact) {
+        vec3 ep = vec3(c_pos[0], c_pos[1], c_pos[2]), en = vec3(c_norm[0], c_norm[1], c_norm[2]);
+        MJMLX_EMIT(ep, en, c_dist);
     }
 }
 

@@ -321,6 +321,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_contact_compare tests/test_contact_compare.cpp)
+    target_link_libraries(test_contact_compare PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_contact_compare PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_actuator_activation tests/test_actuator_activation.cpp)
     target_link_libraries(test_actuator_activation PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_actuator_activation PRIVATE
@@ -400,6 +407,7 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME math_full COMMAND test_math_full)
     add_test(NAME linalg_full COMMAND test_linalg_full)
     add_test(NAME batched_collision_primitives COMMAND test_batched_collision_primitives)
+    add_test(NAME contact_compare COMMAND test_contact_compare)
     add_test(NAME env_rand COMMAND test_env_rand)
     set_tests_properties(env_rand PROPERTIES LABELS "correctness")
     add_test(NAME actuator_limits COMMAND test_actuator_limits ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/actuator_limits.xml ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/actuator_limits_noclamp.xml)
@@ -454,7 +462,7 @@ if(MJMLX_BUILD_TESTS)
 
     # GPUバッチの健全性(発散・env間不一致・B依存・反復不一致・MuJoCo C比)をnvと拘束の構成ごとに見る。tests/test_robustness.cpp
     # CI(-R gpu_vs_cpu)は代表だけ(CIのlavapipeはシェーダコンパイルが遅く1ケース約20秒)。全nvの総当たりはrobust_full_*(ラベルrobust_full)。
-    # 既知の失敗(limit/frictionloss/contactで特定のnvだけ発散や非決定、nv>32のtendon等)はrobust_known_issue_*(ラベルknown_issue)に分ける。直ったら通常側へ移す。
+    # 既知の失敗(contactの長い鎖でのNewton反復不足)はrobust_known_issue_*(ラベルknown_issue)に分ける。直ったら通常側へ移す。
     add_test(NAME gpu_vs_cpu_robust_free COMMAND test_robustness --cfg free --nv 1,9,33)
     add_test(NAME gpu_vs_cpu_robust_tendon COMMAND test_robustness --cfg tendon --nv 3,17)
     add_test(NAME gpu_vs_cpu_robust_floss COMMAND test_robustness --cfg floss --nv 3,32)
@@ -468,22 +476,24 @@ if(MJMLX_BUILD_TESTS)
     set_tests_properties(gpu_vs_cpu_robust_lp_threads1 PROPERTIES ENVIRONMENT "LP_NUM_THREADS=1")
     set_tests_properties(gpu_vs_cpu_robust_free gpu_vs_cpu_robust_tendon gpu_vs_cpu_robust_floss gpu_vs_cpu_robust_limit gpu_vs_cpu_robust_contact gpu_vs_cpu_robust_global_solver gpu_vs_cpu_robust_lp_threads1 PROPERTIES LABELS "correctness;robust")
     add_test(NAME robust_full_free COMMAND test_robustness --cfg free)
-    add_test(NAME robust_full_tendon COMMAND test_robustness --cfg tendon --nv 1,3,4,7,8,9,16,17,31,32)
-    add_test(NAME robust_full_floss COMMAND test_robustness --cfg floss --nv 1,3,4,7,8,16,32,33)
-    add_test(NAME robust_full_limit COMMAND test_robustness --cfg limit --nv 1,3,4,7,8,16,32)
-    add_test(NAME robust_full_contact COMMAND test_robustness --cfg contact --nv 3,4)
-    add_test(NAME robust_full_global_solver COMMAND test_robustness --case free:3,9,17,33 --case tendon:3,9 --case floss:3,17 --case limit:3,9 --case contact:3)
+    add_test(NAME robust_full_tendon COMMAND test_robustness --cfg tendon --nv 1,3,4,7,8,9,16,17,31,32,33)
+    add_test(NAME robust_full_floss COMMAND test_robustness --cfg floss --nv 1,3,4,7,8,9,16,17,31,32,33)
+    add_test(NAME robust_full_limit COMMAND test_robustness --cfg limit --nv 1,3,4,7,8,9,16,17,31,32,33)
+    add_test(NAME robust_full_contact COMMAND test_robustness --cfg contact --nv 1,3,4,8,9,17,31)
+    add_test(NAME robust_full_global_solver COMMAND test_robustness --case free:3,9,17,33 --case tendon:3,9,16,17 --case floss:3,9,17 --case limit:3,9,16,17 --case contact:1,3,9)
     set_tests_properties(robust_full_global_solver PROPERTIES ENVIRONMENT "MJMLX_SOLVER_SHARED=0")
     add_test(NAME robust_full_lp_threads1 COMMAND test_robustness --case free:3,9 --case tendon:3,9 --case limit:3 --case floss:3)
     set_tests_properties(robust_full_lp_threads1 PROPERTIES ENVIRONMENT "LP_NUM_THREADS=1")
     set_tests_properties(robust_full_free robust_full_tendon robust_full_floss robust_full_limit robust_full_contact robust_full_global_solver robust_full_lp_threads1 PROPERTIES LABELS "robust_full")
-    add_test(NAME robust_known_issue_limit COMMAND test_robustness --cfg limit --nv 9,17,31,33)
-    add_test(NAME robust_known_issue_floss COMMAND test_robustness --cfg floss --nv 9,17,31)
-    add_test(NAME robust_known_issue_contact COMMAND test_robustness --cfg contact --nv 1,7,8,9,16,17,31,32,33)
-    add_test(NAME robust_known_issue_tendon COMMAND test_robustness --cfg tendon --nv 33)
-    add_test(NAME robust_known_issue_global_solver COMMAND test_robustness --case floss:9 --case limit:16,17 --case tendon:16,17 --case contact:1,8,9,16,17)
+    # contactの長い鎖(nv>=7)はGPUソルバの既定(Newton 3回で頭打ち)だとMuJoCo Cと5e-3rad以上ずれる(CONFORMANCE.md参照)。--iters 8 なら通る(robust_full_contact_iters8)。
+    add_test(NAME robust_known_issue_contact COMMAND test_robustness --cfg contact --nv 7,16,32,33)
+    add_test(NAME robust_known_issue_global_solver COMMAND test_robustness --case contact:8,16,17)
     set_tests_properties(robust_known_issue_global_solver PROPERTIES ENVIRONMENT "MJMLX_SOLVER_SHARED=0")
-    set_tests_properties(robust_known_issue_limit robust_known_issue_floss robust_known_issue_contact robust_known_issue_tendon robust_known_issue_global_solver PROPERTIES LABELS "known_issue")
+    set_tests_properties(robust_known_issue_contact robust_known_issue_global_solver PROPERTIES LABELS "known_issue")
+    add_test(NAME robust_full_contact_iters8 COMMAND test_robustness --iters 8 --cfg contact --nv 7,8,9,16,17,32,33)
+    add_test(NAME robust_full_contact_iters8_global_solver COMMAND test_robustness --iters 8 --case contact:8,9,16,17)
+    set_tests_properties(robust_full_contact_iters8_global_solver PROPERTIES ENVIRONMENT "MJMLX_SOLVER_SHARED=0")
+    set_tests_properties(robust_full_contact_iters8 robust_full_contact_iters8_global_solver PROPERTIES LABELS "robust_full")
 
     # SDFギア(SDF-SDF衝突)。SDFプラグイン(libsdf_plugin)がMuJoCo配布物に無ければ登録しない。
     find_library(MJMLX_SDF_PLUGIN sdf_plugin PATHS "${MUJOCO_ROOT}/plugin" "${MUJOCO_ROOT}/lib/plugin" NO_DEFAULT_PATH)
