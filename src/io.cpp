@@ -553,9 +553,9 @@ static void validate_model(const mjModel* m) {
     }
 
     // batched GPU経路が無視する機能。いずれもモデルは読めるが結果はMuJoCoと一致しない。
-    // integratorはEuler/implicit/implicitfastのみ(RK4はスカラー経路のみ。batchedではEulerとして積分される)。
-    if (m->opt.integrator == mjINT_RK4)
-        fprintf(stderr, "[mjmlx WARNING] integrator=RK4 -- the batched GPU path integrates with Euler instead (RK4 only in the scalar path).\n");
+    // integratorはEuler/RK4/implicit/implicitfastに対応。RK4はmj_RungeKutta相当で位置・速度を4段で進めるが、actuatorのactivation(na>0)は各step Euler(1段)のまま。
+    if (m->opt.integrator == mjINT_RK4 && m->na > 0)
+        fprintf(stderr, "[mjmlx WARNING] integrator=RK4 with na=%d activation states -- qpos/qvel use RK4 but act is advanced once per step (Euler), not per RK4 stage.\n", (int)m->na);
     // elliptic coneはbatched GPUソルバが法線行のみ(摩擦行なし)で解くため、摩擦が効かない。
     if (m->opt.cone == mjCONE_ELLIPTIC)
         fprintf(stderr, "[mjmlx WARNING] cone=elliptic -- the batched GPU solver builds only normal rows (no friction rows), so contact friction is ignored; use cone=pyramidal.\n");
