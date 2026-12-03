@@ -560,8 +560,20 @@ static void validate_model(const mjModel* m) {
     // elliptic coneはbatched GPUソルバが法線行のみ(摩擦行なし)で解くため、摩擦が効かない。
     if (m->opt.cone == mjCONE_ELLIPTIC)
         fprintf(stderr, "[mjmlx WARNING] cone=elliptic -- the batched GPU solver builds only normal rows (no friction rows), so contact friction is ignored; use cone=pyramidal.\n");
-    if (has_hfield)
-        fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms -- the batched GPU collision kernel ignores them (no contacts; cameras still render them).\n");
+    // hfieldはsphere/capsule/boxとの接触だけbatched GPU衝突カーネルが対応する。他の形状(contype/conaffinityが合うもの)との接触は出ない。
+    if (has_hfield) {
+        bool unsupported = false;
+        for (int h = 0; h < m->ngeom && !unsupported; h++) {
+            if (m->geom_type[h] != mjGEOM_HFIELD) continue;
+            for (int g = 0; g < m->ngeom; g++) {
+                int t = m->geom_type[g];
+                if (g == h || t == mjGEOM_SPHERE || t == mjGEOM_CAPSULE || t == mjGEOM_BOX || t == mjGEOM_PLANE) continue;
+                if ((m->geom_contype[h] & m->geom_conaffinity[g]) || (m->geom_contype[g] & m->geom_conaffinity[h])) { unsupported = true; break; }
+            }
+        }
+        if (unsupported)
+            fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms that can collide with ellipsoid/cylinder/mesh/hfield/sdf geoms -- the batched GPU collision kernel supports hfield only against sphere/capsule/box (those other pairs give no contacts; cameras still render them).\n");
+    }
     if (m->opt.density != 0 || m->opt.viscosity != 0 || m->opt.wind[0] != 0 || m->opt.wind[1] != 0 || m->opt.wind[2] != 0)
         fprintf(stderr, "[mjmlx WARNING] opt.wind/density/viscosity are non-zero -- fluid forces are not computed (ignored).\n");
 
