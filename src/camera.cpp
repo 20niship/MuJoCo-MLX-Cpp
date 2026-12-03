@@ -154,6 +154,71 @@ layout(push_constant) uniform PC {
 )";
 
 // カメラ姿勢(env,cam)をbody姿勢から求める。出力は4 x vec4: {pos.xyz, 1/tan(fovy/2)}, 世界座標でのカメラx/y/z軸。
+// body姿勢の読み出し(SoA: 成分*B+env)と、subtree_com(HAS_COM時のみ)。カメラ/ライトのcomputeで共有する。
+// comtab(binding 15)は ce[k]=(開始,個数,body,0)、続く2要素/個: (ipos,mass), (body,0,0,0)。subtree_com=Σm*xipos/Σm。
+const char* kBodyFns = R"(
+vec3 bpos(uint b, uint e) { return vec3(body_xpos[(b * 3u + 0u) * pc.B + e], body_xpos[(b * 3u + 1u) * pc.B + e], body_xpos[(b * 3u + 2u) * pc.B + e]); }
+mat3 bmat(uint b, uint e) {
+  mat3 M;
+  for (uint i = 0u; i < 3u; i++) for (uint j = 0u; j < 3u; j++) M[j][i] = body_xmat[(b * 9u + 3u * i + j) * pc.B + e];
+  return M;
+}
+mat3 fromRows(vec3 r0, vec3 r1, vec3 r2) { return transpose(mat3(r0, r1, r2)); }
+#ifdef HAS_COM
+layout(std430, binding = 15) readonly buffer CE { vec4 ce[]; };
+vec3 subcom(int k, uint e) {
+  vec4 h = ce[k];
+  uint s = uint(h.x), n = uint(h.y);
+  vec3 acc = vec3(0.0); float M = 0.0;
+  for (uint j = 0u; j < n; j++) {
+    vec4 a = ce[s + 2u * j]; uint b = uint(ce[s + 2u * j + 1u].x);
+    acc += a.w * (bpos(b, e) + bmat(b, e) * a.xyz); M += a.w;
+  }
+  return M > 1e-10 ? acc / M : bpos(uint(h.z), e);
+}
+#endif
+)";
+
+// ライト姿勢(env,light)をmj_camlightと同じ規則で求める。lposeは{pos, dir}の2要素/ライト。mode: 0 fixed, 1 track, 2 trackcom, 3 targetbody, 4 targetbodycom。
+const char* kLightComp = R"(
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 5) readonly buffer BP { float body_xpos[]; };
+layout(std430, binding = 6) readonly buffer BM { float body_xmat[]; };
+layout(std430, binding = 16) writeonly buffer LP { vec4 lpose[]; };
+struct LC { vec4 a; vec4 b; vec4 c; vec4 d; ivec4 ids; };
+layout(std430, binding = 17) readonly buffer LCB { LC lc[]; };
+)" "$COMMON" R"(
+$BODYFNS
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.B * pc.nlights) return;
+  uint e = i / pc.nlights, l = i % pc.nlights;
+  LC k = lc[l];
+  int mode = int(k.a.w);
+  uint bid = uint(k.ids.x);
+  vec3 xb = bpos(bid, e);
+  mat3 Rb = bmat(bid, e);
+  vec3 pos, dir;
+#ifdef HAS_COM
+  if (mode == 2) xb = subcom(k.ids.z, e);
+#endif
+  if (mode == 1 || mode == 2) { pos = xb + k.c.xyz; dir = k.d.xyz; }
+  else {
+    pos = xb + Rb * k.a.xyz; dir = Rb * k.b.xyz;
+    if (mode >= 3) {
+      vec3 tgt = bpos(uint(k.ids.y), e);
+#ifdef HAS_COM
+      if (mode == 4) tgt = subcom(k.ids.w, e);
+#endif
+      dir = normalize(tgt - pos);
+    }
+  }
+  lpose[i * 2u] = vec4(pos, 0.0);
+  lpose[i * 2u + 1u] = vec4(dir, 0.0);
+}
+)";
+
 const char* kCamComp = R"(
 #version 450
 layout(local_size_x = 64) in;
@@ -163,13 +228,7 @@ layout(std430, binding = 6) readonly buffer BM { float body_xmat[]; };
 struct CamC { vec4 a; vec4 b; vec4 rl0; vec4 rl1; vec4 rl2; vec4 rw0; vec4 rw1; vec4 rw2; ivec4 ids; };
 layout(std430, binding = 7) readonly buffer CC { CamC camc[]; };
 )" "$COMMON" R"(
-vec3 bpos(uint b, uint e) { return vec3(body_xpos[(b * 3u + 0u) * pc.B + e], body_xpos[(b * 3u + 1u) * pc.B + e], body_xpos[(b * 3u + 2u) * pc.B + e]); }
-mat3 bmat(uint b, uint e) {
-  mat3 M;
-  for (uint i = 0u; i < 3u; i++) for (uint j = 0u; j < 3u; j++) M[j][i] = body_xmat[(b * 9u + 3u * i + j) * pc.B + e];
-  return M;
-}
-mat3 fromRows(vec3 r0, vec3 r1, vec3 r2) { return transpose(mat3(r0, r1, r2)); }
+$BODYFNS
 void main() {
   uint i = gl_GlobalInvocationID.x;
   if (i >= pc.B * pc.ncam) return;
@@ -180,11 +239,18 @@ void main() {
   vec3 xb = bpos(bid, e);
   mat3 Rb = bmat(bid, e);
   vec3 p; mat3 R;
+#ifdef HAS_COM
+  if (mode == 2) xb = subcom(k.ids.z, e);
+#endif
   if (mode == 1 || mode == 2) { p = xb + k.b.xyz; R = fromRows(k.rw0.xyz, k.rw1.xyz, k.rw2.xyz); }
   else {
     p = xb + Rb * k.a.xyz;
     if (mode >= 3 && k.ids.y >= 0) {
-      vec3 z = normalize(p - bpos(uint(k.ids.y), e));
+      vec3 tgt = bpos(uint(k.ids.y), e);
+#ifdef HAS_COM
+      if (mode == 4) tgt = subcom(k.ids.w, e);
+#endif
+      vec3 z = normalize(p - tgt);
       vec3 x = normalize(cross(vec3(0.0, 0.0, 1.0), z));
       R = mat3(x, cross(z, x), z);
     } else R = Rb * fromRows(k.rl0.xyz, k.rl1.xyz, k.rl2.xyz);
@@ -300,6 +366,9 @@ layout(std430, binding = 3) readonly buffer GT { G gt[]; };
 struct L { vec4 pos; vec4 dir; vec4 diffuse; vec4 ambient; vec4 specular; };
 layout(std430, binding = 4) readonly buffer LT { L lights[]; };
 layout(std430, binding = 8) readonly buffer TX { uint texels[]; };
+#ifdef DYN_LIGHTS
+layout(std430, binding = 16) readonly buffer LP { vec4 lpose[]; };
+#endif
 )" "$COMMON" R"(
 void main() {
   G g = gt[v_vis];
@@ -317,6 +386,10 @@ void main() {
   vec3 col = vec3(0.0);
   for (uint i = 0u; i < pc.nlights; i++) {
     L l = lights[i];
+#ifdef DYN_LIGHTS
+    uint lp = (v_cam / pc.ncam * pc.nlights + i) * 2u;
+    l.pos.xyz = lpose[lp].xyz; l.dir.xyz = lpose[lp + 1u].xyz;
+#endif
     int type = int(l.pos.w);
     vec3 Ld = type == 2 ? cam[v_cam * 4u + 3u].xyz : (type == 1 ? -normalize(l.dir.xyz) : normalize(l.pos.xyz - v_world));
     float nd = max(dot(N, Ld), 0.0);
@@ -336,10 +409,19 @@ layout(push_constant) uniform PC {
 } pc;
 )";
 
+// モデル由来の定数(動くライトの有無など)はシェーダ生成時の#defineで切り替える(GLSL内でifにしない)。
+std::string with_defs(const std::string& src, const std::string& defs) {
+    if (defs.empty()) return src;
+    const std::string v = "#version 450\n";
+    size_t p = src.find(v);
+    return src.substr(0, p + v.size()) + defs + src.substr(p + v.size());
+}
+
 std::string with_common(const std::string& src, bool tendon = false) {
     std::string s = src;
     size_t p;
     while ((p = s.find("$COMMON")) != std::string::npos) s.replace(p, 7, tendon ? kCommonT : kCommon);
+    while ((p = s.find("$BODYFNS")) != std::string::npos) s.replace(p, 8, kBodyFns);
     return s;
 }
 
@@ -707,6 +789,7 @@ struct GpuBuf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HAND
 // std430のvec4/uvec4配列と合わせるための構造体(CPU側)。
 struct GeomRec { float rgba[4]; float ms[4]; uint32_t ids[4]; float tx[4]; };
 struct LightRec { float pos[4], dir[4], diffuse[4], ambient[4], specular[4]; };
+struct LightConst { float a[4], b[4], c[4], d[4]; int32_t ids[4]; };
 struct CamConst { float a[4], b[4], rl[3][4], rw[3][4]; int32_t ids[4]; };
 struct PushC { uint32_t B, ncam, nvis, tiles_x, tiles_y, nlights, nbody, H; float aspect, znear, zfar, lodk; uint32_t ngeom, ntend, nslot; };
 struct WrapRec { int32_t a[4]; float b[4]; int32_t c[4]; float d[4]; };
@@ -727,6 +810,11 @@ struct MjmlxCameraRenderer {
     std::vector<float> clear_rgb = {0.2f, 0.3f, 0.4f};
 
     GpuBuf vbo, ibo, indirect, gtab, lights, camc, campose, texbuf, lodbuf;
+    // 動くライト/trackcom: subtree_com表(binding 15)、env毎のライト姿勢(16)、ライト定数(17)。無いモデルはダミー。
+    GpuBuf comtab, lpose, lightc;
+    bool dyn_lights = false, has_com = false;
+    VkPipeline lcomp = VK_NULL_HANDLE;
+    VkShaderModule m_lcomp = VK_NULL_HANDLE;
     // tendon描画(空間tendonがあるモデルのみ): 線分ごとの円柱の姿勢(仮想geom)と、経路の表。
     GpuBuf tpos, tmat, wtab, ttab;
     uint32_t ntend = 0, nslot = 0;
@@ -875,7 +963,7 @@ struct MjmlxCameraRenderer {
         vkDeviceWaitIdle(h.device);
         if (qpool) vkDestroyQueryPool(h.device, qpool, nullptr);
         if (h.command_pool) vkDestroyCommandPool(h.device, h.command_pool, nullptr);
-        for (auto* b : {&vbo, &ibo, &indirect, &gtab, &lights, &camc, &campose, &texbuf, &lodbuf, &tpos, &tmat, &wtab, &ttab, &rb_color, &rb_depth, &xb_color, &xb_depth}) destroy(*b);
+        for (auto* b : {&vbo, &ibo, &indirect, &gtab, &lights, &camc, &campose, &texbuf, &lodbuf, &comtab, &lpose, &lightc, &tpos, &tmat, &wtab, &ttab, &rb_color, &rb_depth, &xb_color, &xb_depth}) destroy(*b);
         if (dpool) vkDestroyDescriptorPool(h.device, dpool, nullptr);
         if (pk_pool) vkDestroyDescriptorPool(h.device, pk_pool, nullptr);
         if (pk_pipe) vkDestroyPipeline(h.device, pk_pipe, nullptr);
@@ -886,9 +974,10 @@ struct MjmlxCameraRenderer {
         if (comp) vkDestroyPipeline(h.device, comp, nullptr);
         if (cull) vkDestroyPipeline(h.device, cull, nullptr);
         if (tend) vkDestroyPipeline(h.device, tend, nullptr);
+        if (lcomp) vkDestroyPipeline(h.device, lcomp, nullptr);
         if (pipe_layout) vkDestroyPipelineLayout(h.device, pipe_layout, nullptr);
         if (set_layout) vkDestroyDescriptorSetLayout(h.device, set_layout, nullptr);
-        for (auto sm : {m_vert, m_frag, m_comp, m_cull, m_tend}) if (sm) vkDestroyShaderModule(h.device, sm, nullptr);
+        for (auto sm : {m_vert, m_frag, m_comp, m_cull, m_tend, m_lcomp}) if (sm) vkDestroyShaderModule(h.device, sm, nullptr);
         if (fb) vkDestroyFramebuffer(h.device, fb, nullptr);
         if (render_pass) vkDestroyRenderPass(h.device, render_pass, nullptr);
         for (auto v : {view_color, view_depth, view_zbuf}) if (v) vkDestroyImageView(h.device, v, nullptr);
@@ -1088,13 +1177,33 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
         throw std::runtime_error("mjmlx_camera: tiled image " + std::to_string(img_w) + "x" + std::to_string(img_h) + " exceeds device limit; reduce num_envs*cameras or resolution");
     if (draw_count > props.limits.maxDrawIndirectCount) throw std::runtime_error("mjmlx_camera: draw count exceeds maxDrawIndirectCount");
 
-    // 光源: 静的(qpos0時点)。headlightはカメラ向きの指向性光源として先頭に入れる。
+    // 光源。headlightはカメラ向きの指向性光源として先頭に入れる。pos/dirはqpos0時点の値で、body上を動くライト・track/target系は
+    // dyn_lights時にenv毎・毎フレームmj_camlightと同じ規則でcomputeし直す(lpose)。subtree_com参照はcomtabの(body,subtree)表。
     std::vector<LightRec> lrecs;
+    std::vector<LightConst> lcs;
+    std::vector<float> ce;                       // comtab: ヘッダ(vec4)×nref の後に各refのエントリ
+    std::vector<std::vector<float>> ce_entries;  // ref毎のエントリ(2 vec4/個)
+    std::vector<int> ce_body;
+    auto comref = [&](int b) {
+        for (size_t k = 0; k < ce_body.size(); k++) if (ce_body[k] == b) return (int)k;
+        std::vector<float> en;
+        for (int i = b; i < m->nbody; i++) {
+            int a = i;
+            while (a > b && a > 0) a = m->body_parentid[a];
+            if (a != b) continue;  // iはbのsubtree外
+            en.insert(en.end(), {(float)m->body_ipos[3 * i], (float)m->body_ipos[3 * i + 1], (float)m->body_ipos[3 * i + 2], (float)m->body_mass[i], (float)i, 0, 0, 0});
+        }
+        ce_body.push_back(b);
+        ce_entries.push_back(std::move(en));
+        has_com = true;
+        return (int)ce_body.size() - 1;
+    };
     if (m->vis.headlight.active) {
         LightRec l{};
         l.pos[3] = 2;
         for (int k = 0; k < 3; k++) { l.diffuse[k] = m->vis.headlight.diffuse[k]; l.ambient[k] = m->vis.headlight.ambient[k]; l.specular[k] = m->vis.headlight.specular[k]; }
         lrecs.push_back(l);
+        lcs.push_back({});
     }
     for (int i = 0; i < m->nlight; i++) {
         if (!m->light_active[i]) continue;
@@ -1105,9 +1214,28 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
         }
         l.pos[3] = m->light_type[i] == mjLIGHT_DIRECTIONAL ? 1.0f : 0.0f;
         lrecs.push_back(l);
+        const int b = m->light_bodyid[i], mode = m->light_mode[i];
+        LightConst lc{};
+        lc.a[3] = (float)mode; lc.ids[0] = b; lc.ids[1] = m->light_targetbodyid[i]; lc.ids[2] = lc.ids[3] = -1;
+        const mjtNum* Rb = d->xmat + 9 * b;
+        for (int k = 0; k < 3; k++) {  // body局所のpos/dir = Rb^T (世界値 - xpos)
+            double dp = 0, dd = 0;
+            for (int j = 0; j < 3; j++) { dp += Rb[3 * j + k] * (d->light_xpos[3 * i + j] - d->xpos[3 * b + j]); dd += Rb[3 * j + k] * d->light_xdir[3 * i + j]; }
+            lc.a[k] = (float)dp; lc.b[k] = (float)dd;
+            lc.d[k] = (float)d->light_xdir[3 * i + k];
+        }
+        if (mode == mjCAMLIGHT_TRACK) for (int k = 0; k < 3; k++) lc.c[k] = (float)(d->light_xpos[3 * i + k] - d->xpos[3 * b + k]);
+        if (mode == mjCAMLIGHT_TRACKCOM) {
+            lc.ids[2] = comref(b);
+            for (int k = 0; k < 3; k++) lc.c[k] = (float)(d->light_xpos[3 * i + k] - d->subtree_com[3 * b + k]);
+        }
+        if (mode == mjCAMLIGHT_TARGETBODYCOM) lc.ids[3] = comref(m->light_targetbodyid[i]);
+        if (b != 0 || mode != mjCAMLIGHT_FIXED) dyn_lights = true;
+        lcs.push_back(lc);
     }
     nlights = (uint32_t)lrecs.size();
     if (lrecs.empty()) lrecs.push_back({});
+    if (lcs.empty()) lcs.push_back({});
 
     // カメラ定数: body局所の相対姿勢(fixed/target)とqpos0での世界姿勢(track)。
     std::vector<CamConst> ccs(ncam);
@@ -1133,6 +1261,22 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
         cc.b[3] = (float)(1.0 / std::tan(m->cam_fovy[c] * M_PI / 360.0));
         cc.ids[0] = b;
         cc.ids[1] = m->cam_targetbodyid[c];
+        cc.ids[2] = cc.ids[3] = -1;
+        if (m->cam_mode[c] == mjCAMLIGHT_TRACKCOM) {  // trackcom: subtree_com[body]からの世界オフセット
+            cc.ids[2] = comref(b);
+            for (int k = 0; k < 3; k++) cc.b[k] = (float)(d->cam_xpos[3 * c + k] - d->subtree_com[3 * b + k]);
+        }
+        if (m->cam_mode[c] == mjCAMLIGHT_TARGETBODYCOM) cc.ids[3] = comref(m->cam_targetbodyid[c]);
+    }
+    {  // comtab組み立て: ヘッダ(開始vec4番号, 個数, body)の後にエントリ
+        size_t nref = ce_body.size(), pos = nref;
+        ce.assign(nref * 4, 0.f);
+        for (size_t k = 0; k < nref; k++) {
+            ce[4 * k] = (float)pos; ce[4 * k + 1] = (float)(ce_entries[k].size() / 8); ce[4 * k + 2] = (float)ce_body[k];
+            ce.insert(ce.end(), ce_entries[k].begin(), ce_entries[k].end());
+            pos += ce_entries[k].size() / 4;
+        }
+        if (ce.empty()) ce.assign(4, 0.f);
     }
     mj_deleteData(d);
 
@@ -1145,6 +1289,9 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     gtab = make_device_buf(grecs.data(), grecs.size() * sizeof(GeomRec), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     lights = make_device_buf(lrecs.data(), lrecs.size() * sizeof(LightRec), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     camc = make_device_buf(ccs.data(), ccs.size() * sizeof(CamConst), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    comtab = make_device_buf(ce.data(), ce.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    lightc = make_device_buf(lcs.data(), std::max<size_t>(lcs.size(), 1) * sizeof(LightConst), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    lpose = make_buf((size_t)(dyn_lights ? B : 1) * std::max<size_t>(lcs.size(), 1) * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     campose = make_buf((size_t)ntiles * 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     // tendon用(無いモデルでも束縛は必要なのでダミーを置く)。
     if (wrecs.empty()) wrecs.push_back({});
@@ -1202,16 +1349,16 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     vk_check(vkCreateFramebuffer(h.device, &fbi, nullptr, &fb), "vkCreateFramebuffer");
 
     // ディスクリプタ: 0 geom_xpos, 1 geom_xmat, 2 campose, 3 geom表, 4 光源, 5 body_xpos, 6 body_xmat, 7 カメラ定数。
-    VkDescriptorSetLayoutBinding lb[15];
-    for (uint32_t i = 0; i < 15; i++) lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutBinding lb[18];
+    for (uint32_t i = 0; i < 18; i++) lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sli.bindingCount = 15; sli.pBindings = lb;
+    sli.bindingCount = 18; sli.pBindings = lb;
     vk_check(vkCreateDescriptorSetLayout(h.device, &sli, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
     VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushC)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1; pli.pSetLayouts = &set_layout; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pr;
     vk_check(vkCreatePipelineLayout(h.device, &pli, nullptr, &pipe_layout), "vkCreatePipelineLayout");
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 15};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 18};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
     vk_check(vkCreateDescriptorPool(h.device, &dpi, nullptr, &dpool), "vkCreateDescriptorPool");
@@ -1223,18 +1370,21 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     VkDescriptorBufferInfo bt{texbuf.buf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo bl{lodbuf.buf, 0, VK_WHOLE_SIZE}, bic{indirect.buf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo btp{tpos.buf, 0, VK_WHOLE_SIZE}, btm{tmat.buf, 0, VK_WHOLE_SIZE}, bwt{wtab.buf, 0, VK_WHOLE_SIZE}, btt{ttab.buf, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w[11]{};
-    uint32_t bind[11] = {2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14};
-    const VkDescriptorBufferInfo* infos[11] = {&bi[0], &bi[1], &bi[2], &bc, &bt, &bl, &bic, &btp, &btm, &bwt, &btt};
-    for (int i = 0; i < 11; i++) {
+    VkDescriptorBufferInfo bce{comtab.buf, 0, VK_WHOLE_SIZE}, blp{lpose.buf, 0, VK_WHOLE_SIZE}, blc{lightc.buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w[14]{};
+    uint32_t bind[14] = {2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
+    const VkDescriptorBufferInfo* infos[14] = {&bi[0], &bi[1], &bi[2], &bc, &bt, &bl, &bic, &btp, &btm, &bwt, &btt, &bce, &blp, &blc};
+    for (int i = 0; i < 14; i++) {
         w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[i].dstSet = dset; w[i].dstBinding = bind[i]; w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = infos[i];
     }
-    vkUpdateDescriptorSets(h.device, 11, w, 0, nullptr);
+    vkUpdateDescriptorSets(h.device, 14, w, 0, nullptr);
 
     // パイプライン。
     const bool has_tend = nslot > 0;
-    m_comp = make_module(compile_glsl(with_common(kCamComp), "comp"));
+    const std::string com_def = has_com ? "#define HAS_COM\n" : "";
+    m_comp = make_module(compile_glsl(with_defs(with_common(kCamComp), com_def), "comp"));
+    if (dyn_lights) m_lcomp = make_module(compile_glsl(with_defs(with_common(kLightComp), com_def), "comp"));
     if (has_tend) m_tend = make_module(compile_glsl(tendon_comp_source(), "comp"));
     m_cull = make_module(compile_glsl(with_common(has_tend ? tendon_variant(kCull, true) : std::string(kCull), has_tend), "comp"));
     VkComputePipelineCreateInfo cpi2{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -1248,7 +1398,13 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
         vk_check(vkCreateComputePipelines(h.device, VK_NULL_HANDLE, 1, &cpt, nullptr, &tend), "vkCreateComputePipelines(tendon)");
     }
     m_vert = make_module(compile_glsl(with_common(has_tend ? tendon_variant(kVert, false) : std::string(kVert), has_tend), "vert"));
-    m_frag = make_module(compile_glsl(with_common(kFrag), "frag"));
+    m_frag = make_module(compile_glsl(with_defs(with_common(kFrag), dyn_lights ? "#define DYN_LIGHTS\n" : ""), "frag"));
+    if (dyn_lights) {
+        VkComputePipelineCreateInfo cpl{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpl.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m_lcomp, "main", nullptr};
+        cpl.layout = pipe_layout;
+        vk_check(vkCreateComputePipelines(h.device, VK_NULL_HANDLE, 1, &cpl, nullptr, &lcomp), "vkCreateComputePipelines(light)");
+    }
     VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m_comp, "main", nullptr};
     cpi.layout = pipe_layout;
@@ -1368,6 +1524,10 @@ MJMLX_API int mjmlx_camera_render(MjmlxCameraRenderer* r) {
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, r->pipe_layout, 0, 1, &r->dset, 0, nullptr);
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, r->comp);
             vkCmdDispatch(c, (r->ntiles + 63) / 64, 1, 1);
+            if (r->dyn_lights) {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, r->lcomp);
+                vkCmdDispatch(c, ((uint32_t)r->B * r->nlights + 63) / 64, 1, 1);
+            }
             if (r->nslot > 0) {
                 vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, r->tend);
                 vkCmdDispatch(c, ((uint32_t)r->B * r->ntend + 63) / 64, 1, 1);
