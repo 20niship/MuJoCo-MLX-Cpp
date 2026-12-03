@@ -626,6 +626,8 @@ if(MJMLX_BUILD_PYTHON)
     if(MJMLX_BUILD_TESTS)
         add_test(NAME camera_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_mujoco.py ${CMAKE_BINARY_DIR})
         set_tests_properties(camera_vs_mujoco PROPERTIES LABELS "mujoco_render")
+        add_test(NAME camera_shadow_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_shadow.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(camera_shadow_vs_mujoco PROPERTIES LABELS "mujoco_render")
         # Vulkan->CUDA interopのテンソルがCPU読み出しとビット一致するか。torch+cudaやinteropが無ければskip(77)。
         # 自由関節ボールの二乗空気抵抗(set_free_drag)がMuJoCo(xfrc_applied)と一致するか。
         add_test(NAME free_drag COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_free_drag.py ${CMAKE_BINARY_DIR})
