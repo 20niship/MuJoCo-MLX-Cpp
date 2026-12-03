@@ -66,7 +66,7 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 |---|---|
 | Camera rendering (RGB + depth), compared against MuJoCo's renderer | Yes (`camera_vs_mujoco`; shadows/translucency/moving lights unsupported) |
 | Differentiable physics (`grad(step)`) | No (`mjmlx_grad_step` is a stub) |
-| Inverse dynamics, `mj_forward`-style single-env API | No (removed) |
+| Inverse dynamics (`mj_inverse`) | Partial | `mjmlx_batched_inverse(sim, qacc_in[B*nv], qfrc_out[B*nv])` / Python `sim.inverse(qacc)`: for the current qpos/qvel and a given qacc returns `qfrc_inverse = M*qacc + qfrc_bias - qfrc_passive` per env, reusing the forward kernel's `qM` and `qfrc_smooth` (no collision/solver kernels run, so ordinary `step` is unaffected). **Free space only on the GPU**: constraint forces (contacts, joint/tendon limits, equality, frictionloss) are not included (`qfrc_constraint` is treated as 0), so it matches `mj_inverse` only for states with no active constraints. CPU mode (`use_gpu=0`) calls `mj_inverse` and includes constraints. Tests: `inverse_gpu_{tendon_arm26,ball_after_arm,humanoid,high_dof}` (random qpos/qvel/qacc vs `mj_inverse`, and the forward->inverse round trip `qfrc_inverse == qfrc_actuator`). The `mj_forward`-style single-env API remains removed |
 | Per-env models | Partial | `domain_rand=True` + `set_env_params`: per-env body mass/inertia scale, COM offset, friction scale, actuator output scale; validated against MuJoCo C with the same `mjModel` edits (`test_env_rand`). Not randomised: damping/armature/stiffness, geom size, solref/solimp, gravity; `invweight0` is not recomputed |
 
 ## Measured agreement with MuJoCo C
