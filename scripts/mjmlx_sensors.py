@@ -180,7 +180,19 @@ class RayCaster:
     注意: body姿勢はbatchedの出力(xpos/xquat)なのでstep開始時点の状態に対応する(1物理step遅れ)。
     """
 
-    def __init__(self, sim, num_envs: int, body_id: int, pattern, offset_pos=(0.0, 0.0, 0.0), alignment: str = "yaw", max_distance: float = 1e6, exclude_body: int | None = None, geomgroup=None, device: str = "cpu"):
+    def __init__(
+        self,
+        sim,
+        num_envs: int,
+        body_id: int,
+        pattern,
+        offset_pos=(0.0, 0.0, 0.0),
+        alignment: str = "yaw",
+        max_distance: float = 1e6,
+        exclude_body: int | None = None,
+        geomgroup=None,
+        device: str = "cpu",
+    ):
         assert alignment in ("yaw", "base", "world")
         self._sim, self.device, self.body_id, self.alignment, self.max_distance = sim, device, body_id, alignment, max_distance
         self._exclude = body_id if exclude_body is None else exclude_body
