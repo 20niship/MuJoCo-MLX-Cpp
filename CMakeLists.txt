@@ -594,6 +594,11 @@ if(MJMLX_BUILD_PYTHON)
         # レイキャスト(sim.raycast)がmj_rayと一致するか。
         add_test(NAME raycast COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_raycast.py ${CMAKE_BINARY_DIR})
         set_tests_properties(raycast PROPERTIES LABELS "correctness")
+        # アクチュエータモデル(scripts/mjmlx_actuators.py)の単体テストとGo2 envの actuator_model スモーク(Go2モデルが無ければskip)。
+        add_test(NAME actuator_models COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_actuator_models.py)
+        set_tests_properties(actuator_models PROPERTIES LABELS "correctness")
+        add_test(NAME go2_actuator_env COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_go2_actuator_env.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(go2_actuator_env PROPERTIES SKIP_RETURN_CODE 77 LABELS "correctness")
         add_test(NAME camera_cuda COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_cuda.py ${CMAKE_BINARY_DIR})
         set_tests_properties(camera_cuda PROPERTIES SKIP_RETURN_CODE 77 LABELS "camera")
     endif()

@@ -42,6 +42,8 @@ tensorboard --logdir runs/
 
 主なオプション: `--reward-preset {relaxed,isaac_flat}`、`--device cuda`、`--no-self-collision --max-condim 3`(高速モード)、`--use-sensors`(batchedのIMU/接触センサ経由の観測)、`--cpu`(GPUエンジンの代わりにMuJoCo C)。`MJMLX_GO2_INTEGRATOR=implicitfast`でPDアクチュエータを陰的に積分する。
 
+アクチュエータモデル(`scripts/mjmlx_actuators.py`、numpy/torch対応): Isaac Labの`ActuatorBase`系に相当する`IdealPDActuator`、`DCMotor`(速度-トルクの直線飽和: スタールトルクと無負荷速度)、`DelayedPDActuator`(指令遅延のランダム化)、`ActuatorNetMLP`(位置誤差・速度の履歴から学習済みMLPでトルクを推定)。`MjmlxGo2Env(actuator_model="ideal"|"dc"|"net", actuator_net=...)`、学習は`train_go2_ppo.py --actuator-model {ideal,dc,net} [--actuator-net net.pt]`。既定の`ideal`はXMLのpositionアクチュエータのまま(従来と同一結果)。`dc`/`net`はXMLのアクチュエータをトルク直接入力にし、物理stepごとに`qpos/qvel`からトルクを計算する(`step(ctrl, 1)`をdecimation回呼ぶので`ideal`より遅い)。`dc`はkp 50 / kd 0.5、Isaac LabのGo2の飽和トルク23.5Nm・無負荷速度30rad/sを使う。学習済みactuator netは同梱しない(自作のtorchscriptを渡す)。
+
 Isaac Lab版からの簡略化: height_scannerなし(盲目方策)、env別ドメインランダマイズは`--domain-rand`のみ(起動時に1回サンプル)、地形カリキュラムなし、`cmd_vel`はheading方式でなく`||cmd_vel||`範囲の直接サンプリング。
 
 学習済み方策の再生(Go2、平地、`isaac_flat`、500 iteration、前後左右に0.5 m/sで指令。後退・左・右は追従するが前進だけ静止するので途中経過):
