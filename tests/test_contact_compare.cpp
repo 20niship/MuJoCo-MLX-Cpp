@@ -33,7 +33,6 @@ std::vector<Scn> scenarios() {
         {"capsule_capsule_nested", two(fb("0 0 1", "0 90 0", CAP), fb("0.02 0.08 1", "0 90 0", "<geom type='capsule' size='0.05 0.05'/>"))},
         {"capsule_capsule_nested_rev", two(fb("0 0 1", "0 90 0", "<geom type='capsule' size='0.05 0.05'/>"), fb("0.02 0.08 1", "0 90 0", CAP))},
         {"capsule_capsule_antiparallel", two(fb("0 0 1", "0 90 0", CAP), fb("0.05 0.08 1", "0 -90 0", CAP))},
-        {"mesh_mesh", "比較ハーネスがメッシュ頂点バッファを渡さない。Cは1点(multiccd off)であることの記録のみ"},
         {"capsule_capsule_endtoend", two(fb("0 0 1", "0 90 0", CAP), fb("0.3 0.01 1", "0 90 0", CAP))},
         {"sphere_capsule", two(fb("0 0 1", "0 0 0", SPH), fb("0.1 0.02 1.05", "0 90 0", CAP))},
         {"plane_sphere", world(fb("0.2 0 0.09", "0 0 0", SPH))},
@@ -79,6 +78,7 @@ const char* known_diff(const std::string& n) {
     static const std::map<std::string, const char*> k = {
         {"capsule_capsule_parallel", "MuJoCo Cは部分重なりで端点を斜めに結ぶ癖があり、GPUは重なり区間の両端で最大2点"},
         {"capsule_capsule_antiparallel", "同上"},
+        {"mesh_mesh", "比較ハーネスがメッシュ頂点バッファを渡さない。Cは1点(multiccd off)であることの記録のみ"},
         {"capsule_capsule_endtoend", "MuJoCo Cは同一接触を2個出す"},
     };
     auto it = k.find(n);
