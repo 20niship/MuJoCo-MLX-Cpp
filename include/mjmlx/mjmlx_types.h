@@ -86,6 +86,7 @@ typedef struct {
     int use_gpu;                      // 1 = use GPU GPU, 0 = CPU
     int solver_iterations;            // 0 = use model default, >0 = override solver iterations
     int domain_rand;                  // 1 = env別の物理ランダム化(mjmlx_batched_set_env_params)を有効にする(GPUパスのみ。カーネルのバッファ読みが少し増える)。0 = 従来どおり
+    int eq_toggle;                    // 1 = 等式拘束のenv別on/off(mjmlx_batched_set_eq_active)を有効にする(GPUソルバのみ。拘束行のDにeq_activeを掛けるバッファ読みが増える)。0 = 従来どおり(追加コスト0)
 } MjmlxBatchedConfig;
 
 

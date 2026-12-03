@@ -258,7 +258,7 @@ struct Model {
     mx::array pair_solimp = mx::array({});
 
     // Equality constraint properties
-    std::vector<int> eq_active0;  // MJCF <equality active=...>の初期値(neq個)。実行中の切替は未対応
+    std::vector<int> eq_active0;  // MJCF <equality active=...>の初期値(neq個)。実行中の切替はGPUバッチ版の MjmlxBatchedConfig::eq_toggle=1 + mjmlx_batched_set_eq_active
     mx::array eq_type = mx::array({});
     mx::array eq_obj1id = mx::array({});
     mx::array eq_obj2id = mx::array({});
@@ -457,6 +457,8 @@ struct Model {
 
         // Equality constraint cache (for zero-eval vmap constraint)
         struct EqualityCache {
+            int eq_id = 0;        // mjModelでの等式番号
+            bool active0 = true;  // MJCF active属性の初期値。eq_toggle無効のGPU/vmap経路ではfalseの等式を行ごと作らない
             int type;     // mjEQ_CONNECT=0, mjEQ_WELD=1, mjEQ_JOINT=2
             int id1, id2; // body IDs (CONNECT/WELD) or joint IDs (JOINT)
             float data[11];
@@ -580,6 +582,14 @@ struct EnvRand {
     void upload();
 };
 
+// 等式拘束のenv別on/off(MjmlxBatchedConfig::eq_toggle=1の時だけ作る)。ホスト側はenv主、GPU側はカーネルが読むSoA(eq*B+env)。値は0/1。
+struct EqToggle {
+    int B = 0, neq = 0;
+    std::vector<float> act;
+    mx::array act_a = mx::array({});
+    void upload();
+};
+
 struct BatchedSim {
     const Model* model;
     int num_envs;
@@ -609,6 +619,9 @@ struct BatchedSim {
 
     // env別の物理ランダム化。nullptrならカーネルにバッファを足さない(従来と同一のシェーダ)
     std::shared_ptr<EnvRand> env_rand;
+
+    // 等式拘束のenv別on/off。nullptrならカーネルにバッファを足さない(従来と同一のシェーダ)
+    std::shared_ptr<EqToggle> eq_toggle;
 
     // actuatorのactivation(B, na)。act_stepはna>0かつ動力学ありのactuatorがある時だけ設定され、{ctrl, act}から{forwardに渡すctrl, 次のact}を返す
     mx::array act = mx::array({});
@@ -678,7 +691,7 @@ Data rne_post_constraint(const Model& m, Data d);
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
                   std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr,
-                  std::shared_ptr<EnvRand> env_rand = nullptr);
+                  std::shared_ptr<EnvRand> env_rand = nullptr, std::shared_ptr<EqToggle> eq_toggle = nullptr);
 
 // ── Vmap-compatible functions (pure MLX graph, no eval/data) ──
 

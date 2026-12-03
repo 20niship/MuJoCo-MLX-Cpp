@@ -32,6 +32,7 @@ struct EqCwSpec {
   int b1 = 0, b2 = 0;      // body id(0=world)
   int rid1 = 0, rid2 = 0;  // 各bodyのbody_rootid
   std::vector<int> dofs1, dofs2;  // 各bodyのヤコビアンに寄与するdof(祖先の関節のdof)
+  int eq_id = 0;           // mjModelでの等式番号(eq_active入力のindex。eq_toggle有効時のみ使う)
   int rows() const { return weld ? 6 : 3; }
 };
 constexpr int EQ_CW_STRIDE = 24;
@@ -41,7 +42,7 @@ namespace detail_solver {
 // MuJoCo mj_instantiateEquality と同じ: 位置誤差 cp=p1-p2、weld回転誤差 cr=(conj(q2)*q1*relq).xyz*torquescale、
 // ヤコビアンは並進が jacp(p1,b1)-jacp(p2,b2)、回転が torquescale*0.5*(q0*I - [qv]x)*R2^T*(jacr1-jacr2)。
 // solimpの重み(imp)は6行(weld)または3行(connect)全体のノルムで共通に決まる。
-inline std::string gen_cw_block(const std::vector<EqCwSpec>& cw, int nv, int rowbase) {
+inline std::string gen_cw_block(const std::vector<EqCwSpec>& cw, int nv, int rowbase, bool eq_toggle) {
   std::ostringstream o;
   auto pos_expr = [](int b) { return b == 0 ? std::string("vec3(0.0f)") : "vec3(BXP(" + std::to_string(b) + ",0),BXP(" + std::to_string(b) + ",1),BXP(" + std::to_string(b) + ",2))"; };
   auto mat_expr = [](int b) {
@@ -106,7 +107,7 @@ inline std::string gen_cw_block(const std::vector<EqCwSpec>& cw, int nv, int row
       const std::string rr = R0 + "+" + std::to_string(r);
       const std::string pos = r < 3 ? "cw_cp[" + std::to_string(r) + "]" : "cw_cr[" + std::to_string(r - 3) + "]";
       o << "  { float cw_v = 0.0f; for (int di = 0; di < NV; di++) cw_v += J(" << rr << ",di) * qvel_in[qv_off + di];\n"
-        << "    efc_D(" << rr << ") = 1.0f / max(cw_tab[cw_tp+" << (r < 3 ? 18 : 19) << "] * (1.0f - cw_i) / cw_i, MJMINVAL_CV);\n"
+        << "    efc_D(" << rr << ") = 1.0f / max(cw_tab[cw_tp+" << (r < 3 ? 18 : 19) << "] * (1.0f - cw_i) / cw_i, MJMINVAL_CV)" << (eq_toggle ? " * EQ_ACT(" + std::to_string(e.eq_id) + ")" : "") << ";\n"
         << "    efc_aref(" << rr << ") = -cw_b * cw_v - cw_k * cw_i * " << pos << ";\n"
         << "    efc_floss(" << rr << ") = -1.0f; }\n";
     }
@@ -130,7 +131,7 @@ inline int solver_max_efc_for(int nv) { return solver_use_shared(nv) ? std::min(
 inline int solver_h_floats(int nv) { return std::max(nv * nv, 3 * nv); }
 inline int solver_scratch_floats(int nv, int max_efc) { return solver_h_floats(nv) + max_efc * nv + 7 * max_efc + 5 * nv + 3 * nv * nv; }
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false, int nblim = 0, std::vector<EqCwSpec> cw = {}) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool eq_toggle = false) {
   using namespace detail_solver;
   const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : 1e-6f;
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : 1e-10f;  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効
@@ -366,6 +367,8 @@ shared float tg_pAp;
   }
   const int neq_all = neq_eff + cw_rows;
   ss << "const int NEQ_ROWS = " << neq_all << ";\n";
+  // eq_toggle: 等式のenv別on/off。実行時に変わる値なので分岐ではなく拘束行のDへの乗算(0で行の寄与が消える)。無効時はマクロ自体を出さず従来と同一のGLSL。
+  if(eq_toggle) ss << "#define MJMLX_EQ_TOGGLE\n#define EQ_ACT(k) eq_act_in[uint(k)*NBATCH+bid]\n";
   if(neq_eff > 0) {
     ss << "const int NEQ_EFF = " << neq_eff << ";\n";
     // tendon型の等式はforwardが出したtendon値(ten_in)を使う。ten_inを持たない構成(nteq==0)ではマクロを空にする。
@@ -373,7 +376,7 @@ shared float tg_pAp;
     else ss << "#define TENLEN_(t) 0.0f\n#define TENVEL_(t) 0.0f\n#define TENJ_(t,d) 0.0f\n";
     ss << R"GLSL(
 for (int ei = int(tid); ei < NEQ_EFF; ei += NV) {
-    int ep = ei * 20;
+    int ep = ei * 21;
     int d1 = int(eq_tab[ep+0]);
     int d2 = int(eq_tab[ep+1]);
     bool is_ten = eq_tab[ep+19] > 0.5f;
@@ -397,6 +400,9 @@ for (int ei = int(tid); ei < NEQ_EFF; ei += NV) {
         J(ei, di) = jv_;
     }
     efc_D(ei) = 1.0f / r_e;
+#ifdef MJMLX_EQ_TOGGLE
+    efc_D(ei) *= EQ_ACT(int(eq_tab[ep+20]));
+#endif
     efc_aref(ei) = -b_e * vel - k_e * imp_e * pos;
     efc_floss(ei) = -1.0f;
 }
@@ -405,7 +411,7 @@ barrier();
   }
   if(!cw.empty()) {
     header += "vec4 cw_qmul(vec4 a, vec4 b) { return vec4(a.x*b.x - dot(a.yzw, b.yzw), a.x*b.yzw + b.x*a.yzw + cross(a.yzw, b.yzw)); }\n";  // 関数はmainの外に置く
-    ss << gen_cw_block(cw, nv, neq_eff);
+    ss << gen_cw_block(cw, nv, neq_eff, eq_toggle);
   }
   const int nfl_eff = std::min(nfl, max_efc - 4 - neq_all);
   if(nfl_eff > 0) {
@@ -1042,6 +1048,7 @@ if (tid == 0u) {
   std::vector<std::string> in_names = {"qM_in", "qfrc_smooth_in", "cdof_in", "subtree_com_in", "qvel_in", "contact_data_in", "contact_count_in", "pair_props", "body_dof_masks_buf", "body_rootid_buf", "qpos_in", "lim_tab", "fric_tab", "eq_tab"};
   if(ntlim + ntfl + nteq > 0) { in_names.push_back("ten_in"); in_names.push_back("tlim_tab"); in_names.push_back("tfric_tab"); }
   if(!cw.empty()) { in_names.push_back("cw_tab"); in_names.push_back("bxpos_in"); in_names.push_back("bxmat_in"); in_names.push_back("bxquat_in"); }
+  if(eq_toggle) in_names.push_back("eq_act_in");
   if(rand) in_names.push_back("fric_scale");
   return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out"}, ss.str(), header);
 }

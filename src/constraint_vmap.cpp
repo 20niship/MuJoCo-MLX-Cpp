@@ -1420,6 +1420,7 @@ Data vmap_make_constraint(const Model& m, Data d) {
     // ── Equality constraints (MUST be first — solver treats first ne rows as always-active) ──
     if (!(m.opt.disableflags & DisableBit::EQUALITY) && !c.equality_cache.empty()) {
         for (auto& ec : c.equality_cache) {
+            if (!ec.active0) continue;  // active="false"(この経路は実行時切替なし)
             float solref0 = ec.solref[0], solref1 = ec.solref[1];
             float si0 = ec.solimp[0], si1 = ec.solimp[1], si2 = ec.solimp[2];
             float si3 = ec.solimp[3], si4 = ec.solimp[4];
