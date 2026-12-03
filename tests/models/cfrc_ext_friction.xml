@@ -1,0 +1,36 @@
+<mujoco model="cfrc_ext with friction and torque">
+  <option timestep="0.002" gravity="0 0 -9.81" solver="Newton" iterations="100" tolerance="1e-12"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="10 10 0.1" friction="0.8 0.02 0.01"/>
+    <!-- 15度の斜面(y軸まわり)。法線は(sin15,0,cos15) -->
+    <geom name="ramp" type="box" pos="3 0 -0.1" euler="0 15 0" size="1.5 1.5 0.1" friction="0.8"/>
+    <!-- 斜面上の球(静止摩擦で転がる: 接線力と接触点まわりのトルク) -->
+    <body name="on_ramp" pos="3.0129 0 0.0483">
+      <freejoint/>
+      <geom type="sphere" size="0.05" mass="1" friction="0.8"/>
+    </body>
+    <!-- 床をy方向に滑る球(動摩擦力が重心の下で働くのでトルクが出る) -->
+    <body name="slider" pos="0 0 0.0499">
+      <freejoint/>
+      <geom type="sphere" size="0.05" mass="1" friction="0.5"/>
+    </body>
+    <!-- 転がりながら法線まわりにも回る球(condim=6: ねじり・転がり摩擦のトルク)。nv<=32ならGPUソルバがcondim 4/6を扱う -->
+    <body name="spinner" pos="-1 0 0.0499">
+      <freejoint/>
+      <geom type="sphere" size="0.05" mass="0.5" condim="6" friction="0.8 0.05 0.02"/>
+    </body>
+    <!-- 動くbody同士の接触(body1側の符号): 下の球の真上に上の球を載せ、上の球をy方向に滑らせる -->
+    <body name="lower" pos="-3 0 0.0499">
+      <freejoint/>
+      <geom type="sphere" size="0.05" mass="1" friction="0.8"/>
+    </body>
+    <body name="upper" pos="-3 0 0.1488">
+      <freejoint/>
+      <geom type="sphere" size="0.05" mass="0.5" friction="0.8"/>
+    </body>
+  </worldbody>
+  <keyframe>
+    <key qpos="3.0129 0 0.0483 1 0 0 0   0 0 0.0499 1 0 0 0   -1 0 0.0499 1 0 0 0   -3 0 0.0499 1 0 0 0   -3 0 0.1488 1 0 0 0"
+         qvel="0 0 0 0 0 0   0 0.6 0 0 0 0   0.4 0 0 0 8 6   0 0 0 0 0 0   0 0.3 0 0 0 0"/>
+  </keyframe>
+</mujoco>

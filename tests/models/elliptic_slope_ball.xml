@@ -1,0 +1,21 @@
+<!-- 楕円錐(cone="elliptic")の球: 重力を傾けて斜面(傾き約19度)を作った平面上で、摩擦の大きさが違う球が滑りながら/転がりながら進む。
+     mu=0.05は滑り続け、0.8は滑らず転がる(加速度が 5/7 g sin)。球は接触点が1つなので衝突の差が入らず、ソルバの差だけを見られる。
+     impratio=3 で接線の抵抗(R)の重み付けも確かめる。 -->
+<mujoco model="elliptic_slope_ball">
+  <option gravity="3.0 1.5 -9.3" timestep="0.002" cone="elliptic" impratio="3"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="10 10 0.1"/>
+    <body name="b_slip" pos="0 0 0.0595">
+      <freejoint/>
+      <geom type="sphere" size="0.06" mass="0.3" friction="0.05 0.005 0.0001"/>
+    </body>
+    <body name="b_mid" pos="0.4 0 0.0595">
+      <freejoint/>
+      <geom type="sphere" size="0.06" mass="0.3" friction="0.3 0.005 0.0001"/>
+    </body>
+    <body name="b_roll" pos="0.8 0 0.0595">
+      <freejoint/>
+      <geom type="sphere" size="0.06" mass="0.3" friction="0.8 0.005 0.0001"/>
+    </body>
+  </worldbody>
+</mujoco>

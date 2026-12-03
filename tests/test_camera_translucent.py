@@ -77,14 +77,14 @@ def run(name, geoms, thr, thr_tr):
     derr_o = np.percentile(np.abs(dep_o - dep_om)[dmo], 95)  # 不透明版の基準誤差(MuJoCoのz-buffer量子化など)
     tr = np.abs(rgb.astype(int) - rgb_o.astype(int)).sum(-1) > 30
     terr = d[tr].mean() if tr.sum() else 0.0
-    print(f"{name}: mean|RGB diff|={err:.2f} translucent-region diff={terr:.2f} ({tr.sum()} px) depth p95={derr*1000:.1f} mm")
+    print(f"{name}: mean|RGB diff|={err:.2f} translucent-region diff={terr:.2f} ({tr.sum()} px) depth p95={derr * 1000:.1f} mm")
     if OUT:
         os.makedirs(OUT, exist_ok=True)
         Image.fromarray(np.concatenate([rgb, rgb_m], axis=1)).save(f"{OUT}/translucent_{name}.png")
     check(f"{name}_rgb", err < thr, f"{err:.2f} < {thr}")
     check(f"{name}_region", tr.sum() > 200 and terr < thr_tr, f"{terr:.2f} < {thr_tr} over {tr.sum()} px")
     # 半透明も最前面としてdepthに入る(MuJoCoと同じ)。不透明版の誤差+20mm以内。
-    check(f"{name}_depth", derr < derr_o + 0.02, f"{derr*1000:.1f} mm (opaque baseline {derr_o*1000:.1f} mm)")
+    check(f"{name}_depth", derr < derr_o + 0.02, f"{derr * 1000:.1f} mm (opaque baseline {derr_o * 1000:.1f} mm)")
 
 
 # 1) 不透明の球の手前に半透明の箱。
