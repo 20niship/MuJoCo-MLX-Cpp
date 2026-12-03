@@ -32,6 +32,9 @@ struct SensorDesc {
     std::array<float, 3> site_size{0, 0, 0};
     // camprojection: カメラのフレームと内部パラメータ(画素単位)。対象siteはframe
     ObjFrame cam;
+    // frame系のreftype/refid(別フレームからの相対値)。has_refのときrefが参照フレーム
+    bool has_ref = false;
+    ObjFrame ref;
     float fx = 1, fy = 1, cx = 0, cy = 0;
 };
 
@@ -243,8 +246,6 @@ std::shared_ptr<SensorCtx> make_sensor_ctx(const mjModel* m, int num_envs) {
             d.dofadr = m->jnt_dofadr[d.objid];
             return jt;
         };
-        // frame系のreftype指定(別フレームからの相対値)は未対応
-        auto world_ref = [&]() { return m->sensor_reftype[i] == mjOBJ_UNKNOWN || m->sensor_refid[i] < 0; };
 
         switch (d.type) {
             case mjSENS_JOINTPOS: { int jt = joint_ok(); d.supported = (jt == mjJNT_HINGE || jt == mjJNT_SLIDE); break; }
@@ -275,7 +276,13 @@ std::shared_ptr<SensorCtx> make_sensor_ctx(const mjModel* m, int num_envs) {
                 break;
             case mjSENS_FRAMEPOS: case mjSENS_FRAMEQUAT: case mjSENS_FRAMEXAXIS: case mjSENS_FRAMEYAXIS:
             case mjSENS_FRAMEZAXIS: case mjSENS_FRAMELINVEL: case mjSENS_FRAMEANGVEL:
-                d.supported = world_ref() && frame_of(d.objtype, d.objid, d);
+                d.supported = frame_of(d.objtype, d.objid, d);
+                if (d.supported && m->sensor_reftype[i] != mjOBJ_UNKNOWN && m->sensor_refid[i] >= 0) {
+                    SensorDesc tmp;
+                    d.has_ref = true;
+                    d.supported = frame_of(m->sensor_reftype[i], m->sensor_refid[i], tmp);
+                    d.ref = tmp.frame;
+                }
                 break;
             case mjSENS_SUBTREECOM:
                 d.supported = true;
@@ -358,6 +365,7 @@ std::shared_ptr<SensorCtx> make_sensor_ctx(const mjModel* m, int num_envs) {
                       (d.type >= mjSENS_FRAMEPOS && d.type <= mjSENS_FRAMEANGVEL);
         framed = framed || d.type == mjSENS_TOUCH || d.type == mjSENS_RANGEFINDER || d.type == mjSENS_CAMPROJECTION;
         if (framed) { used.insert(d.frame.body); coms.insert(ctx->body_rootid[d.frame.body]); }
+        if (d.has_ref) { used.insert(d.ref.body); coms.insert(ctx->body_rootid[d.ref.body]); }
         if (d.type == mjSENS_CAMPROJECTION) { used.insert(d.cam.body); coms.insert(ctx->body_rootid[d.cam.body]); }
         if (d.type == mjSENS_RANGEFINDER)
             for (const auto& rg : ctx->ray_geoms) { used.insert(rg.bodyid); coms.insert(ctx->body_rootid[rg.bodyid]); }
@@ -505,21 +513,27 @@ void sensor_compute(SensorCtx& ctx, const BatchedSim& sim, std::vector<float>& o
                 }
                 case mjSENS_BALLANGVEL: for (int i = 0; i < 3; i++) y[i] = qv[d.dofadr + i]; break;
                 case mjSENS_SUBTREECOM: for (int i = 0; i < 3; i++) y[i] = now.com[3 * ctx.cmap[d.objid] + i]; break;
-                case mjSENS_FRAMEPOS: put3(now.frame(d.frame).pos); break;
-                case mjSENS_FRAMEQUAT: {
-                    Q4 q = now.frame(d.frame).quat;
-                    double sgn = q[0] < 0 ? -1.0 : 1.0;
-                    for (int i = 0; i < 4; i++) y[i] = (float)(sgn * q[i]);
+                case mjSENS_FRAMEPOS: case mjSENS_FRAMEQUAT: case mjSENS_FRAMEXAXIS: case mjSENS_FRAMEYAXIS:
+                case mjSENS_FRAMEZAXIS: case mjSENS_FRAMELINVEL: case mjSENS_FRAMEANGVEL: {
+                    WorldFrame w = now.frame(d.frame);
+                    if (d.has_ref) {  // MuJoCoと同じく参照フレームの座標系で表した相対量
+                        WorldFrame r = now.frame(d.ref);
+                        V3 dp = w.pos - r.pos;
+                        w.pos = mat_t_vec(r.mat, dp);
+                        w.quat = quat_mul({r.quat[0], -r.quat[1], -r.quat[2], -r.quat[3]}, w.quat);
+                        w.mat = mat_mul(M3{r.mat[0], r.mat[3], r.mat[6], r.mat[1], r.mat[4], r.mat[7], r.mat[2], r.mat[5], r.mat[8]}, w.mat);
+                        w.lin_vel = mat_t_vec(r.mat, w.lin_vel - r.lin_vel - cross(r.ang_vel, dp));
+                        w.ang_vel = mat_t_vec(r.mat, w.ang_vel - r.ang_vel);
+                    }
+                    if (d.type == mjSENS_FRAMEPOS) put3(w.pos);
+                    else if (d.type == mjSENS_FRAMEQUAT) {
+                        double sgn = w.quat[0] < 0 ? -1.0 : 1.0;
+                        for (int i = 0; i < 4; i++) y[i] = (float)(sgn * w.quat[i]);
+                    } else if (d.type == mjSENS_FRAMELINVEL) put3(w.lin_vel);
+                    else if (d.type == mjSENS_FRAMEANGVEL) put3(w.ang_vel);
+                    else { int k = d.type - mjSENS_FRAMEXAXIS; put3({w.mat[k], w.mat[3 + k], w.mat[6 + k]}); }
                     break;
                 }
-                case mjSENS_FRAMEXAXIS: case mjSENS_FRAMEYAXIS: case mjSENS_FRAMEZAXIS: {
-                    int k = d.type - mjSENS_FRAMEXAXIS;
-                    M3 R = now.frame(d.frame).mat;
-                    put3({R[k], R[3 + k], R[6 + k]});
-                    break;
-                }
-                case mjSENS_FRAMELINVEL: put3(now.frame(d.frame).lin_vel); break;
-                case mjSENS_FRAMEANGVEL: put3(now.frame(d.frame).ang_vel); break;
                 case mjSENS_GYRO: { auto w = now.frame(d.frame); put3(mat_t_vec(w.mat, w.ang_vel)); break; }
                 case mjSENS_VELOCIMETER: { auto w = now.frame(d.frame); put3(mat_t_vec(w.mat, w.lin_vel)); break; }
                 case mjSENS_MAGNETOMETER: put3(mat_t_vec(now.frame(d.frame).mat, V3{ctx.magnetic[0], ctx.magnetic[1], ctx.magnetic[2]})); break;
