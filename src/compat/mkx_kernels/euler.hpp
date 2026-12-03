@@ -113,7 +113,69 @@ inline void emit_euler_integrate(std::ostringstream& ss, int n, int nq, float dt
 
 }
 
-inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals) {
+// implicit/implicitfastで D=d(qfrc_smooth)/d(qvel) が対角(関節dampingとJOINT transmissionのactuator)だけで表せない分。対角分は従来どおりdof_damping値に畳み込む。
+// A = M - h*D に足すのは tendon t について h*c*J_t J_t^T (c = c0 + sum k*ctrl[ai]。c0にはtendon damperとactuatorのbias_velを含む)、および対角への h*sum k*ctrl[ai](gain2のJOINT actuator)。
+// tendonのヤコビアンJ_tはforwardカーネルが出すten_out(SoA、[length, velocity, J(nv)] x nten)から読む。内容はモデルで固定なので生成時にGLSLへ展開する(実行時の分岐なし)。
+struct ImplicitDense {
+  struct Ten {
+    int t = 0;
+    float c0 = 0.0f;
+    std::vector<std::pair<int, float>> ck;  // (actuator, k)
+    std::vector<int> dofs;                  // J_tの非零になりうるdof(固定tendon)。空なら全dof(空間tendon)
+  };
+  struct Diag {
+    int dof = 0;
+    std::vector<std::pair<int, float>> ck;
+  };
+  std::vector<Ten> tens;
+  std::vector<Diag> diags;
+  int nu = 0, nten = 0;
+  std::vector<float> ctrl_lo, ctrl_hi;  // (nu) ctrllimitedなら範囲、そうでなければ+-inf相当(clampを出さない)
+  std::vector<char> ctrl_limited;       // (nu)
+  bool empty() const { return tens.empty() && diags.empty(); }
+  bool uses_ctrl() const {
+    for(auto& t : tens) if(!t.ck.empty()) return true;
+    for(auto& d : diags) if(!d.ck.empty()) return true;
+    return false;
+  }
+  bool uses_ten() const { return !tens.empty(); }
+};
+
+// Aの下三角(i>=j)へ加算するGLSL。acc(i,j)は添字式(文字列)からAの要素のGLSL式を返す。qvelの陰的項はコレスキーが下三角しか読まないので下三角だけ更新する。
+template <class Acc>
+inline void emit_implicit_dense(std::ostringstream& ss, const ImplicitDense& dd, int n, float dt, Acc acc) {
+  const std::string h = euler_fmt_float(dt) + "f";
+  auto ctrl = [&](int ai) {
+    std::string u = "ctrl_in[batch_idx*" + std::to_string(dd.nu) + "u+" + std::to_string(ai) + "u]";
+    if(dd.ctrl_limited[static_cast<size_t>(ai)]) u = "clamp(" + u + ", " + euler_fmt_float(dd.ctrl_lo[static_cast<size_t>(ai)]) + "f, " + euler_fmt_float(dd.ctrl_hi[static_cast<size_t>(ai)]) + "f)";
+    return u;
+  };
+  auto coef = [&](float c0, const std::vector<std::pair<int, float>>& ck) {
+    std::string c = euler_fmt_float(c0) + "f";
+    for(auto& [ai, k] : ck) c += " + " + euler_fmt_float(k) + "f*" + ctrl(ai);
+    return c;
+  };
+  for(auto& d : dd.diags) ss << acc(std::to_string(d.dof), std::to_string(d.dof)) << " += " << h << " * (" << coef(0.0f, d.ck) << ");\n";
+  const int row = n + 2;  // tendon_row_floats(nv)
+  for(auto& t : dd.tens) {
+    ss << "{\n"
+       << "  float hc = " << h << " * (" << coef(t.c0, t.ck) << ");\n";
+    const std::string base = std::to_string(t.t * row + 2);
+    if(!t.dofs.empty()) {
+      for(int i : t.dofs) ss << "  float jt" << i << " = hc * ten_in[uint(" << base << "+" << i << ")*NBATCH+batch_idx];\n";
+      for(int i : t.dofs)
+        for(int j : t.dofs)
+          if(j <= i) ss << "  " << acc(std::to_string(i), std::to_string(j)) << " += jt" << i << " * ten_in[uint(" << base << "+" << j << ")*NBATCH+batch_idx];\n";
+    } else {
+      ss << "  float jt[" << n << "];\n"
+         << "  for (uint d = 0u; d < n; d++) jt[d] = ten_in[(uint(" << base << ") + d)*NBATCH+batch_idx];\n"
+         << "  for (uint i = 0u; i < n; i++) for (uint j = 0u; j <= i; j++) " << acc("i", "j") << " += hc * jt[i] * jt[j];\n";
+    }
+    ss << "}\n";
+  }
+}
+
+inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals, const ImplicitDense* dd = nullptr) {
   int n              = nv;
   std::string dt_str = euler_fmt_float(dt);
   std::ostringstream ss;
@@ -133,6 +195,7 @@ inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std
       ss << "a[" << i * n + i << "] += " << dt_str << "f * " << euler_fmt_float(dof_damping_vals[static_cast<size_t>(i)]) << "f;\n";
     }
   }
+  if(dd && !dd->empty()) emit_implicit_dense(ss, *dd, n, dt, [&](const std::string& i, const std::string& j) { return "a[(" + i + ")*" + std::to_string(n) + "u+(" + j + ")]"; });
   for(int i = 0; i < n; i++) ss << "a[" << i * n + i << "] += 1e-6f;\n";
 
   ss << "float rhs[" << n << "];\n"
@@ -167,7 +230,10 @@ inline mkx::fast::Kernel<> make_euler_kernel(int nv, int nq, float dt, const std
      << "}\n";
 
   emit_euler_integrate(ss, n, nq, dt, simple_qa, simple_da, free_joints, ball_joints);
-  return mkx::fast::compute_kernel("mjmlx_euler", {"qM", "qfrc_smooth", "qfrc_constraint", "qvel_in", "qpos_in"}, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
+  std::vector<std::string> in_names = {"qM", "qfrc_smooth", "qfrc_constraint", "qvel_in", "qpos_in"};
+  if(dd && dd->uses_ten()) in_names.push_back("ten_in");
+  if(dd && dd->uses_ctrl()) in_names.push_back("ctrl_in");
+  return mkx::fast::compute_kernel("mjmlx_euler", in_names, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
 }
 
 // solverが求めたqacc(SoA、成分*B+env)をそのまま積分する。質量行列のコレスキー分解をやり直さないので、nv=18で約390us -> 数十usになる。
