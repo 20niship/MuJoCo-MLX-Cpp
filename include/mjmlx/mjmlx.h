@@ -234,6 +234,11 @@ MJMLX_API int mjmlx_batched_set_env_params(MjmlxBatchedSim* sim, const int* env_
 // 自由関節(ボール等)の二乗空気抵抗 F=-k|v|v [N s^2/m^2] をenv別に設定する。drag_kは(n, 自由関節数)で、自由関節はMJCFの出現順。既定は0(抵抗なし)。
 // domain_rand=1のGPUシムのみ。戻り値: 0=OK, -1=ハンドル不正/domain_randが無効/CPUモード/n不正, -2=env_idxが範囲外, -3=自由関節が無い。
 MJMLX_API int mjmlx_batched_set_free_drag(MjmlxBatchedSim* sim, const int* env_idx, int n, const float* drag_k);
+// 等式拘束(connect/weld/joint/tendon)のenv別実行時on/off(MuJoCoのmjData.eq_active相当)。MjmlxBatchedConfig.eq_toggle=1のGPUシムのみ。初期値はMJCFのactive属性。
+// env_idx<0で全env。無効の拘束は行のD(重み)を0にして解から外す(MuJoCoは行を作らないのと等価)。戻り値: 0=OK, -1=eq_toggle無効/CPUモード, -2=env_idxかeq_idが範囲外。
+MJMLX_API int mjmlx_batched_set_eq_active(MjmlxBatchedSim* sim, int env_idx, int eq_id, int active);
+MJMLX_API int mjmlx_batched_get_eq_active(const MjmlxBatchedSim* sim, int env_idx, int eq_id);  // 0/1、負=エラー(set_eq_activeと同じ)
+MJMLX_API int mjmlx_batched_num_eq(const MjmlxBatchedSim* sim);  // mjModelのneq(eq_toggle無効なら0)
 MJMLX_API int mjmlx_batched_num_free_joints(const MjmlxBatchedSim* sim);
 
 // ホスト読み戻しは配列ごとに遅い(ステージングが非キャッシュ)ので、[qpos, qvel, 指定bodyの接触力ノルム, 指定dof範囲のqfrc_actuatorの二乗和と絶対値和]を1転送にまとめる。set_pack_specはstrideを返す(失敗-1)。
