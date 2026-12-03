@@ -1,6 +1,7 @@
 #pragma once
 // Vendored from 20niship/mlx-cross-platform tests/mujoco/forward.hpp at commit 3202339e12231f3a68f9ee67e0b6085a33c52286.
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <sstream>
@@ -10,6 +11,7 @@
 #include <mkx/ops/fast_kernel.hpp>
 
 #include "rand_flags.hpp"
+#include "fluid.hpp"
 #include "tendon.hpp"
 
 // MuJoCo-MLX-Cpp
@@ -48,8 +50,18 @@ inline std::string float_array_literal(const std::vector<float>& v) {
 
 // actuatorのctrlrange/forcerangeクランプ。いずれもモデル読込後に不変なので、カーネル生成時に#defineで有無を切り替える(リミット無しなら追加コスト0)。
 // 配列は全actuator分で、非limitedは+-1e30(分岐なしでクランプが恒等になる)。
+// MUSCLE gain/bias(mju_muscleGain/mju_muscleBias)用の不変値。force<0のscale解決・L0等はホストで定数化する。
+struct MuscleAct {
+  int ai = 0, ten = -1, qa = 0, da = 0;  // ten>=0: tendon伝達(長さ/速度をS_TENから)、ten<0: JOINT伝達
+  float gear = 1.0f;
+  bool gain = false, bias = false;
+  float range[2] = {0, 0}, lengthrange[2] = {0, 0}, acc0 = 1.0f;
+  float force = -1.0f, scale = 200.0f, lmin = 0.5f, lmax = 1.6f, vmax = 1.5f, fpmax = 1.3f, fvmax = 1.2f;
+};
+
 struct ActLimits {
   bool ctrl = false, force = false;
+  std::vector<MuscleAct> muscle;
   std::vector<float> ctrl_lo, ctrl_hi, force_lo, force_hi;
 };
 
@@ -58,7 +70,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
                                              const std::vector<float>& qpos_spring, const std::vector<float>& act_gain0, const std::vector<float>& act_bias0, const std::vector<int>& dof_jtype, const std::vector<int>& dof_rotaxis, const std::vector<int>& dof_jid,
                                              const std::vector<std::vector<int>>& body_dofs, int jnt_dofadr0,
                                              const std::vector<float>& act_gain1, const std::vector<float>& act_gain2, const std::vector<float>& act_bias1, const std::vector<float>& act_bias2,
-                                             const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, const TendonHost* th = nullptr, int rand = 0, const std::vector<int>& free_dofs = {}, const ActLimits* lim = nullptr) {
+                                             const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, const TendonHost* th = nullptr, int rand = 0, const std::vector<int>& free_dofs = {}, const ActLimits* lim = nullptr, const FluidHost* fluid = nullptr) {
   using namespace detail_forward;
   const bool has_ten = th && th->nten > 0;
   const bool r_base = rand & DR_BASE, r_damp = rand & DR_DAMPING, r_arm = rand & DR_ARMATURE, r_stiff = rand & DR_STIFFNESS, r_grav = rand & DR_GRAVITY;
@@ -432,6 +444,43 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
   if(has_ten) emit_tendon_passive(ss, *th, nv);
 
   const bool ten_act = has_ten && th->has_tendon_actuator;
+  const bool has_muscle = nu > 0 && lim && !lim->muscle.empty();
+  std::string muscle_header;
+  if(has_muscle) {
+    // MUSCLEのgain/biasはlen/velに非線形に依存するので、actuatorごとにコード生成してmus_g/mus_bへ書く(非MUSCLEは0のまま、gain/bias式へ足すだけで分岐しない)。
+    muscle_header =
+      "float mus_FL(float L, float lmin, float lmax) {\n"
+      "  float a = 0.5*(lmin+1.0), b = 0.5*(1.0+lmax);\n"
+      "  float x0 = (L-lmin)/max(1e-15,a-lmin), x1 = (1.0-L)/max(1e-15,1.0-a), x2 = (L-1.0)/max(1e-15,b-1.0), x3 = (lmax-L)/max(1e-15,lmax-b);\n"
+      "  float f = (L <= a) ? 0.5*x0*x0 : (L <= 1.0) ? 1.0-0.5*x1*x1 : (L <= b) ? 1.0-0.5*x2*x2 : 0.5*x3*x3;\n"
+      "  return (L < lmin || L > lmax) ? 0.0 : f;\n"
+      "}\n"
+      "float mus_FV(float V, float fvmax) {\n"
+      "  float y = fvmax-1.0;\n"
+      "  return (V <= -1.0) ? 0.0 : (V <= 0.0) ? (V+1.0)*(V+1.0) : (V <= y) ? fvmax-(y-V)*(y-V)/max(1e-15,y) : fvmax;\n"
+      "}\n"
+      "float mus_FP(float L, float lmax) {\n"
+      "  float b = 0.5*(1.0+lmax), x = (L-1.0)/max(1e-15,b-1.0), x2 = (L-b)/max(1e-15,b-1.0);\n"
+      "  return (L <= 1.0) ? 0.0 : (L <= b) ? 0.5*x*x : 0.5+x2;\n"
+      "}\n";
+    ss << "float mus_g[NU], mus_b[NU];\n"
+       << "for (int i=0;i<NU;i++) { mus_g[i]=0.0f; mus_b[i]=0.0f; }\n";
+    for(const MuscleAct& mu : lim->muscle) {
+      const float force = mu.force < 0 ? mu.scale / std::max(1e-15f, mu.acc0) : mu.force;
+      const float L0 = (mu.lengthrange[1] - mu.lengthrange[0]) / std::max(1e-15f, mu.range[1] - mu.range[0]);
+      const std::string a = std::to_string(mu.ai);
+      ss << "{\n";
+      if(mu.ten >= 0) ss << "  float len = scratch[SCR_IDX(S_TEN+" << mu.ten << "*(NV+2))] * " << fmt_float(mu.gear) << "f;\n"
+                         << "  float vel = scratch[SCR_IDX(S_TEN+" << mu.ten << "*(NV+2)+1)] * " << fmt_float(mu.gear) << "f;\n";
+      else ss << "  float len = qpos[q_off+" << mu.qa << "] * " << fmt_float(mu.gear) << "f;\n"
+              << "  float vel = qvel[v_off+" << mu.da << "] * " << fmt_float(mu.gear) << "f;\n";
+      ss << "  float L = " << fmt_float(mu.range[0]) << "f + (len - " << fmt_float(mu.lengthrange[0]) << "f) / " << fmt_float(std::max(1e-15f, L0)) << "f;\n";
+      if(mu.gain) ss << "  float V = vel / " << fmt_float(std::max(1e-15f, L0 * mu.vmax)) << "f;\n"
+                     << "  mus_g[" << a << "] = -" << fmt_float(force) << "f * mus_FL(L, " << fmt_float(mu.lmin) << "f, " << fmt_float(mu.lmax) << "f) * mus_FV(V, " << fmt_float(mu.fvmax) << "f);\n";
+      if(mu.bias) ss << "  mus_b[" << a << "] = -" << fmt_float(force * mu.fpmax) << "f * mus_FP(L, " << fmt_float(mu.lmax) << "f);\n";
+      ss << "}\n";
+    }
+  }
   if(nu > 0) {
     // tendon transmissionのactuatorは長さ・速度・momentをtendonのlength/velocity/Jから取る(spatialは時変)。
     ss << "for (int di=0;di<NV;di++) {\n"
@@ -446,8 +495,8 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
     else ss << "      float len = qpos[q_off+act_qa[ai]] * act_gear[ai];\n"
             << "      float vel = qvel[v_off+act_da[ai]] * act_gear[ai];\n";
     ss
-       << "      float gain = act_g0[ai] + act_g1[ai]*len + act_g2[ai]*vel;\n"
-       << "      float bias = act_b0[ai] + act_b1[ai]*len + act_b2[ai]*vel;\n"
+       << "      float gain = act_g0[ai] + act_g1[ai]*len + act_g2[ai]*vel" << (has_muscle ? " + mus_g[ai]" : "") << ";\n"
+       << "      float bias = act_b0[ai] + act_b1[ai]*len + act_b2[ai]*vel" << (has_muscle ? " + mus_b[ai]" : "") << ";\n"
        << "      float u = ctrl[u_off+ai];\n"
        << "#ifdef MJ_CTRL_LIMITED\n"
        << "      u = clamp(u, act_clo[ai], act_chi[ai]);\n"
@@ -495,6 +544,8 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
     }
   }
 
+  if(fluid && fluid->on) emit_fluid(ss, *fluid, nb, body_parentid, body_rootid, body_dofs, body_mass, body_inertia);
+
   ss << "for (int di=0;di<NV;di++) {\n"
      << "  qfrc_smooth_out[uint(di)*NBATCH+bid] = scratch[SCR_IDX(S_PASS+di)] - scratch[SCR_IDX(S_BIAS+di)] + qfrc_actuator_out[uint(di)*NBATCH+bid] + qfrc_gc[di];\n"
      << "}\n";
@@ -518,14 +569,15 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
   }
   std::vector<std::string> in_names = {"xipos", "ximat", "xanchor", "xaxis", "xmat", "qpos", "qvel", "ctrl", "act_moment"};
   std::vector<std::string> out_names = {"qM_out", "qfrc_smooth_out", "subtree_com_out", "cinert_out", "cvel_out", "qfrc_actuator_out", "scratch", "cdof_out"};
-  std::string header;
+  std::string header = muscle_header;
   if(has_ten) {
     out_names.push_back("ten_out");
     if(th->has_spatial) {
       for(const char* n : {"xpos", "geom_xpos", "geom_xmat"}) in_names.push_back(n);
-      header = tendon_glsl_header(*th);
+      header += tendon_glsl_header(*th);
     }
   }
+  header += fluid_glsl_header(fluid);
   if(r_base) for(const char* n : {"mass_scale", "com_delta", "gain_scale"}) in_names.push_back(n);
   if(r_base && !free_dofs.empty()) in_names.push_back("drag_k");
   if(r_damp) in_names.push_back("dof_damp_scale");
