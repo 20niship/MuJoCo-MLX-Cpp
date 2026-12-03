@@ -1,0 +1,20 @@
+<!-- ctrlrange/forcerangeのクランプ検証用。接触なしの腕4本(position+ctrlrange / motor+ctrlrange+gear / motor+forcerange / 無制限) -->
+<mujoco model="actuator_limits_noclamp">
+  <option gravity="0 0 -9.81" timestep="0.002" integrator="Euler"><flag clampctrl="disable"/></option>
+  <worldbody>
+    <body pos="0 0 1"><joint name="j0" type="hinge" axis="0 1 0" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/></body>
+    <body pos="1 0 1"><joint name="j1" type="hinge" axis="0 1 0" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/></body>
+    <body pos="2 0 1"><joint name="j2" type="hinge" axis="0 1 0" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/></body>
+    <body pos="3 0 1"><joint name="j3" type="hinge" axis="0 1 0" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/></body>
+  </worldbody>
+  <actuator>
+    <position joint="j0" kp="30" kv="1" ctrllimited="true" ctrlrange="-0.5 0.5"/>
+    <motor joint="j1" gear="2" ctrllimited="true" ctrlrange="-1 1"/>
+    <motor joint="j2" forcelimited="true" forcerange="-3 3"/>
+    <motor joint="j3"/>
+  </actuator>
+</mujoco>

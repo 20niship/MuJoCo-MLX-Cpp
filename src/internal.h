@@ -684,7 +684,7 @@ Data rne_post_constraint(const Model& m, Data d);
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
                   std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr,
-                  std::shared_ptr<EnvRand> env_rand = nullptr);
+                  std::shared_ptr<EnvRand> env_rand = nullptr, bool cfrc_wrench = false);
 
 // ── Vmap-compatible functions (pure MLX graph, no eval/data) ──
 

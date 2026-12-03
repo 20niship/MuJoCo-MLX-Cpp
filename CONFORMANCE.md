@@ -14,8 +14,8 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Gravity compensation (`body_gravcomp`) | Yes | |
 | Euler integrator | Yes | fused with solver output (`qacc`) |
 | implicit / implicitfast | Partial | damping folded into the explicit kernel the way MuJoCo's actuator velocity derivative does; no full dense implicit solve |
-| RK4 | No | |
-| Actuators: position/velocity/motor (stateless), gear, ctrl/force limits | Yes | |
+| RK4 | No | the batched path integrates with Euler instead (warns at load); RK4 exists only in the scalar path |
+| Actuators: position/velocity/motor (stateless), gear, ctrl/force limits | Yes | `ctrlrange` (honours `clampctrl` disable) and `forcerange` clamps are compile-time `#define`s in the forward kernel (zero cost without limits); `test_actuator_limits`. `actrange` is handled by the activation kernel |
 | Actuator activation dynamics (FILTER/FILTEREXACT/INTEGRATOR), actrange | Yes (batched GPU) | `act` is integrated per substep by a generated kernel (per-actuator dyntype expanded at kernel build time; zero cost when `na==0`); `mjmlx_batched_get_act/set_act/num_act`, reset zeroes it; validated vs `mj_step` in `test_actuator_activation`. Not supported: `actearly`, MUSCLE/USER dyntype, `actnum>1` (a warning is printed for `actearly`/MUSCLE) |
 | MUSCLE | No | warns at load |
 | Transmission: JOINT, TENDON, SITE | Yes | `gpu_vs_cpu_tendon_*` |
@@ -31,19 +31,19 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | sphere/capsule vs box | Yes | analytic closest point |
 | convex pairs (box, cylinder, ellipsoid, mesh) | Yes | GJK/EPA |
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
-| Heightfield contacts | No | cameras do render hfields |
+| Heightfield contacts | No | ignored by the batched collision kernel (warns at load); cameras do render hfields |
 | Contacts per env | Partial | solver rows are capped (72 for `nv <= 32`, else 256); surplus contacts are dropped |
-| External contact force `cfrc_ext` | Partial | normal force aggregated per body, torque 0 |
+| External contact force `cfrc_ext` | Yes (opt-in) | by default only the normal force is aggregated per body (torque 0, cheapest). With `MjmlxBatchedConfig.cfrc_wrench=1` the solver writes each contact's world-frame force (normal + friction) and torque (torsion/rolling friction), aggregated like `mj_rnePostConstraint` as `[torque(3), force(3)]` about `subtree_com[rootid]` (body1 negative, body2 positive; equality-constraint forces are not included). Generated GLSL is unchanged when the flag is off. `cfrc_ext_wrench_gpu` (GPU vs MuJoCo C, relative error about 1e-3 on sliding/rolling/spinning spheres, ramp, stacked bodies). Torsion/rolling torque needs the shared-memory solver (`nv <= 32`); the comparison test uses sphere contacts: in testing, box/capsule/cylinder-vs-plane showed fewer contacts than MuJoCo C (the existing GJK path), so their per-body totals differ regardless of this flag |
 
 ## Constraints
 
 | Feature | Status | Notes |
 |---|---|---|
-| Joint limits | Yes | |
+| Joint limits (hinge/slide, ball cone limit `range[1]`) | Yes | `ball_limit` (ball は GPU batched ソルバのみ。CPU 経路は未対応) |
 | DOF friction loss | Yes | |
 | Fixed tendons (length, Jacobian, spring/damper, limits, friction loss) | Yes | |
 | Spatial tendons (sites, pulleys, sphere/cylinder wrap, sidesites) | Yes | `gpu_vs_cpu_tendon_sphere/_pulley` |
-| Equality constraints (connect/weld/joint/tendon) | Partial | joint / tendon (polycoef) run in the GPU solver (`gpu_vs_cpu_equality_joint/_tendon`, piper/openarm gripper mimic). connect/weld exist only in the vmap path and are ignored by the GPU solver (not planned). `active="false"` is honoured at load time; runtime toggling is not supported |
+| Equality constraints (connect/weld/joint/tendon) | Yes | all four types run in the GPU solver. joint / tendon (polycoef): `gpu_vs_cpu_equality_joint/_tendon`, piper/openarm gripper mimic. connect (3 rows) / weld (3+3 rows, `torquescale`, `relpose`, body-to-body or body-to-world, per-constraint `solref`/`solimp`): `equality_connect_gpu`, `equality_weld_gpu` (GPU batch vs MuJoCo C `mj_step`, 400 steps, 4 envs with different poses). connect/weld rows are emitted as unrolled GLSL per constraint (body ids and dof lists are compile-time literals), so models without them generate the same kernel as before. `active="false"` is honoured at load time (`equality_inactive_gpu`); runtime toggling is not supported. Like all solver features, requires at least one collision pair so that the GPU solver is built |
 | Newton solver with exact line search | Yes | direction by shared-memory Cholesky |
 | CG solver | Partial | `MJMLX_SOLVER_CG=1` uses CG for the Newton direction; no separate PGS/CG solver types |
 | noslip, islands, sleep | No | |
@@ -78,4 +78,4 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 
 ## Silent-failure checks
 
-`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
+`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4`, `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms, limited non-zero `opt.wind/density/viscosity`). Treat any such warning as "results are not MuJoCo-equivalent for this feature".

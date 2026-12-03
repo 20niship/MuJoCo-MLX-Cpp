@@ -1,6 +1,7 @@
 #pragma once
 // Vendored from 20niship/mlx-cross-platform tests/mujoco/solver.hpp at commit 3202339e12231f3a68f9ee67e0b6085a33c52286.
 
+#include <cstdio>
 #include <cstdlib>
 #include <sstream>
 #include <stdexcept>
@@ -24,6 +25,99 @@ inline std::string solver_fmt_float(float x) {
 }
 } // namespace detail_solver
 
+// 等式拘束 connect / weld の1本分の静的な構造(モデル読込後に変わらない値)。GLSLにはbody id・dofリスト・行番号をリテラルとして埋め込み、実行時の分岐を持たない。
+// 数値(アンカー・相対姿勢・solref/solimp・invweight)は cw_tab(1本24float)から読む。
+struct EqCwSpec {
+  bool weld = false;       // false=connect(3行), true=weld(6行)
+  int b1 = 0, b2 = 0;      // body id(0=world)
+  int rid1 = 0, rid2 = 0;  // 各bodyのbody_rootid
+  std::vector<int> dofs1, dofs2;  // 各bodyのヤコビアンに寄与するdof(祖先の関節のdof)
+  int rows() const { return weld ? 6 : 3; }
+};
+constexpr int EQ_CW_STRIDE = 24;
+
+namespace detail_solver {
+// connect/weld の拘束行を作るGLSL。rowbase行目から連続して並べ、constraint k は tid == k % nv のスレッドが担当する。
+// MuJoCo mj_instantiateEquality と同じ: 位置誤差 cp=p1-p2、weld回転誤差 cr=(conj(q2)*q1*relq).xyz*torquescale、
+// ヤコビアンは並進が jacp(p1,b1)-jacp(p2,b2)、回転が torquescale*0.5*(q0*I - [qv]x)*R2^T*(jacr1-jacr2)。
+// solimpの重み(imp)は6行(weld)または3行(connect)全体のノルムで共通に決まる。
+inline std::string gen_cw_block(const std::vector<EqCwSpec>& cw, int nv, int rowbase) {
+  std::ostringstream o;
+  auto pos_expr = [](int b) { return b == 0 ? std::string("vec3(0.0f)") : "vec3(BXP(" + std::to_string(b) + ",0),BXP(" + std::to_string(b) + ",1),BXP(" + std::to_string(b) + ",2))"; };
+  auto mat_expr = [](int b) {
+    if(b == 0) return std::string("mat3(1.0f)");
+    std::string s = "mat3(", n = std::to_string(b);
+    const int idx[9] = {0, 3, 6, 1, 4, 7, 2, 5, 8};  // GLSLのmat3は列優先。xmatは行優先なので転置して並べる
+    for(int i = 0; i < 9; i++) s += std::string(i ? "," : "") + "BXM(" + n + "," + std::to_string(idx[i]) + ")";
+    return s + ")";
+  };
+  auto quat_expr = [](int b) { return b == 0 ? std::string("vec4(1.0f,0.0f,0.0f,0.0f)") : "vec4(BXQ(" + std::to_string(b) + ",0),BXQ(" + std::to_string(b) + ",1),BXQ(" + std::to_string(b) + ",2),BXQ(" + std::to_string(b) + ",3))"; };
+  o << "#define BXP(b,c) bxpos_in[uint((b)*3+(c))*NBATCH+bid]\n"
+    << "#define BXM(b,i) bxmat_in[uint((b)*9+(i))*NBATCH+bid]\n"
+    << "#define BXQ(b,i) bxquat_in[uint((b)*4+(i))*NBATCH+bid]\n";
+  int row = rowbase;
+  for(size_t k = 0; k < cw.size(); k++) {
+    const EqCwSpec& e = cw[k];
+    const int nr = e.rows();
+    const std::string R0 = std::to_string(row);
+    o << "if (int(tid) == " << (int)(k % nv) << ") {\n"
+      << "  const int cw_tp = " << (int)k * EQ_CW_STRIDE << ";\n"
+      << "  vec3 cw_p1 = " << pos_expr(e.b1) << " + " << mat_expr(e.b1) << " * vec3(cw_tab[cw_tp+0],cw_tab[cw_tp+1],cw_tab[cw_tp+2]);\n"
+      << "  vec3 cw_p2 = " << pos_expr(e.b2) << " + " << mat_expr(e.b2) << " * vec3(cw_tab[cw_tp+3],cw_tab[cw_tp+4],cw_tab[cw_tp+5]);\n"
+      << "  vec3 cw_cp = cw_p1 - cw_p2;\n"
+      << "  float cw_pn = length(cw_cp);\n";
+    if(e.weld) {
+      o << "  float cw_ts = cw_tab[cw_tp+10];\n"
+        << "  vec4 cw_q2 = " << quat_expr(e.b2) << ";\n"
+        << "  vec4 cw_qe = cw_qmul(vec4(cw_q2.x,-cw_q2.yzw), cw_qmul(" << quat_expr(e.b1) << ", vec4(cw_tab[cw_tp+6],cw_tab[cw_tp+7],cw_tab[cw_tp+8],cw_tab[cw_tp+9])));\n"
+        << "  vec3 cw_cr = cw_qe.yzw * cw_ts;\n"
+        << "  cw_pn = sqrt(dot(cw_cp,cw_cp) + dot(cw_cr,cw_cr));\n";
+    }
+    o << "  for (int di = 0; di < NV; di++) {";
+    for(int r = 0; r < nr; r++) o << " J(" << R0 << "+" << r << ",di) = 0.0f;";
+    o << " }\n";
+    for(int side = 0; side < 2; side++) {
+      const std::vector<int>& dl = side == 0 ? e.dofs1 : e.dofs2;
+      if(dl.empty()) continue;  // world、または可動dofを持たないbody
+      const int rid = side == 0 ? e.rid1 : e.rid2;
+      const char* sg = side == 0 ? "+=" : "-=";
+      o << "  { const int cw_dl[" << dl.size() << "] = int[" << dl.size() << "](";
+      for(size_t i = 0; i < dl.size(); i++) o << (i ? "," : "") << dl[i];
+      o << ");\n"
+        << "    vec3 cw_o = " << (side == 0 ? "cw_p1" : "cw_p2") << " - vec3(SCOM(" << rid * 3 << "),SCOM(" << rid * 3 + 1 << "),SCOM(" << rid * 3 + 2 << "));\n"
+        << "    for (int ii = 0; ii < " << dl.size() << "; ii++) {\n"
+        << "      int di = cw_dl[ii];\n"
+        << "      vec3 cw_ax = vec3(CDOF(di*6),CDOF(di*6+1),CDOF(di*6+2));\n"
+        << "      vec3 cw_jl = vec3(CDOF(di*6+3),CDOF(di*6+4),CDOF(di*6+5)) + cross(cw_ax, cw_o);\n"
+        << "      J(" << R0 << "+0,di) " << sg << " cw_jl.x; J(" << R0 << "+1,di) " << sg << " cw_jl.y; J(" << R0 << "+2,di) " << sg << " cw_jl.z;\n";
+      if(e.weld) o << "      J(" << R0 << "+3,di) " << sg << " cw_ax.x; J(" << R0 << "+4,di) " << sg << " cw_ax.y; J(" << R0 << "+5,di) " << sg << " cw_ax.z;\n";
+      o << "    }\n  }\n";
+    }
+    if(e.weld) {
+      o << "  for (int di = 0; di < NV; di++) {\n"
+        << "    vec3 cw_w = vec3(J(" << R0 << "+3,di),J(" << R0 << "+4,di),J(" << R0 << "+5,di));\n";
+      if(e.b2 != 0) o << "    cw_w = cw_w * " << mat_expr(e.b2) << ";\n";  // R2^T * w
+      o << "    vec3 cw_jr = (0.5f*cw_ts) * (cw_qe.x*cw_w - cross(cw_qe.yzw, cw_w));\n"
+        << "    J(" << R0 << "+3,di) = cw_jr.x; J(" << R0 << "+4,di) = cw_jr.y; J(" << R0 << "+5,di) = cw_jr.z;\n  }\n";
+    }
+    o << "  float cw_k, cw_b, cw_i;\n"
+      << "  efc_kbi(cw_tab[cw_tp+11], cw_tab[cw_tp+12], cw_tab[cw_tp+13], cw_tab[cw_tp+14], cw_tab[cw_tp+15], cw_tab[cw_tp+16], cw_tab[cw_tp+17], cw_pn, cw_k, cw_b, cw_i);\n";
+    for(int r = 0; r < nr; r++) {
+      const std::string rr = R0 + "+" + std::to_string(r);
+      const std::string pos = r < 3 ? "cw_cp[" + std::to_string(r) + "]" : "cw_cr[" + std::to_string(r - 3) + "]";
+      o << "  { float cw_v = 0.0f; for (int di = 0; di < NV; di++) cw_v += J(" << rr << ",di) * qvel_in[qv_off + di];\n"
+        << "    efc_D(" << rr << ") = 1.0f / max(cw_tab[cw_tp+" << (r < 3 ? 18 : 19) << "] * (1.0f - cw_i) / cw_i, MJMINVAL_CV);\n"
+        << "    efc_aref(" << rr << ") = -cw_b * cw_v - cw_k * cw_i * " << pos << ";\n"
+        << "    efc_floss(" << rr << ") = -1.0f; }\n";
+    }
+    o << "}\n";
+    row += nr;
+  }
+  o << "barrier();\n";
+  return o.str();
+}
+} // namespace detail_solver
+
 // ホスト側のscratch確保量(batched.cppのsolver_scratch_per_env)と一致させる責務を持つ、カーネルが1envあたり使うfloat数。
 // 1envあたりの拘束行数の上限。小さいほどscratchが小さくキャッシュに載りやすい(超過分の接触は落ちる)。MJMLX_MAX_EFCで上書き。
 inline int solver_max_efc() { static const int v = getenv("MJMLX_MAX_EFC") ? atoi(getenv("MJMLX_MAX_EFC")) : 256; return v; }
@@ -36,7 +130,7 @@ inline int solver_max_efc_for(int nv) { return solver_use_shared(nv) ? std::min(
 inline int solver_h_floats(int nv) { return std::max(nv * nv, 3 * nv); }
 inline int solver_scratch_floats(int nv, int max_efc) { return solver_h_floats(nv) + max_efc * nv + 7 * max_efc + 5 * nv + 3 * nv * nv; }
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false) {
   using namespace detail_solver;
   const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : 1e-6f;
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : 1e-10f;  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効
@@ -169,6 +263,8 @@ shared float tg_pAp;
   if(ntlim + ntfl + nteq > 0) ss << "const int TEN_ROW = " << nv + 2 << ";\nconst int NTLIM = " << ntlim << ";\nconst int NTFL = " << ntfl << ";\n"
                           << "#define TEN(i) ten_in[uint(i)*NBATCH+bid]\n\n";
 
+  if(nblim > 0) ss << "const int NBLIM = " << nblim << ";\n";  // ball limitを持つモデルだけ定義する(無ければ生成GLSLは従来と同一)
+
   ss << "uint s_off = bid * " << SCRATCH_PER_ENV << ";\n";
   if(use_shared) {
     ss << "#define QMV(i)       sh_qM[(i)]\n";
@@ -258,7 +354,18 @@ shared float tg_pAp;
   ss << "SABL0\n";
   // 等式拘束(joint型)の行は最優先で先頭に並べる(efc_floss=-1が「常に有効な等式」の印)。行ごとに独立なので全スレッドで並列に作る。
   const int neq_eff = std::min(neq, max_efc - 4);
-  ss << "const int NEQ_ROWS = " << neq_eff << ";\n";
+  // connect/weld行はjoint/tendon行の直後に並べる。行数上限を超える分は落とす(接触と同じ扱い)。
+  int cw_rows = 0;
+  for(size_t k = 0; k < cw.size(); k++) {
+    if(neq_eff + cw_rows + cw[k].rows() > max_efc - 4) {
+      fprintf(stderr, "[mjmlx WARNING] 拘束行数の上限(%d)を超えるため、connect/weld %zu本目以降を無視します\n", max_efc, k);
+      cw.resize(k);
+      break;
+    }
+    cw_rows += cw[k].rows();
+  }
+  const int neq_all = neq_eff + cw_rows;
+  ss << "const int NEQ_ROWS = " << neq_all << ";\n";
   if(neq_eff > 0) {
     ss << "const int NEQ_EFF = " << neq_eff << ";\n";
     // tendon型の等式はforwardが出したtendon値(ten_in)を使う。ten_inを持たない構成(nteq==0)ではマクロを空にする。
@@ -296,7 +403,11 @@ for (int ei = int(tid); ei < NEQ_EFF; ei += NV) {
 barrier();
 )GLSL";
   }
-  const int nfl_eff = std::min(nfl, max_efc - 4 - neq_eff);
+  if(!cw.empty()) {
+    header += "vec4 cw_qmul(vec4 a, vec4 b) { return vec4(a.x*b.x - dot(a.yzw, b.yzw), a.x*b.yzw + b.x*a.yzw + cross(a.yzw, b.yzw)); }\n";  // 関数はmainの外に置く
+    ss << gen_cw_block(cw, nv, neq_eff);
+  }
+  const int nfl_eff = std::min(nfl, max_efc - 4 - neq_all);
   if(nfl_eff > 0) {
     // frictionloss行は常に先頭に並び、行ごとに独立なので全スレッドで並列に作る。
     ss << "const int NFL_EFF = " << nfl_eff << ";\n";
@@ -318,10 +429,10 @@ for (int fi = int(tid); fi < NFL_EFF; fi += NV) {
 barrier();
 )GLSL";
   }
-  const int ntfl_eff = std::max(0, std::min(ntfl, max_efc - 4 - neq_eff - nfl_eff));
+  const int ntfl_eff = std::max(0, std::min(ntfl, max_efc - 4 - neq_all - nfl_eff));
   if(ntfl_eff > 0) {
     // tendonのfrictionloss行はDOF摩擦行の後ろに並べる。
-    ss << "const int NTFL_EFF = " << ntfl_eff << ";\nconst int FRIC_ROW0 = " << neq_eff + nfl_eff << ";\n";
+    ss << "const int NTFL_EFF = " << ntfl_eff << ";\nconst int FRIC_ROW0 = " << neq_all + nfl_eff << ";\n";
     ss << R"GLSL(
 for (int fi = int(tid); fi < NTFL_EFF; fi += NV) {
     int fp = fi * 10;
@@ -341,7 +452,7 @@ barrier();
   }
   ss << "if (tid == 0u) {\n"
      << "int ncon = int(contact_count_in[bid]);\n"
-     << "int nefc = " << neq_eff + nfl_eff + ntfl_eff << ";\n\n";
+     << "int nefc = " << neq_all + nfl_eff + ntfl_eff << ";\n\n";
 
   if(nlim > 0) {
     ss << R"GLSL(
@@ -364,6 +475,39 @@ for (int li = 0; li < NLIM; li++) {
         J(nefc, dof) = sgn;
         efc_D(nefc) = 1.0f / r_l;
         efc_aref(nefc) = -b_l * (sgn * qvel_in[qv_off + dof]) - k_l * imp_l * pos;
+        nefc++;
+    }
+}
+)GLSL";
+  }
+
+  if(nblim > 0) {
+    // ballのcone limit(mj_instantiateLimit): quat0(単位)からの回転ベクトルの大きさ angle について dist = range[1]-angle。J = -axis(関節ローカルの3dof)。
+    // 行は lim_tab の hinge/slide 行(NLIM本)の直後に同じ13float形式で並ぶ(dofは先頭dof、loは未使用)。NBLIM>0のモデルにだけ生成する。
+    ss << R"GLSL(
+for (int bi = 0; bi < NBLIM; bi++) {
+    if (nefc >= MAX_EFC_N - 4) break;
+    int lp = (NLIM + bi) * 13;
+    int dof = int(lim_tab[lp+0]);
+    int qa = int(lim_tab[lp+1]);
+    vec4 bq = vec4(qpos_in[qp_off + qa], qpos_in[qp_off + qa + 1], qpos_in[qp_off + qa + 2], qpos_in[qp_off + qa + 3]);
+    bq /= max(length(bq), 1e-12f);
+    if (bq.x < 0.0f) bq = -bq;
+    float sh_ = length(bq.yzw);
+    float angle = 2.0f * atan(sh_, bq.x);
+    float dist = lim_tab[lp+3] - angle;
+    float pos = dist - lim_tab[lp+4];
+    if (pos < 0.0f && sh_ > 1e-12f) {
+        vec3 ax = bq.yzw / sh_;
+        float k_l, b_l, imp_l;
+        efc_kbi(lim_tab[lp+5], lim_tab[lp+6], lim_tab[lp+7], lim_tab[lp+8], lim_tab[lp+9], lim_tab[lp+10], lim_tab[lp+11], pos, k_l, b_l, imp_l);
+        float r_l = max(lim_tab[lp+12] * (1.0f - imp_l) / imp_l, MJMINVAL_CV);
+        for (int di = 0; di < NV; di++) J(nefc, di) = 0.0f;
+        efc_floss(nefc) = 0.0f;
+        J(nefc, dof) = -ax.x; J(nefc, dof+1) = -ax.y; J(nefc, dof+2) = -ax.z;
+        float vel = -(ax.x * qvel_in[qv_off + dof] + ax.y * qvel_in[qv_off + dof+1] + ax.z * qvel_in[qv_off + dof+2]);
+        efc_D(nefc) = 1.0f / r_l;
+        efc_aref(nefc) = -b_l * vel - k_l * imp_l * pos;
         nefc++;
     }
 }
@@ -855,6 +999,43 @@ if (tid == 0u) {
   {
     static const int sabl = getenv("MJMLX_SABL") ? atoi(getenv("MJMLX_SABL")) : 0;  // 計測用: 1=拘束構築直後、2=初期勾配直後でqfrc_constraint=0を書いて終了
     std::string body = ss.str();
+    // cfrc_wrench: 接触ごとの法線力ではなく、ワールド座標の接触力(法線+摩擦)とトルク(ねじり/転がり)[F(3),T(3)]を書く。cfrc_ext(MuJoCo mj_rnePostConstraint)用で、無効なら従来のGLSLのまま。
+    if(cfrc_wrench) {
+      auto sub = [&](const std::string& from, const std::string& to) {
+        size_t q = body.find(from);
+        if(q == std::string::npos) throw std::logic_error("mjmlx: cfrc_wrench置換元が見つからない");
+        body.replace(q, from.size(), to);
+      };
+      sub("if (tid == 0u) for (int ci = 0; ci < MAX_CON; ci++) contact_fn_out[bid * uint(MAX_CON) + uint(ci)] = 0.0f;",
+          "if (tid == 0u) for (int ci = 0; ci < int(contact_count_in[bid]) && ci < MAX_CON; ci++) for (int k = 0; k < 6; k++) contact_fn_out[(bid * uint(MAX_CON) + uint(ci)) * 6u + uint(k)] = 0.0f;");
+      sub(R"GLSL(        float fn = 0.0f;
+        if (ci < tg_ncp) for (int r2 = tg_crow0[ci]; r2 < tg_crow0[ci+1]; r2++) fn += efc_force(r2);
+        contact_fn_out[bid * uint(MAX_CON) + uint(ci)] = fn;)GLSL",
+          R"GLSL(        vec3 wf = vec3(0.0), wt = vec3(0.0);
+        if (ci < tg_ncp) {
+            int r0 = tg_crow0[ci], nr = tg_crow0[ci+1] - r0;
+            int cio = int(con_off) + ci * CON_STRIDE;
+            vec3 nn = vec3(contact_data_in[cio+3], contact_data_in[cio+4], contact_data_in[cio+5]);
+            int pp = int(contact_data_in[cio+7]) * 18;
+            vec3 tt1;
+            if (abs(nn.z) < 0.999f) tt1 = msl_cross(nn, vec3(0,0,1));
+            else tt1 = msl_cross(nn, vec3(0,1,0));
+            tt1 = msl_norm(tt1);
+            vec3 tt2 = msl_cross(nn, tt1);
+            float fn = 0.0f;
+            for (int r2 = r0; r2 < r0 + nr; r2++) fn += efc_force(r2);
+            wf = nn * fn;
+            // ピラミッド錐: 方向tkの2行(+,-)の力差*mu。tk=0,1は接線並進、2はねじり(法線まわり)、3,4は転がり(接線1,2まわり)(mju_decodePyramid)。
+            for (int tk = 0; 2*tk + 1 < nr; tk++) {
+                float ft = (efc_force(r0 + 2*tk) - efc_force(r0 + 2*tk + 1)) * pair_props[pp+4+tk] * FSC;
+                vec3 dir = (tk == 0 || tk == 3) ? tt1 : ((tk == 1 || tk == 4) ? tt2 : nn);
+                if (tk < 2) wf += dir * ft; else wt += dir * ft;
+            }
+        }
+        uint wo = (bid * uint(MAX_CON) + uint(ci)) * 6u;
+        contact_fn_out[wo] = wf.x; contact_fn_out[wo+1u] = wf.y; contact_fn_out[wo+2u] = wf.z;
+        contact_fn_out[wo+3u] = wt.x; contact_fn_out[wo+4u] = wt.y; contact_fn_out[wo+5u] = wt.z;)GLSL");
+    }
     // tendonの拘束行があるモデルは早期打ち切り(break)を出さない。早期打ち切りがワークグループの一部のスレッドだけ抜けるとlavapipeで発散する(原因未特定、全反復を回せば厳密解と一致する)。tendonが無いモデルのGLSLは従来どおり。
     {
       const std::string tgb = "TG_BREAK";
@@ -897,6 +1078,7 @@ if (tid == 0u) {
   }
   std::vector<std::string> in_names = {"qM_in", "qfrc_smooth_in", "cdof_in", "subtree_com_in", "qvel_in", "contact_data_in", "contact_count_in", "pair_props", "body_dof_masks_buf", "body_rootid_buf", "qpos_in", "lim_tab", "fric_tab", "eq_tab"};
   if(ntlim + ntfl + nteq > 0) { in_names.push_back("ten_in"); in_names.push_back("tlim_tab"); in_names.push_back("tfric_tab"); }
+  if(!cw.empty()) { in_names.push_back("cw_tab"); in_names.push_back("bxpos_in"); in_names.push_back("bxmat_in"); in_names.push_back("bxquat_in"); }
   if(rand) in_names.push_back("fric_scale");
   return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out"}, ss.str(), header);
 }
@@ -926,6 +1108,41 @@ for (int ci = 0; ci < ncon; ci++) {
 }
 )GLSL";
   return mkx::fast::compute_kernel("mjmlx_cfrc_ext", {"contact_data_in", "contact_count_in", "contact_fn_in", "pair_props"}, {"cfrc_out"}, ss.str(), "");
+}
+
+// cfrc_wrench版: solverが書いたワールド座標の接触力F・トルクT(接触点まわり)を、MuJoCo mj_rnePostConstraintと同じく各bodyの subtree_com[rootid] まわりの[torque(3),force(3)]に集約する(body1は負、body2は正、world(body 0)は除く)。
+inline mkx::fast::Kernel<> make_cfrc_ext_wrench_kernel(int nb, int contact_stride, int max_contacts_per_env) {
+  std::ostringstream ss;
+  ss << "uint bid = gl_GlobalInvocationID.x;\n"
+     << "const int NB = " << nb << ";\n"
+     << "const int CON_STRIDE = " << contact_stride << ";\n"
+     << "const int MAX_CON = " << max_contacts_per_env << ";\n"
+     << R"GLSL(
+uint out_off = bid * uint(NB) * 6u;
+for (int i = 0; i < NB * 6; i++) cfrc_out[out_off + uint(i)] = 0.0f;
+int ncon = int(contact_count_in[bid]);
+for (int ci = 0; ci < ncon; ci++) {
+    uint ci_off = bid * uint(MAX_CON) * uint(CON_STRIDE) + uint(ci * CON_STRIDE);
+    vec3 pos = vec3(contact_data_in[ci_off+0], contact_data_in[ci_off+1], contact_data_in[ci_off+2]);
+    int pp = int(contact_data_in[ci_off+7]) * 18;
+    uint wo = (bid * uint(MAX_CON) + uint(ci)) * 6u;
+    vec3 f = vec3(contact_wrench_in[wo], contact_wrench_in[wo+1u], contact_wrench_in[wo+2u]);
+    vec3 t = vec3(contact_wrench_in[wo+3u], contact_wrench_in[wo+4u], contact_wrench_in[wo+5u]);
+    for (int side = 0; side < 2; side++) {
+        int b = int(pair_props[pp + side]);
+        if (b == 0) continue;
+        int rid = int(body_rootid_buf[b]);
+        vec3 com = vec3(subtree_com_in[bid * uint(NB) * 3u + uint(rid * 3)], subtree_com_in[bid * uint(NB) * 3u + uint(rid * 3 + 1)], subtree_com_in[bid * uint(NB) * 3u + uint(rid * 3 + 2)]);
+        vec3 tq = t + cross(pos - com, f);
+        float sg = (side == 0) ? -1.0f : 1.0f;
+        for (int k = 0; k < 3; k++) {
+            cfrc_out[out_off + uint(b * 6 + k)] += sg * tq[k];
+            cfrc_out[out_off + uint(b * 6 + 3 + k)] += sg * f[k];
+        }
+    }
+}
+)GLSL";
+  return mkx::fast::compute_kernel("mjmlx_cfrc_ext_wrench", {"contact_data_in", "contact_count_in", "contact_wrench_in", "pair_props", "subtree_com_in", "body_rootid_buf"}, {"cfrc_out"}, ss.str(), "");
 }
 
 } // namespace mjmlx::mkx_kernels
