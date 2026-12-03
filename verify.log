@@ -1,0 +1,32 @@
+== configure
+== build test_rk4_batched test_gpu_vs_cpu test_actuator_activation
+== tests
+>> ./test_rk4_batched ../tests/models/rk4_double_pendulum.xml 100 2e-3 5
+  PASS: GPU RK4 matches mj_step(RK4)
+  PASS: RK4 differs from Euler (RK4 is actually used)
+=== 3/3 tests passed ===
+>> ./test_rk4_batched ../tests/models/rk4_free_ball.xml 200 1e-3 5
+  PASS: GPU RK4 matches mj_step(RK4)
+  PASS: RK4 differs from Euler (RK4 is actually used)
+=== 3/3 tests passed ===
+>> ./test_rk4_batched ../tests/models/rk4_sphere_floor.xml 200 1e-4 5 0
+  PASS: GPU RK4 matches mj_step(RK4)
+  PASS: RK4 differs from Euler (RK4 is actually used)
+=== 3/3 tests passed ===
+>> ./test_gpu_vs_cpu ../tests/models/humanoid.xml 1e-4 1e-3 1.0
+  PASS: gpu_vs_cpu_100step
+  PASS: gpu_multienv_determinism
+=== 5/5 tests passed ===
+>> ./test_gpu_vs_cpu ../tests/models/ball_after_arm.xml --seconds 1 --tol-joint 5e-2
+  PASS: traj_body_position
+  PASS: traj_body_orientation
+=== 4/4 tests passed ===
+>> ./test_gpu_vs_cpu ../tests/models/contact_stress.xml 1e-2 5e-2 0.5
+  PASS: gpu_vs_cpu_100step
+  PASS: gpu_multienv_determinism
+=== 5/5 tests passed ===
+>> ./test_actuator_activation ../tests/models/actuator_activation.xml ../tests/models/stiff_springs.xml
+  PASS: set_act / reset
+  PASS: na==0 model has no activation state
+=== 7/7 tests passed ===
+VERIFY_DONE

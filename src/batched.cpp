@@ -639,6 +639,7 @@ struct BatchedStepContext {
     std::optional<KernelFn> kin_kernel;
     std::optional<KernelFn> euler_kernel;
     std::optional<KernelFn> euler_devmem_kernel;
+    std::vector<KernelFn> rk4_advance;  // RK4のみ(空ならEuler等): 段1..3と最終のqpos,qvel前進(mj_integratePos相当)。係数(A/B)はkernelごとのコンパイル時定数
     std::optional<KernelFn> euler_acc_kernel;  // solverのqaccをそのまま積分する軽量版(コレスキーをやり直さない)
     std::optional<KernelFn> forward_kernel;
     bool uses_devmem_euler = false;
@@ -780,7 +781,9 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     // MuJoCoのEulerは関節dampingだけを陰的に扱い、`eulerdamp`を無効にした模型(Go2など)ではそれも陽的になる。CPUと挙動を合わせるため、
     // Eulerかつeulerdamp無効のときは陰的dampingを入れない。implicit/implicitfastはactuatorの速度項も含めて陰的に扱う(下のブロック)。
     const bool integ_implicit = (m.opt.integrator == IntegratorType::IMPLICIT || m.opt.integrator == IntegratorType::IMPLICITFAST);
-    const bool euler_damp_off = (m.opt.integrator == IntegratorType::EULER) && (m.opt.disableflags & DisableBit::EULERDAMP);
+    const bool is_rk4 = (m.opt.integrator == IntegratorType::RK4);
+    // RK4は陽的(mj_RungeKuttaは陰的dampingを使わない)なので、euler系カーネルのqaccをそのまま各段の加速度として使えるよう陰的dampingは入れない。
+    const bool euler_damp_off = ((m.opt.integrator == IntegratorType::EULER) && (m.opt.disableflags & DisableBit::EULERDAMP)) || is_rk4;
     if (euler_damp_off) std::fill(damp_vals.begin(), damp_vals.end(), 0.0f);
 
     // mujoco本家のimplicit/implicitfast(mj_implicitSkip https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_forward.c#L1799)は (M - h*D) qacc = qfrc_smooth + qfrc_constraint を解く。
@@ -866,6 +869,12 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     } else if (m.nv <= EULER_DEVMEM_MAX_NV) {
         ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, idd->empty() ? nullptr : idd.get());
         ctx->uses_devmem_euler = true;
+    }
+
+    if (is_rk4) {
+        // 係数: 段1..3は A={1/2,1/2,1}で直前の段のみ、最終は B={1/6,1/3,1/3,1/6}。
+        const float C[4][4] = {{0.5f, 0, 0, 0}, {0, 0.5f, 0, 0}, {0, 0, 1.0f, 0}, {1.0f / 6, 1.0f / 3, 1.0f / 3, 1.0f / 6}};
+        for (int k = 0; k < 4; k++) ctx->rk4_advance.push_back(mkx_kernels::make_rk4_advance_kernel(m.nv, m.nq, m.opt.timestep, C[k], C[k], s_qa, s_da, fj, bj));
     }
 
     // Build all-GLSL forward kernel whenever there's anything to collide (see ponytail note above the collision/solver gates below for why nv alone no longer excludes this path).
@@ -1021,6 +1030,45 @@ static std::vector<mx::array> mkx_vmap_batch0(
     return results;
 }
 
+// mj_RungeKutta(engine_forward.c)相当: 状態(qpos,qvel)を中間値にして1step分のkernel列(kin->forward->collision->solver)を4回回し、
+// F=(qvel_k, qacc_k)の重み付き平均で最終状態を作る。各段は A={1/2,1/2,1}、最終は B={1/6,1/3,1/3,1/6}。
+// 位置は平均速度でmj_integratePos(quat正規化を含む)、速度は qvel0+h*平均加速度。
+// ponytail: actは各stepにつきEulerのまま(activationカーネルが段の外)。段ごとのactを進めるには各段でact_stepを呼ぶ必要がある。
+template <class MakeStage>
+static std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
+make_rk4_step(const std::shared_ptr<BatchedStepContext>& ctx, int B, int nq, int nv, MakeStage make_stage) {
+    using StepFn = std::function<std::vector<mx::array>(const std::vector<mx::array>&)>;
+    std::vector<StepFn> stage;
+    for (int k = 0; k < 4; k++) stage.push_back(make_stage(k + 1));
+    return [ctx, stage, B, nq, nv](const std::vector<mx::array>& state) -> std::vector<mx::array> {
+        auto qpos0 = mx::astype(mx::flatten(state[0]), mx::float32);
+        auto qvel0 = mx::astype(mx::flatten(state[1]), mx::float32);
+        auto grid = std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1};
+        auto tgroup = std::array<uint32_t, 3>{env_threadgroup(B), 1, 1};
+        // 段kの状態 = advance(k): a_0..a_(k-1), v_1..v_(k-1)から係数付きで作る(未使用入力はダミーのqvel0を渡す)
+        auto advance = [&](int k, const std::vector<mx::array>& a, const std::vector<mx::array>& v) {
+            std::vector<mx::array> in = {qpos0, qvel0};
+            for (int j = 0; j < 4; j++) in.push_back(j < (int)a.size() ? a[j] : qvel0);
+            for (int j = 1; j < 4; j++) in.push_back(j < (int)v.size() ? v[j] : qvel0);
+            auto raw = ctx->rk4_advance[k](mx::fast::kernel_inputs(in),
+                mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}}), grid, tgroup);
+            return mx::fast::kernel_outputs(raw);
+        };
+        auto o0 = stage[0]({qpos0, qvel0, state[2]});
+        std::vector<mx::array> v = {qvel0}, a = {o0[9]};
+        for (int k = 1; k <= 3; k++) {
+            auto nx = advance(k - 1, a, v);
+            v.push_back(nx[1]);
+            a.push_back(stage[k]({nx[0], nx[1], state[2]})[9]);
+        }
+        auto fin = advance(3, a, v);
+        std::vector<mx::array> out = {mx::reshape(fin[0], {B, nq}), mx::reshape(fin[1], {B, nv}), o0[2], o0[3], o0[4], o0[5], o0[6], o0[7], o0[8]};
+        // 1stepで4段分のグラフ(中間バッファ多数)になるので、step_nで未評価のまま積み上がってVkDeviceMemory枯渇しないよう毎step評価する。
+        for (const auto& o : out) mx::eval(o);
+        return out;
+    };
+}
+
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override, const void* owner,
                   std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, bool cfrc_wrench) {
@@ -1111,8 +1159,11 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             };
         }
 
-        std::function<std::vector<mx::array>(const std::vector<mx::array>&)> pipeline =
-            [ctx, vmapped_fwd, model_override, use_gpu_fwd, B, nq, nv, nu, nb, nj, ng, owner](
+        // kRk4はコンパイル時定数(Eulerでは従来と同じコードのまま、RK4のときだけ各段のqaccを末尾に追加で返す)。ownerは段ごとに別にする(MX_MARK_PERSISTENTのバッファが段間で衝突しないように)。
+        using StepFn = std::function<std::vector<mx::array>(const std::vector<mx::array>&)>;
+        auto make_pipeline = [&](auto rk4_tag, const void* owner) -> StepFn {
+        constexpr bool kRk4 = decltype(rk4_tag)::value;
+        return [ctx, vmapped_fwd, model_override, use_gpu_fwd, B, nq, nv, nu, nb, nj, ng, owner](
                 const std::vector<mx::array>& state) -> std::vector<mx::array>
         {
             auto qpos_batch = state[0];
@@ -1365,10 +1416,18 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             if (cfrc_ext_flat.size() != static_cast<int64_t>(B) * nb * 6) cfrc_ext_flat = mx::zeros({B * nb * 6});
             auto cfrc_ext_out = mx::reshape(cfrc_ext_flat, {B, nb, 6});
 
-            return {new_qpos, new_qvel, xpos_out, xquat_out,
+            std::vector<mx::array> out = {new_qpos, new_qvel, xpos_out, xquat_out,
                     subtree_com_out, cinert_out, cvel_out,
                     qfrc_actuator_out, cfrc_ext_out};
+            if constexpr (kRk4) out.push_back(euler[2]);  // この状態のqacc(AoS、B*nv)
+            return out;
         };
+        };
+        StepFn pipeline = make_pipeline(std::false_type{}, owner);
+        if (!ctx->rk4_advance.empty()) {
+            if (!use_gpu_fwd) throw std::runtime_error("RK4 needs the GPU forward kernel");
+            pipeline = make_rk4_step(ctx, B, nq, nv, [&](int k) { return make_pipeline(std::true_type{}, static_cast<const char*>(owner) + k); });
+        }
 
         // mx::compile fuses ops (reshape, astype, etc.) in the computation graph.
         // For nv≤80 (vmap path), this provides significant speedup by fusing many
