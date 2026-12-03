@@ -7,7 +7,6 @@ Design notes for MuJoCo-MLX-Cpp: how the batched GPU simulation is structured an
 - **GPU backend: Vulkan only.** Tensors and kernels run on [`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan) (MKX, an MLX-style API on Vulkan compute; GLSL kernels via `mkx::fast`). The earlier Metal/MLX backend was removed (#30).
 - **Batched only.** The single-env pipeline (`mjmlx_step`, `mjmlx_forward`, scalar RK4/implicit, ...) was removed, and the `mjmlx_step/forward/step1/step2/kinematics/rne_post_constraint/grad_step` declarations are gone from `mjmlx.h`. `mjb_step` etc. on an MLX-backend `MjbData` only print an error to stderr. Everything runs through `mjmlx_batched_*` / `mjb_batched_*`. A batch of 1 is valid.
 - **float32 on the GPU**, compared against MuJoCo C (float64) in tests.
-- `src/collision.cpp` is a leftover of the removed single-env pipeline and is **not built** (see `MJMLX_SOURCES` in `CMakeLists.txt`). The other leftovers (`smooth.cpp`, `solver.cpp`, `constraint.cpp`, `passive.cpp`, `scan.cpp`) were deleted.
 
 ## Components
 
