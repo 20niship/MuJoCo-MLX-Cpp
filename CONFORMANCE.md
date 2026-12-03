@@ -35,7 +35,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
 | Heightfield contacts | Partial | hfield vs sphere / capsule / box (`test_hfield_contact`, per-triangle-prism GJK, up to 50 contacts per pair like MuJoCo). hfield vs ellipsoid / cylinder / mesh gives no contacts (warns at load); cameras render hfields |
 | Contacts per env | Partial | solver rows are capped (72 for `nv <= 32`, else 256); surplus contacts are dropped |
-| External contact force `cfrc_ext` | Partial | normal force aggregated per body, torque 0 |
+| External contact force `cfrc_ext` | Yes (opt-in) | by default only the normal force is aggregated per body (torque 0, cheapest). With `MjmlxBatchedConfig.cfrc_wrench=1` the solver writes each contact's world-frame force (normal + friction) and torque (torsion/rolling friction), aggregated like `mj_rnePostConstraint` as `[torque(3), force(3)]` about `subtree_com[rootid]` (body1 negative, body2 positive; equality-constraint forces are not included). Generated GLSL is unchanged when the flag is off. `cfrc_ext_wrench_gpu` (GPU vs MuJoCo C, relative error about 1e-3 on sliding/rolling/spinning spheres, ramp, stacked bodies). Torsion/rolling torque needs the shared-memory solver (`nv <= 32`); the comparison test uses sphere contacts: in testing, box/capsule/cylinder-vs-plane showed fewer contacts than MuJoCo C (the existing GJK path), so their per-body totals differ regardless of this flag |
 
 ## Constraints
 

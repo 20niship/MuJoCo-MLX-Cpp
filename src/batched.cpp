@@ -692,6 +692,7 @@ struct BatchedStepContext {
     std::optional<KernelFn> solver_kernel;
     std::optional<KernelFn> cfrc_ext_kernel;
     bool uses_gpu_solver = false;
+    bool cfrc_wrench = false;  // cfrc_extに摩擦力とトルクを含める(solverが接触ごとの6Dを書く)
     mx::array solver_pair_props = mx::zeros({1});
     mx::array solver_body_dof_masks = mx::zeros({1});
     mx::array solver_body_rootid = mx::zeros({1});
@@ -705,7 +706,7 @@ struct BatchedStepContext {
     int nbody = 0, njnt = 0, nq = 0, nv = 0, nu = 0, ngeom = 0;
 };
 
-static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr) {
+static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr, bool cfrc_wrench = false) {
     auto ctx = std::make_shared<BatchedStepContext>();
     ctx->er = er;
     ctx->nbody = m.nbody;
@@ -938,8 +939,10 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL);
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw);  // ABL_*: 計測用(物理が変わる)
-        ctx->cfrc_ext_kernel = mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er != nullptr, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench);  // ABL_*: 計測用(物理が変わる)
+        ctx->cfrc_wrench = cfrc_wrench;
+        ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV)
+                                           : mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
         ctx->uses_gpu_solver = true;
     }
 
@@ -978,9 +981,9 @@ static std::vector<mx::array> mkx_vmap_batch0(
 
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override, const void* owner,
-                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand) {
+                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, bool cfrc_wrench) {
     m.init_cache();
-    auto ctx = build_context(m, solver_iterations_override, env_rand);
+    auto ctx = build_context(m, solver_iterations_override, env_rand, cfrc_wrench);
     if (env_rand && !ctx->uses_gpu_forward) throw std::runtime_error("domain_rand needs the GPU forward kernel (the model must have collision pairs)");
     int B = num_envs;
 
@@ -1224,7 +1227,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             if (ctx->er) solver_in.push_back(ctx->er->fric_a);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
-                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV}, {B * nv}}),
+                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}}),
                                 std::array<uint32_t, 3>{static_cast<uint32_t>(B * nv), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(nv), 1, 1}
                             );
                             // shapeは毎step固定のため永続化(issue #14)。
@@ -1238,8 +1241,10 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         }
                         qfrc_constraint_flat = solver[0];
                         prof_stage("solver", solver);
+                        std::vector<mx::array> cfrc_in = {coll[0], coll[1], solver[2], ctx->solver_pair_props};
+                        if (ctx->cfrc_wrench) { cfrc_in.push_back(mx::flatten(subtree_com_out)); cfrc_in.push_back(ctx->solver_body_rootid); }
                         auto cfrc_raw = (*ctx->cfrc_ext_kernel)(
-                            mx::fast::kernel_inputs({coll[0], coll[1], solver[2], ctx->solver_pair_props}),
+                            mx::fast::kernel_inputs(cfrc_in),
                             mx::fast::kernel_shapes({{B * nb * 6}}),
                             std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "CFRC", 64u), 1, 1});
                         MX_MARK_PERSISTENT(cfrc_raw[0], owner);
@@ -1581,7 +1586,7 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 handle->sim.env_rand = er;
             }
             handle->sim.compiled_step = mjmlx::make_batched_step(
-                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand);
+                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, config->cfrc_wrench != 0);
             handle->mj_model = model->mj_model;
             handle->sim.sensor = mjmlx::make_sensor_ctx(model->mj_model, B);
             mjmlx::setup_activation(handle->sim, model->model);

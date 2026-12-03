@@ -266,6 +266,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_cfrc_wrench_gpu tests/test_cfrc_wrench_gpu.cpp)
+    target_link_libraries(test_cfrc_wrench_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_cfrc_wrench_gpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_ball_limit tests/test_ball_limit.cpp)
     target_link_libraries(test_ball_limit PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_ball_limit PRIVATE
@@ -472,6 +479,9 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME equality_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400)
     set_tests_properties(equality_connect_gpu equality_weld_gpu equality_inactive_gpu PROPERTIES LABELS "correctness")
+    # cfrc_ext(摩擦力・ねじり/転がりトルク込み)のGPU vs MuJoCo C。--min-effect: 従来(法線力のみ)との差が十分あること。
+    add_test(NAME cfrc_ext_wrench_gpu COMMAND test_cfrc_wrench_gpu ${_M}/cfrc_ext_friction.xml --min-effect 0.05)
+    set_tests_properties(cfrc_ext_wrench_gpu PROPERTIES LABELS "correctness")
     add_test(NAME gpu_vs_cpu_tendon_arm26 COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml --seconds 2 --ctrl sin --tol-joint 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_arm26_step COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml 1e-4 1e-4 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_sphere COMMAND test_gpu_vs_cpu ${_M}/tendon_sphere.xml 1e-4 1e-4 1e-2)
