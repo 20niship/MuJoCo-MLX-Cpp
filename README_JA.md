@@ -356,17 +356,17 @@ mjb_batched_step(sim, controls);
 const float* qpos = mjb_batched_get_qpos(sim, &n);
 ```
 
-`mjb.h`は両バックエンドで動く。`mjmlx.h`はGPU専用の低レベルAPI(`mjmlx_batched_*`、センサ、カメラ、まとめ読み出し`mjmlx_batched_set_pack_spec/get_pack`)。**単体env用のpipeline(`mjmlx_step`、`mjmlx_forward`など)は削除済みで例外を投げる。batched APIを使うこと**(env数1でも可)。`mjmlx_grad_step`はスタブで、微分可能物理は未実装。ヘッダは[`include/mjmlx/`](include/mjmlx/)。
+`mjb.h`は両バックエンドで動く。`mjmlx.h`はGPU専用の低レベルAPI(`mjmlx_batched_*`、センサ、カメラ、まとめ読み出し`mjmlx_batched_set_pack_spec/get_pack`)。**単体env用のpipeline(`mjmlx_step`、`mjmlx_forward`など)はヘッダから削除済み。batched APIを使うこと**(env数1でも可)。`mjmlx_batched_grad_step`はスタブで、微分可能物理は未実装。ヘッダは[`include/mjmlx/`](include/mjmlx/)。
 
 ## 対応状況
 
 batched GPU経路。MuJoCo Cとの照合結果。全機能表と既知の欠落は[CONFORMANCE.md](CONFORMANCE.md)、設計は[ARCHITECTURE.md](ARCHITECTURE.md)。
 
-- 関節: free, ball, hinge, slide。積分: Euler(implicit/implicitfastはdampingの項で陰的に扱う。RK4は無し)。
+- 関節: free, ball, hinge, slide。積分: Euler, RK4(actuatorのactivationは段ごとではなく1stepにつき1回進める), implicit/implicitfastはdampingの項で陰的に扱う。
 - 接触: ピラミッド摩擦、condim 3/4/6、margin/gap。plane/sphere/capsule/box/cylinder/ellipsoid/mesh(GJK/EPA)、sphere/capsule-boxの解析接触、SDF-SDF・SDF-mesh。
 - 拘束: 関節リミット、DOF摩擦損失、固定・空間tendon(リミット・摩擦損失・wrap)。
 - 重力補償、TENDON/SITE transmission、接触力(`cfrc_ext`)、センサ19種(IMU・フレーム・関節・アクチュエータ・subtreecom)。
-- batched経路で未対応: 等式拘束、アクチュエータのactivation動力学(FILTER/INTEGRATOR/MUSCLE)、hfieldの接触(カメラ描画は対応)、RK4、逆動力学、island/noslip/sleep、微分可能物理。
+- batched経路で未対応: 等式拘束、アクチュエータのactivation動力学(FILTER/INTEGRATOR/MUSCLE)、hfieldの接触(カメラ描画は対応)、逆動力学、island/noslip/sleep、微分可能物理。
 
 ## ディレクトリ構成
 

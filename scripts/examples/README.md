@@ -8,6 +8,7 @@ scripts/examples/
   go2/             Unitree Go2: mjmlx_go2_env.py, go2_terrain.py, train_go2_ppo.py, play_go2_cmd_vel.py,
                    compare_cpu_gpu_go2.py, example_go2_camera.py, example_go2_sensors.py
   g1/              Unitree G1: mjmlx_g1_env.py, train_g1_ppo.py, play_g1_cmd_vel.py, eval_g1_forward.py, compare_cpu_gpu_g1.py
+  h1/              Unitree H1: mjmlx_h1_env.py, train_h1_ppo.py
   halfcheetah/     train_ppo.py, mjmlx_halfcheetah_vec_env.py (stable-baselines3 example)
 ```
 
@@ -42,7 +43,13 @@ tensorboard --logdir runs/
 
 Useful flags: `--reward-preset {relaxed,isaac_flat}`, `--device cuda`, `--no-self-collision --max-condim 3` (fast mode), `--use-sensors` (observations via the batched IMU / contact sensors), `--cpu` (MuJoCo C instead of the GPU engine). `MJMLX_GO2_INTEGRATOR=implicitfast` integrates PD actuators implicitly.
 
-Simplifications versus Isaac Lab: no height scanner (blind policy), per-env domain randomization only via `--domain-rand` (sampled once at start), no terrain curriculum, `cmd_vel` sampled directly in a norm range instead of heading-command mode.
+Terrain curriculum (`MjmlxGo2Env(terrain_curriculum=True, num_levels=4)` / `train_go2_ppo.py --terrain-curriculum`, default off): the Isaac Lab `TerrainImporter` + `terrain_levels_vel` equivalent. The MuJoCo model is shared by all envs, so `StairsCurriculumTerrain` lays `num_levels` ascending-stair lanes side by side along y (lane k: step height U(0.02 + 0.035k, +0.02) m, 6 steps, same step depths in every lane) and each env spawns on the entrance flat part of the lane of its own level (initially uniform in `0..num_levels//2`). When an episode ends, the level changes by the Isaac criterion: walked distance from the spawn point > half the lane length -> level +1; below `||cmd_xy|| x 20 s x 0.5` (and not moved up) -> level -1; a level beyond the maximum is re-drawn at random, the minimum is 0. The mean level is logged as `Curriculum/terrain_level`. Keep the total number of box geoms small: with 64 envs a step takes 8 ms with the default stairs (22 boxes), 9 ms with 4 lanes (32 boxes), 64 ms with 40 boxes and 240 ms with 60 boxes, so `num_levels` above 4 is slow. Heightfield contacts are not supported by the batched engine (a robot falls through), so lanes are boxes. Smoke-tested only (40 iterations x 256 envs, finite, levels update); no long training was run.
+
+Actuator models (`scripts/mjmlx_actuators.py`, numpy/torch): `IdealPDActuator`, `DCMotor` (linear torque-speed saturation: stall torque, no-load speed), `DelayedPDActuator` (randomised command delay) and `ActuatorNetMLP` (learned torque from a position-error/velocity history), equivalents of Isaac Lab's `ActuatorBase` family. `MjmlxGo2Env(actuator_model="ideal"|"dc"|"net", actuator_net=...)` / `train_go2_ppo.py --actuator-model {ideal,dc,net} [--actuator-net net.pt]`: the default `ideal` keeps the XML position actuators (identical results to before); `dc`/`net` turn the XML actuators into direct torque inputs and compute the torque from `qpos/qvel` on every physics step (so `decimation` separate `step(ctrl, 1)` calls, slower than `ideal`). `dc` uses kp 50 / kd 0.5 with Isaac's Go2 saturation 23.5 Nm and no-load speed 30 rad/s. No trained actuator net is shipped; pass your own torchscript module.
+
+Height scan (`MjmlxGo2Env(height_scan=True)` / `train_go2_ppo.py --height-scan`, default off): the Isaac Lab `Isaac-Velocity-Rough-Unitree-Go2-v0` height scanner. A 1.6 x 1.0 m grid at 0.1 m spacing (17 x 11 = 187 rays, yaw-aligned) is cast downward from 20 m above the base with `scripts/mjmlx_sensors.RayCaster` (only terrain geoms, `geomgroup` 0, are hit) and appended to the observation: `clip(base_z - hit_z - 0.5, -1, 1)` (rays that miss the terrain give -1), observation size 48 -> 235. The base pose is taken from `qpos` (not the stale `xpos` after a reset), so scans of reset envs are correct. Not added: the +-0.1 uniform sensor noise, like the other observations. Values are checked against an analytic terrain model in `tests/test_go2_height_scan.py` (`ctest -R go2_height_scan`). Smoke-tested only; no long training with the scan was run.
+
+Simplifications versus Isaac Lab: no height scanner by default (blind policy; `--height-scan` adds one), per-env domain randomization only via `--domain-rand` (sampled once at start), terrain curriculum only with `--terrain-curriculum` (default: fixed difficulty), `cmd_vel` sampled directly in a norm range instead of heading-command mode.
 
 Trained policy rollout (Go2, flat ground, `isaac_flat` preset, 500 iterations, commands forward/back/left/right at 0.5 m/s; the policy tracks back/left/right but stays still for forward, so this is a work in progress):
 
@@ -86,7 +93,7 @@ Considered and not used:
 
 **The curves track each other for the first ~150 iterations, then Isaac Lab's G1 learns to stay up (episodes reach ~970 of 1000 steps) while ours does not (~87 steps, i.e. it still falls after ~1.7 s). Isaac Lab's behaviour is therefore not reproduced yet.** The cause is not identified. What we know: with zero action (default pose, the PD gains above) the menagerie G1 tips over within ~1.5 s under both MuJoCo C and this engine, so it is not specific to the GPU engine; CPU/GPU agree in contact-free steps (2.5e-6 rad mean) and with foot contact when standing (~5e-5 rad), and are looser in random-action states with impacts (5.8e-4 rad mean, 2.3e-3 p95; Go2: 3.6e-5; not caused by solver iterations or condim). Candidate causes we have not tested: mass/inertia and foot-geometry differences between the menagerie model and Isaac's G1 USD (hands, 4-sphere feet), contact softness versus PhysX, missing effort limits, the 1-per-control-step contact sampling. Playback of the 300-iteration policy (`scripts/examples/g1/play_g1_cmd_vel.py`) shows it falling after ~1.5 s for all four commands.
 
-G1 physics is also currently **slow in this engine**: about 4-5K env-steps/s (nv=35: the solver spends ~50 ms per substep at 1024 envs and stops getting slower beyond about 8 Newton iterations; Go2 is ~100x faster per env), i.e. ~5 s per iteration here versus ~1 s for Isaac Lab at 1024 envs on an idle GPU, so the default 1500 x 4096 run would take many hours. Raising the shared-memory solver limit from nv<=32 to 40 was tried and did not help, so it was reverted. H1 is not done yet.
+G1 physics is also currently **slow in this engine**: about 4-5K env-steps/s (nv=35: the solver spends ~50 ms per substep at 1024 envs and stops getting slower beyond about 8 Newton iterations; Go2 is ~100x faster per env), i.e. ~5 s per iteration here versus ~1 s for Isaac Lab at 1024 envs on an idle GPU, so the default 1500 x 4096 run would take many hours. Raising the shared-memory solver limit from nv<=32 to 40 was tried and did not help, so it was reverted. H1 is in the next section.
 
 ### Forward-only task (`--forward-only`): the G1 walks
 
@@ -125,6 +132,21 @@ Weights were chosen with short runs (512 envs, 150 iterations each, resumed from
 | **v3: A weights, +400 it (final)** | 0.4 % (1/256, at 7 s) | 0.51 | -0.00 | **0.06** | 0.29 | **-2.6 deg (abs 4.0)** | 10.2 m / 0.74 m | **4.1 deg** |
 
 (Yaw rate in rad/s, speeds in m/s. Cross-track = lateral displacement from the start heading line at 20 s, mean absolute value.) The stronger weights (B) were worse after the same 150 iterations. The final policy walks in an essentially straight line (heading changes by about 4 deg in 20 s; the playback tiles show straight trails with a slight drift to one side, up to ~0.6 m at 9.5 m for vx 0.8). The mean signed yaw rate is 0.06 rad/s (target ~0.1); the mean absolute yaw rate (0.29) is the left-right sway of the gait, not a turn. Forward speed still saturates below the command (0.51 vs 0.60 m/s, 0.60 vs 0.80 at the highest command) and one of 256 envs fell. Videos (local, not committed): `runs/video/g1_forward_straight.mp4` (side view, checkerboard floor, 20 s) and `runs/video/g1_forward_straight_topdown.mp4` (top-down with the pelvis trail in red and a 1 m reference line).
+
+## Train H1 (PPO, rsl_rl; reproduces Isaac Lab `Isaac-Velocity-Flat-H1-v0`)
+
+```bash
+uv sync --group build --group go2 && just fetch-models        # menagerie unitree_h1 (19 DoF, outside git)
+PYTHONPATH=<torch-cu126 etc.> uv run python scripts/examples/h1/train_h1_ppo.py --device cuda --envs 4096 --max-iterations 1000 --logdir runs/h1_flat
+python tests/test_h1_env.py    # smoke test (skipped if the model is missing); ctest -R h1_env
+```
+
+`scripts/examples/h1/mjmlx_h1_env.py` follows `mjmlx_g1_env.py`. Reference: Isaac Lab v2.3.2 `config/h1/{rough,flat}_env_cfg.py`, `agents/rsl_rl_ppo_cfg.py` (`H1FlatPPORunnerCfg`) and `H1_CFG` in `isaaclab_assets/robots/unitree.py`.
+- Observation 69 = base lin/ang vel, projected gravity, command, joint pos/vel (19 each), last action, with Isaac's uniform observation noise. dt 0.005 x decimation 4, 20 s episodes, action = default + 0.5 x action, heading-mode command (vx 0..1, vy 0, wz -1..1, 2% standing, resampled every 10 s), reset to the default pose (hip_pitch -0.28, knee 0.79, ankle -0.52, shoulder_pitch 0.28, elbow 0.52) at x/y +-0.5 m and random yaw.
+- Rewards (each multiplied by the control step): termination -200, `track_lin_vel_xy_exp` 1.0 (yaw frame, std 0.5), `track_ang_vel_z_exp` 1.0 (world frame), ang_vel_xy -0.05, dof_acc -1.25e-7, action_rate -0.005, feet_air_time 1.0 (biped, threshold 0.6 s), feet_slide -0.25, flat_orientation -1.0, ankle `dof_pos_limits` -1.0 (soft limit factor 0.9), hip yaw/roll deviation -0.2, arm deviation -0.2, torso deviation -0.1. `lin_vel_z` is off and `dof_torques` has weight 0 (logged only), as in Isaac's H1 config. Termination on torso contact.
+- PD gains from `H1_CFG` (hip yaw/roll 150/5, hip pitch/knee/torso 200/5, ankle 20/4, arms 40/10) with `forcerange` = `effort_limit_sim` (300, ankle 100). PPO: actor/critic [128, 128, 128] ELU, lr 1e-3 adaptive, 24 steps/env.
+- Differences: the menagerie `h1.xml` replaces Isaac's USD (joint damping 1 / armature 0.1 stay as in the model); only the feet and torso geoms collide with the floor (like `H1_MINIMAL_CFG`); the pelvis start height is computed so the feet touch the floor; implicit-fast integration for the PD terms; torque and joint acceleration for the rewards come from the PD law and finite differences per control step.
+- Status: smoke only (30 iterations x 512 envs runs without NaN, reward finite). Convergence was **not** verified. With zero action the default pose falls within about 2 s (ankle kp 20, the same limitation as the G1 omnidirectional task).
 
 ### Per-env domain randomization
 

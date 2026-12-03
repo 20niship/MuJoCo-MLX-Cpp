@@ -259,6 +259,20 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_implicit_gpu tests/test_implicit_gpu.cpp)
+    target_link_libraries(test_implicit_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_implicit_gpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_elliptic_cone tests/test_elliptic_cone.cpp)
+    target_link_libraries(test_elliptic_cone PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_elliptic_cone PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_equality_gpu tests/test_equality_gpu.cpp)
     target_link_libraries(test_equality_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_equality_gpu PRIVATE
@@ -269,6 +283,34 @@ if(MJMLX_BUILD_TESTS)
     add_executable(test_cfrc_wrench_gpu tests/test_cfrc_wrench_gpu.cpp)
     target_link_libraries(test_cfrc_wrench_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_cfrc_wrench_gpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_mocap_keyframe tests/test_mocap_keyframe.cpp)
+    target_link_libraries(test_mocap_keyframe PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_mocap_keyframe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_contact_overflow tests/test_contact_overflow.cpp)
+    target_link_libraries(test_contact_overflow PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_contact_overflow PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_fluid_gpu tests/test_fluid_gpu.cpp)
+    target_link_libraries(test_fluid_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_fluid_gpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_inverse_gpu tests/test_inverse_gpu.cpp)
+    target_link_libraries(test_inverse_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_inverse_gpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
@@ -364,9 +406,37 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_actuator_muscle tests/test_actuator_muscle.cpp)
+    target_link_libraries(test_actuator_muscle PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_actuator_muscle PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_env_rand_ext tests/test_env_rand_ext.cpp)
+    target_link_libraries(test_env_rand_ext PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_env_rand_ext PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_env_rand_geom_size tests/test_env_rand_geom_size.cpp)
+    target_link_libraries(test_env_rand_geom_size PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_env_rand_geom_size PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_env_rand tests/test_env_rand.cpp)
     target_link_libraries(test_env_rand PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_env_rand PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_rk4_batched tests/test_rk4_batched.cpp)
+    target_link_libraries(test_rk4_batched PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_rk4_batched PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
@@ -449,6 +519,10 @@ if(MJMLX_BUILD_TESTS)
         add_test(NAME hfield_contact_${_shape} COMMAND test_hfield_contact ${_M}/hfield_${_shape}.xml)
         set_tests_properties(hfield_contact_${_shape} PROPERTIES LABELS "correctness")
     endforeach()
+
+    # env別ランダム化の拡張(damping/armature/stiffness/重力/接触solref,solimp/invweight近似)。dof系と重力はmjModelを同じ編集にしたMuJoCo Cと、接触系は同じ値をXMLに書いたGPUと比較
+    add_test(NAME env_rand_ext COMMAND test_env_rand_ext ${_M}/env_rand_ext.xml)
+    add_test(NAME env_rand_geom_size COMMAND test_env_rand_geom_size)
     add_test(NAME gpu_vs_cpu_humanoid COMMAND test_gpu_vs_cpu ${_M}/humanoid.xml 1e-4 1e-3 1.0)
     add_test(NAME gpu_vs_cpu_high_dof COMMAND test_gpu_vs_cpu ${_M}/high_dof_tree.xml 0.5 0.5 3.0)
     add_test(NAME gpu_vs_cpu_contact_stress COMMAND test_gpu_vs_cpu ${_M}/contact_stress.xml 1e-2 5e-2 0.5)
@@ -458,15 +532,46 @@ if(MJMLX_BUILD_TESTS)
 
     # ball関節のlimit(range[1]=最大角のcone制約)のGPUバッチ vs MuJoCo C。limit無効のCPUとも違うこと。
     add_test(NAME ball_limit COMMAND test_ball_limit ${_M}/ball_limit.xml)
+
+    # 接触数/拘束行の上限超過(issue #53): 貫入の深い接触を残す・超過カウンタ・警告。legacyは従来方式(MJMLX_OVERFLOW_PRIORITY=0)、warnはMJMLX_WARN_OVERFLOW=1。
+    add_test(NAME contact_overflow COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml)
+    add_test(NAME contact_overflow_legacy COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml legacy)
+    add_test(NAME contact_overflow_warn COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml warn)
+    set_tests_properties(contact_overflow contact_overflow_legacy contact_overflow_warn PROPERTIES LABELS "correctness")
     set_tests_properties(ball_limit PROPERTIES LABELS "correctness")
 
+    # 楕円錐(cone="elliptic")のGPUバッチソルバ vs MuJoCo C(楕円錐)。ピラミッド錐のCPUとは区別できる(--min-effect)こと、ピラミッド錐のGPU-CPU誤差(接触生成側の差)より悪化しないことも見る。
+    # slideの--tol-vが緩いのは、4脚の台が滑りながら起こす接触の微小振動で、位置が合っていても瞬間の角速度がずれるため。contact_stressは50球の山で既知の乖離が大きいので発散しないことと基準より悪化しないことだけを見る。
+    add_test(NAME elliptic_cone_slope_ball COMMAND test_elliptic_cone ${_M}/elliptic_slope_ball.xml --steps 400 --tol-q 3e-2 --tol-v 0.15 --min-effect 5e-3)
+    add_test(NAME elliptic_cone_slope_stick COMMAND test_elliptic_cone ${_M}/elliptic_slope_stick.xml --steps 400 --tol-q 1e-3 --tol-v 1e-3 --min-effect 3e-3 --static-max 2e-2)
+    add_test(NAME elliptic_cone_slope_slide COMMAND test_elliptic_cone ${_M}/elliptic_slope_slide.xml --steps 400 --tol-q 1e-2 --tol-v 1.0 --min-effect 0.05)
+    add_test(NAME elliptic_cone_drop_balls COMMAND test_elliptic_cone ${_M}/elliptic_drop_balls.xml --steps 400 --tol-q 5e-2 --tol-v 0.2)
+    add_test(NAME elliptic_cone_contact_stress COMMAND test_elliptic_cone ${_M}/contact_stress.xml --force-elliptic --steps 170 --tol-q 0.5 --tol-v 6 --rel 2.0)
+    # 非共有メモリ(solver_use_shared=false、CG+逐次直線探索)とCG(共有メモリ)の経路。
+    add_test(NAME elliptic_cone_slope_stick_global COMMAND test_elliptic_cone ${_M}/elliptic_slope_stick.xml --steps 400 --tol-q 1e-3 --tol-v 1e-3 --min-effect 3e-3 --static-max 2e-2)
+    add_test(NAME elliptic_cone_slope_slide_global COMMAND test_elliptic_cone ${_M}/elliptic_slope_slide.xml --steps 400 --tol-q 1e-2 --tol-v 1.0 --min-effect 0.05)
+    add_test(NAME elliptic_cone_slope_stick_cg COMMAND test_elliptic_cone ${_M}/elliptic_slope_stick.xml --steps 400 --tol-q 1e-3 --tol-v 1e-3 --min-effect 3e-3 --static-max 2e-2)
+    set_tests_properties(elliptic_cone_slope_stick_global elliptic_cone_slope_slide_global PROPERTIES ENVIRONMENT "MJMLX_SOLVER_SHARED=0")
+    set_tests_properties(elliptic_cone_slope_stick_cg PROPERTIES ENVIRONMENT "MJMLX_SOLVER_CG=1")
+    set_tests_properties(elliptic_cone_slope_ball elliptic_cone_slope_stick elliptic_cone_slope_slide elliptic_cone_drop_balls elliptic_cone_contact_stress
+                         elliptic_cone_slope_stick_global elliptic_cone_slope_slide_global elliptic_cone_slope_stick_cg PROPERTIES LABELS "correctness")
+
     # actuatorのactivation動力学(FILTER/FILTEREXACT/INTEGRATOR+actrange)のGPUバッチ vs MuJoCo C(mj_step)。
+    # RK4(mj_RungeKutta相当): 接触なし(hinge/slide, free/ball)と接触あり(球と床)をmj_step(RK4)と比較
+    add_test(NAME rk4_double_pendulum COMMAND test_rk4_batched ${_M}/rk4_double_pendulum.xml 100 2e-3 5)
+    add_test(NAME rk4_free_ball COMMAND test_rk4_batched ${_M}/rk4_free_ball.xml 200 1e-3 5)
+    add_test(NAME rk4_sphere_floor COMMAND test_rk4_batched ${_M}/rk4_sphere_floor.xml 200 1e-4 5 0)
+    set_tests_properties(rk4_double_pendulum rk4_free_ball rk4_sphere_floor PROPERTIES LABELS "correctness")
     add_test(NAME actuator_activation COMMAND test_actuator_activation ${_M}/actuator_activation.xml ${_M}/stiff_springs.xml)
     set_tests_properties(actuator_activation PROPERTIES LABELS "correctness")
 
     # actearly=trueのactuator(次のactをforceに使う)のGPUバッチ vs MuJoCo C(mj_step)。
     add_test(NAME actuator_actearly COMMAND test_actuator_actearly ${_M}/actuator_actearly.xml)
     set_tests_properties(actuator_actearly PROPERTIES LABELS "correctness")
+
+    # MUSCLE(gain/bias/dyntype)のGPUバッチ vs MuJoCo C(mj_step)。tendon駆動のarm26 + joint駆動 + tausmooth。
+    add_test(NAME actuator_muscle COMMAND test_actuator_muscle ${_M}/tendon_arm26_muscle.xml)
+    set_tests_properties(actuator_muscle PROPERTIES LABELS "correctness")
 
     # tendon(固定/空間)のGPUバッチ vs MuJoCo C。arm26はcylinder wrap+sidesite+2geom、sphereは球wrap+sidesite+spring、pulleyは滑車+limit+frictionloss+tendon駆動actuator。
     # MJCF <equality>(joint / tendon)のGPUソルバ vs MuJoCo C。
@@ -482,6 +587,36 @@ if(MJMLX_BUILD_TESTS)
     # cfrc_ext(摩擦力・ねじり/転がりトルク込み)のGPU vs MuJoCo C。--min-effect: 従来(法線力のみ)との差が十分あること。
     add_test(NAME cfrc_ext_wrench_gpu COMMAND test_cfrc_wrench_gpu ${_M}/cfrc_ext_friction.xml --min-effect 0.05)
     set_tests_properties(cfrc_ext_wrench_gpu PROPERTIES LABELS "correctness")
+
+    # implicitfastの陰的D(M - h*D): 関節PD / tendon駆動actuator(固定+空間) / tendon damper / gain2(ctrl依存)のGPUバッチ vs MuJoCo C(mj_step)。Euler CPUとも違うこと。
+    add_test(NAME implicit_joint_pd COMMAND test_implicit_gpu ${_M}/implicit_joint_pd.xml)
+    add_test(NAME implicit_tendon_actuator COMMAND test_implicit_gpu ${_M}/implicit_tendon_actuator.xml)
+    add_test(NAME implicit_tendon_damper COMMAND test_implicit_gpu ${_M}/implicit_tendon_damper.xml)
+    add_test(NAME implicit_gain2 COMMAND test_implicit_gpu ${_M}/implicit_gain2.xml)
+    set_tests_properties(implicit_joint_pd implicit_tendon_actuator implicit_tendon_damper implicit_gain2 PROPERTIES LABELS "correctness")
+
+    # mocap body(weld/connectのターゲットを毎step動かす)と keyframe リセット(env別のkey)のGPUバッチ vs MuJoCo C。
+    add_test(NAME mocap_keyframe COMMAND test_mocap_keyframe ${_M}/mocap_keyframe.xml --steps 400)
+    set_tests_properties(mocap_keyframe PROPERTIES LABELS "correctness")
+
+    # 流体力(density/viscosity/wind): inertia-boxモデルとellipsoidモデル(fluidshape/fluidcoef)。--min-effect: 流体無効のMuJoCo Cと十分違うこと。
+    add_test(NAME fluid_inertiabox_gpu COMMAND test_fluid_gpu ${_M}/fluid_inertiabox.xml --steps 300 --min-effect 0.05)
+    add_test(NAME fluid_ellipsoid_gpu COMMAND test_fluid_gpu ${_M}/fluid_ellipsoid.xml --steps 300 --min-effect 0.05)
+    set_tests_properties(fluid_inertiabox_gpu fluid_ellipsoid_gpu PROPERTIES LABELS "correctness")
+
+    # eq_activeの実行時切替(env別に別タイミング)をMuJoCo Cのd->eq_activeと比較。
+    add_test(NAME equality_toggle_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --toggle 1 --tol-v 0.5 --min-effect 0.05)
+    add_test(NAME equality_toggle_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --toggle 1 --tol-v 0.5 --min-effect 0.05)
+    add_test(NAME equality_toggle_joint_gpu COMMAND test_equality_gpu ${_M}/equality_joint.xml --steps 400 --toggle 1 --perturb 0.02 --ctrl 0.1 --tol-q 1e-3 --tol-v 1e-3 --min-effect 0.005)
+    add_test(NAME equality_toggle_tendon_gpu COMMAND test_equality_gpu ${_M}/equality_tendon.xml --steps 400 --toggle 1 --perturb 0.5 --ctrl 0.5 --tol-q 1e-3 --tol-v 1e-3 --min-effect 0.1)
+    add_test(NAME equality_toggle_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400 --toggle 1)
+    set_tests_properties(equality_toggle_connect_gpu equality_toggle_weld_gpu equality_toggle_joint_gpu equality_toggle_tendon_gpu equality_toggle_inactive_gpu PROPERTIES LABELS "correctness")
+
+    add_test(NAME inverse_gpu_tendon_arm26 COMMAND test_inverse_gpu ${_M}/tendon_arm26.xml --perturb 0.05)
+    add_test(NAME inverse_gpu_ball_after_arm COMMAND test_inverse_gpu ${_M}/ball_after_arm.xml --lift 0.5)
+    add_test(NAME inverse_gpu_humanoid COMMAND test_inverse_gpu ${_M}/humanoid.xml --lift 1.0 --perturb 0.05)
+    add_test(NAME inverse_gpu_high_dof COMMAND test_inverse_gpu ${_M}/high_dof_tree.xml --lift 1.0 --perturb 0.05)
+    set_tests_properties(inverse_gpu_tendon_arm26 inverse_gpu_ball_after_arm inverse_gpu_humanoid inverse_gpu_high_dof PROPERTIES LABELS "correctness")
     add_test(NAME gpu_vs_cpu_tendon_arm26 COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml --seconds 2 --ctrl sin --tol-joint 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_arm26_step COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml 1e-4 1e-4 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_sphere COMMAND test_gpu_vs_cpu ${_M}/tendon_sphere.xml 1e-4 1e-4 1e-2)
@@ -539,7 +674,16 @@ if(MJMLX_BUILD_TESTS)
     # MJCF <sensor>のGPU値 vs MuJoCo C(同一状態でmj_forward)。accelerometerは1step差分なので空中のp95のみ緩い閾値で比較する。
     add_test(NAME sensors_air COMMAND test_sensors ${_M}/sensors.xml 60 1e-4 2.0)
     add_test(NAME sensors_contact COMMAND test_sensors ${_M}/sensors_contact.xml 300 1e-4)
-    set_tests_properties(sensors_air sensors_contact PROPERTIES LABELS "correctness")
+    # touch/rangefinder/camprojection。接触力(touch)はsolverの収束に依存するのでsolver_iters=50で比べる(既定はNewton 3回で数%ずれる)
+    add_test(NAME sensors_extra_air COMMAND test_sensors ${_M}/sensors_extra.xml 40 1e-3 0 0.02 0.3 0 0.2 50 0.05)
+    add_test(NAME sensors_extra_contact COMMAND test_sensors ${_M}/sensors_extra.xml 40 1e-3 0 0.02 0.3 -0.195 0.2 50 0.05)
+    add_test(NAME sensors_force_air COMMAND test_sensors ${_M}/sensors_force.xml 40 1e-3 0 0.02 0.3 0.1 0.2 0 1e-3 1 5e-3)
+    add_test(NAME sensors_force_contact COMMAND test_sensors ${_M}/sensors_force.xml 60 1e-3 0 0.02 0.3 -0.43 0.2 50 1e-3 1 0.05)
+    set_tests_properties(sensors_force_air sensors_force_contact PROPERTIES LABELS "correctness")
+    set_tests_properties(sensors_air sensors_contact sensors_extra_air sensors_extra_contact PROPERTIES LABELS "correctness")
+
+    add_test(NAME sensors_ref COMMAND test_sensors ${_M}/sensors_ref.xml 60 1e-4)
+    set_tests_properties(sensors_ref sensors_air sensors_contact sensors_extra_air sensors_extra_contact PROPERTIES LABELS "correctness")
 
     # mesh付き実ロボットMJCFの軌道比較(関節角・body位置/姿勢のCPU-GPU差)。モデルは `just fetch-models` で benchmarks/models/external/ に取得(git管理外)。
     # 未取得なら登録しない。LABELS=modelsなのでCIの `just check-ci` には含まれず、`just check-models` で実行する。
@@ -636,8 +780,12 @@ if(MJMLX_BUILD_PYTHON)
     if(MJMLX_BUILD_TESTS)
         add_test(NAME camera_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_mujoco.py ${CMAKE_BINARY_DIR})
         set_tests_properties(camera_vs_mujoco PROPERTIES LABELS "mujoco_render")
+        add_test(NAME camera_light_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_light.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(camera_light_vs_mujoco PROPERTIES LABELS "mujoco_render")
         add_test(NAME camera_shadow_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_shadow.py ${CMAKE_BINARY_DIR})
         set_tests_properties(camera_shadow_vs_mujoco PROPERTIES LABELS "mujoco_render")
+        add_test(NAME camera_translucent_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_translucent.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(camera_translucent_vs_mujoco PROPERTIES LABELS "mujoco_render")
         # Vulkan->CUDA interopのテンソルがCPU読み出しとビット一致するか。torch+cudaやinteropが無ければskip(77)。
         # 自由関節ボールの二乗空気抵抗(set_free_drag)がMuJoCo(xfrc_applied)と一致するか。
         add_test(NAME free_drag COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_free_drag.py ${CMAKE_BINARY_DIR})
@@ -646,6 +794,27 @@ if(MJMLX_BUILD_PYTHON)
         # レイキャスト(sim.raycast)がmj_rayと一致するか。
         add_test(NAME raycast COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_raycast.py ${CMAKE_BINARY_DIR})
         set_tests_properties(raycast PROPERTIES LABELS "correctness")
+        # RayCaster(height scan/LiDAR, scripts/mjmlx_sensors.py)がmj_rayと一致するか
+        add_test(NAME ray_caster COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ray_caster.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(ray_caster PROPERTIES LABELS "correctness")
+
+        # アクチュエータモデル(scripts/mjmlx_actuators.py)の単体テストとGo2 envの actuator_model スモーク(Go2モデルが無ければskip)。
+        add_test(NAME actuator_models COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_actuator_models.py)
+        set_tests_properties(actuator_models PROPERTIES LABELS "correctness")
+        add_test(NAME go2_actuator_env COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_go2_actuator_env.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(go2_actuator_env PROPERTIES SKIP_RETURN_CODE 77 LABELS "correctness")
+
+        # H1の速度追従env(scripts/examples/h1)のスモーク。menagerieのunitree_h1が無ければskip。
+        add_test(NAME h1_env COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h1_env.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(h1_env PROPERTIES SKIP_RETURN_CODE 77 LABELS "correctness")
+
+        # Go2 envの地形カリキュラム(レベル更新ロジックとスモーク)。Go2モデルが無ければskip。
+        add_test(NAME go2_terrain_curriculum COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_go2_terrain_curriculum.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(go2_terrain_curriculum PROPERTIES SKIP_RETURN_CODE 77 LABELS "correctness")
+
+        # Go2 envの height_scan 観測が地形の解析値と一致するか(Go2モデルが無ければskip)。
+        add_test(NAME go2_height_scan COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_go2_height_scan.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(go2_height_scan PROPERTIES SKIP_RETURN_CODE 77 LABELS "correctness")
         add_test(NAME camera_cuda COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_cuda.py ${CMAKE_BINARY_DIR})
         set_tests_properties(camera_cuda PROPERTIES SKIP_RETURN_CODE 77 LABELS "camera")
     endif()

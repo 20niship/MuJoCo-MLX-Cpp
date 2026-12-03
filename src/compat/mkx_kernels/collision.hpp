@@ -2,10 +2,15 @@
 // Vendored from 20niship/mlx-cross-platform tests/mujoco/collision.hpp at commit 3202339e12231f3a68f9ee67e0b6085a33c52286.
 
 #include <cstdlib>
+#include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <mkx/ops/fast_kernel.hpp>
+
+#include "rand_flags.hpp"
+#include "collision_boxbox.hpp"
 
 // MuJoCo-MLX-Cpp make_collision_source逐語GLSL移植。元コードもplane-mesh/mesh-meshの2組み合わせしか実装しておらず他のgeom型ペアはhas_contact=falseのまま、本体は形状非依存の固定テンプレートなので次元(NG/NUM_PAIRS)だけホスト側展開にした。
 
@@ -29,7 +34,7 @@ inline std::string hfield_float_lit(float v) {
 inline std::string make_hfield_function(int t2, int max_con, const std::string& gjk_src) {
   std::ostringstream o;
   o << "#define HFT " << t2 << "\n"
-    << "int mjmlx_hf_T" << t2 << "(uint bid, uint NBATCH, int g1, int g2, float pair_margin, float pid, int ncon, int hid) {\n"
+    << "int mjmlx_hf_T" << t2 << "(uint bid, uint NBATCH, int g1, int g2, float pair_margin, float pid, int ncon, inout int ndet, int hid) {\n"
     << "  const int MAX_CON = " << max_con << ";\n"
     << "  uint con_off = bid * uint(MAX_CON) * 8u;\n"
     << R"GLSL(
@@ -81,12 +86,8 @@ inline std::string make_hfield_function(int t2, int max_con, const std::string& 
       vec3 cl = vec3(c_pos[0], c_pos[1], c_pos[2]), nl = vec3(c_norm[0], c_norm[1], c_norm[2]);
       vec3 cw = vec3(HR[0]*cl.x+HR[1]*cl.y+HR[2]*cl.z, HR[3]*cl.x+HR[4]*cl.y+HR[5]*cl.z, HR[6]*cl.x+HR[7]*cl.y+HR[8]*cl.z) + hp;
       vec3 nw = vec3(HR[0]*nl.x+HR[1]*nl.y+HR[2]*nl.z, HR[3]*nl.x+HR[4]*nl.y+HR[5]*nl.z, HR[6]*nl.x+HR[7]*nl.y+HR[8]*nl.z);
-      int idx = int(con_off) + ncon * 8;
-      contact_data[idx+0]=cw.x; contact_data[idx+1]=cw.y; contact_data[idx+2]=cw.z;
-      contact_data[idx+3]=nw.x; contact_data[idx+4]=nw.y; contact_data[idx+5]=nw.z;
-      contact_data[idx+6]=c_dist;
-      contact_data[idx+7]=pid;
-      ncon++; nloc++;
+      mjmlx_push_contact(ncon, ndet, int(con_off), MAX_CON, cw, nw, c_dist, int(pid));
+      nloc++;
     }
   }
   return ncon;
@@ -98,8 +99,32 @@ inline std::string make_hfield_function(int t2, int max_con, const std::string& 
 
 inline mkx::fast::Kernel<> make_collision_kernel(int ng, int npairs, int max_contacts_per_env = 128,
                                                 int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr,
-                                                const HfieldHost* hf = nullptr) {
+                                                const HfieldHost* hf = nullptr, int rand = 0) {
   const int contact_stride = 8;
+
+  // 接触バッファ(MAX_CON個)が満杯のとき、貫入が最も浅い(dist最大)既存接触より新規が深ければ入れ替える(既定on)。MJMLX_OVERFLOW_PRIORITY=0で従来(後から来た接触を捨てる)。
+  // 満杯にならない場合はどちらも同じ。入れ替えは満杯のときだけ走るので通常ケースの追加コストは検出数ndetのカウントのみ。
+  static const bool overflow_priority = !getenv("MJMLX_OVERFLOW_PRIORITY") || atoi(getenv("MJMLX_OVERFLOW_PRIORITY")) != 0;
+  std::string push_fn = R"GLSL(
+void mjmlx_push_contact(inout int ncon, inout int ndet, int con_off, int max_con, vec3 p, vec3 n, float d, int pair) {
+    ndet++;
+    int slot = ncon;
+    if (ncon >= max_con) {
+)GLSL";
+  push_fn += overflow_priority ? R"GLSL(
+        slot = -1; float wd = d;
+        for (int k = 0; k < max_con; k++) { float dk = contact_data[con_off + k*8 + 6]; if (dk > wd) { wd = dk; slot = k; } }
+        if (slot < 0) return;
+)GLSL" : "        return;\n";
+  push_fn += R"GLSL(
+    } else ncon++;
+    int idx = con_off + slot * 8;
+    contact_data[idx+0]=p.x; contact_data[idx+1]=p.y; contact_data[idx+2]=p.z;
+    contact_data[idx+3]=n.x; contact_data[idx+4]=n.y; contact_data[idx+5]=n.z;
+    contact_data[idx+6]=d;
+    contact_data[idx+7]=float(pair);
+}
+)GLSL";
 
   std::string header = R"GLSL(
 vec3 msl_cross(vec3 a, vec3 b) { return cross(a, b); }
@@ -317,7 +342,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
      << "uint gm_off = bid * NG * 9;\n"
      << "uint con_off = bid * MAX_CON * STRIDE;\n\n"
      // contact_dataの全消去はしない(1env 1024float × スレッド単位の散らばった書き込みが支配的だった)。solver/cfrcは contact_count 個しか読まない。
-     << "int ncon = 0;\n\n"
+     << "int ncon = 0, ndet = 0;\n\n"
      << "const int PAIR_STRIDE = 6;\n\n"
      // geomの位置は全ペアで繰り返し使うので、最初に1回だけ(独立なloadをまとめて発行して)ローカルへ読む
      << "vec3 GP[NG];\n"
@@ -337,9 +362,20 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
     if ((a == 0 && (b == 3 || b == 5 || b == 6)) || (b == 0 && (a == 3 || a == 5 || a == 6))) has_plane_multi = true;
   }
   if (has_plane_multi) ss << "#define MJMLX_HAS_PLANE_MULTI\n";
+  // box-box の多点接触(MuJoCo mjc_BoxBox相当)。
+  bool has_boxbox = pair_data_host == nullptr;
+  for (int p = 0; pair_data_host && p < npairs; p++)
+    if (int(pair_data_host[p * 6 + 2]) == 6 && int(pair_data_host[p * 6 + 3]) == 6) has_boxbox = true;
+  // capsule-box(MuJoCo mjc_CapsuleBox相当、最大2点)。関数はbox-boxのヘルパ(bb_*)を使う。
+  bool has_capsulebox = pair_data_host == nullptr;
+  for (int p = 0; pair_data_host && p < npairs; p++)
+    if (int(pair_data_host[p * 6 + 2]) == 3 && int(pair_data_host[p * 6 + 3]) == 6) has_capsulebox = true;
+  if (has_boxbox || has_capsulebox) { header += boxbox_glsl(); }
+  if (has_boxbox) ss << "#define MJMLX_HAS_BOXBOX\n";
+  if (has_capsulebox) { header += capsulebox_glsl(); ss << "#define MJMLX_HAS_CAPSULEBOX\n"; }
 
   ss << R"GLSLBODY(
-#define MJMLX_EMIT(P, N, D) if (ncon < MAX_CON) { int ei_ = int(con_off) + ncon * STRIDE; contact_data[ei_+0]=(P).x; contact_data[ei_+1]=(P).y; contact_data[ei_+2]=(P).z; contact_data[ei_+3]=(N).x; contact_data[ei_+4]=(N).y; contact_data[ei_+5]=(N).z; contact_data[ei_+6]=(D); contact_data[ei_+7]=float(p); ncon++; }
+#define MJMLX_EMIT(P, N, D) mjmlx_push_contact(ncon, ndet, int(con_off), MAX_CON, P, N, D, p);
 for (int p = 0; p < NUM_PAIRS; p++) {
     int pd = p * PAIR_STRIDE;
     PAIR_LOAD
@@ -388,18 +424,13 @@ for (int p = 0; p < NUM_PAIRS; p++) {
                     if (dist > 0.0) continue;
                     bool dup = false;
                     for (int q = 0; q < nk; q++) if (distance(x, known[q]) < 1e-9) dup = true;
-                    if (dup || nk >= 50 || ncon >= MAX_CON) continue;
+                    if (dup || nk >= 50) continue;
                     known[nk++] = x;
                     // 接触点・法線: A=B(中間面)を零等値面とする。法線はg1->g2向き
                     vec3 nl = -mjmlx_sdf_obj_grad(g2, g1, R21, p21, x, 2);
                     vec3 nw = W2 * msl_norm(nl);
                     vec3 cp = W2 * x + pos2 - nw * (dist * 0.5);
-                    int idx = int(con_off) + ncon * STRIDE;
-                    contact_data[idx+0]=cp.x; contact_data[idx+1]=cp.y; contact_data[idx+2]=cp.z;
-                    contact_data[idx+3]=nw.x; contact_data[idx+4]=nw.y; contact_data[idx+5]=nw.z;
-                    contact_data[idx+6]=dist;
-                    contact_data[idx+7]=float(p);
-                    ncon++;
+                    mjmlx_push_contact(ncon, ndet, int(con_off), MAX_CON, cp, nw, dist, p);
                 }
             }
         }
@@ -424,7 +455,7 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         vec3 normal = vec3(pR[2], pR[5], pR[8]);
         vec3 xpos_ = GP[xg];
         float xR[9]; for (int k=0;k<9;k++) xR[k] = geom_xmat[uint(xg*9+k)*NBATCH+bid];
-        vec3 xsize = vec3(geom_size_buf[xg*3], geom_size_buf[xg*3+1], geom_size_buf[xg*3+2]);
+        vec3 xsize = GSIZE(xg);
         int mesh_id = (xt == 7) ? int(geom_dataid_buf[xg]) : 0;
         int adr = (xt == 7) ? int(mesh_vertadr_buf[mesh_id]) : 0;
         int nverts = (xt == 7) ? int(mesh_vertnum_buf[mesh_id]) : 0;
@@ -475,7 +506,7 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         vec3 best_w = mjmlx_support(xt, xpos_, xR, xsize, adr, nverts, -normal);
         float best_d = msl_dot(best_w - ppos, normal);
         if (best_d < pair_margin) {
-            vec3 cp = best_w - normal * (0.5 * best_d);
+            vec3 cp = best_w - normal * (best_d * 0.5f);  // MuJoCoと同じく2つの面の中点(plane面上の点にすると摩擦行のモーメントアームがずれ、接触力の配分がCPUとずれる)
             c_pos[0]=cp.x; c_pos[1]=cp.y; c_pos[2]=cp.z;
             c_norm[0]=normal.x; c_norm[1]=normal.y; c_norm[2]=normal.z;
             c_dist = best_d;
@@ -487,8 +518,8 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         vec3 pos2 = GP[g2];
         float R1[9]; for (int k=0;k<9;k++) R1[k] = geom_xmat[uint(g1*9+k)*NBATCH+bid];
         float R2[9]; for (int k=0;k<9;k++) R2[k] = geom_xmat[uint(g2*9+k)*NBATCH+bid];
-        vec3 size1 = vec3(geom_size_buf[g1*3], geom_size_buf[g1*3+1], geom_size_buf[g1*3+2]);
-        vec3 size2 = vec3(geom_size_buf[g2*3], geom_size_buf[g2*3+1], geom_size_buf[g2*3+2]);
+        vec3 size1 = GSIZE(g1);
+        vec3 size2 = GSIZE(g2);
         int mid1 = (t1 == 7) ? int(geom_dataid_buf[g1]) : 0;
         int mid2 = (t2 == 7) ? int(geom_dataid_buf[g2]) : 0;
         int adr1 = (t1 == 7) ? int(mesh_vertadr_buf[mid1]) : 0;
@@ -543,6 +574,20 @@ for (int p = 0; p < NUM_PAIRS; p++) {
                     MJMLX_EMIT(cp, nn, sd);
                 }
             }
+        } else
+#endif
+#ifdef MJMLX_HAS_CAPSULEBOX
+        if (t1 == 3 && t2 == 6) {
+            vec3 cp2[2]; vec3 cn2[2]; float cd2[2];
+            int nb = mjmlx_capsulebox(pos1, R1, size1, pos2, R2, size2, pair_margin, cp2, cn2, cd2);
+            for (int bk = 0; bk < nb; bk++) MJMLX_EMIT(cp2[bk], cn2[bk], cd2[bk]);
+        } else
+#endif
+#ifdef MJMLX_HAS_BOXBOX
+        if (t1 == 6 && t2 == 6) {
+            vec3 bn; vec3 bp[MJMLX_BB_MAXP]; float bd[MJMLX_BB_MAXP];
+            int nb = mjmlx_boxbox(pos1, R1, size1, pos2, R2, size2, pair_margin, bn, bp, bd);
+            for (int bk = 0; bk < nb; bk++) MJMLX_EMIT(bp[bk], bn, bd[bk]);
         } else
 #endif
         if (sphere_box) {
@@ -700,10 +745,12 @@ for (int p = 0; p < NUM_PAIRS; p++) {
 }
 
 contact_count[bid] = float(ncon);
+contact_overflow[bid] = float(ndet - ncon);
 )GLSLBODY";
 
   // ペア表(geom id・型・margin・半径和)はモデル定数なのでシェーダのconst配列に焼き込み、ペアごとのグローバル読み込みをなくす。
   std::string body = ss.str();
+  header += push_fn;
   std::string pair_load = "int g1 = int(pair_data[pd+0]), g2 = int(pair_data[pd+1]);\n    int t1 = int(pair_data[pd+2]), t2 = int(pair_data[pd+3]);\n    float pair_margin = pair_data[pd+4];\n    float rbound_sum = pair_data[pd+5];";
   const int gen_n = std::max(nloop, 1);  // GLSLに長さ0の配列は作れない
   if(pair_data_host && (hf || !getenv("MJMLX_COLL_GENERIC"))) {
@@ -716,8 +763,17 @@ contact_count[bid] = float(ncon);
     header += pc.str();
     pair_load = "int g1 = PD_G1[p], g2 = PD_G2[p];\n    int t1 = PD_T1[p], t2 = PD_T2[p];\n    float pair_margin = PD_M[p];\n    float rbound_sum = PD_R[p];";
   }
+  // DR_GEOM_SIZE: sizeをenv別SoA(gsize_env[(g*3+k)*NBATCH+bid])から読み、bounding radius和をnominalとの差で補正する。無効ならgeom_size_bufのまま(追加コスト0)。
+  std::string gsize_def = "#define GSIZE(G) vec3(geom_size_buf[(G)*3], geom_size_buf[(G)*3+1], geom_size_buf[(G)*3+2])\n";
+  if(rand & DR_GEOM_SIZE) {
+    gsize_def = "#define GSIZE(G) vec3(gsize_env[uint((G)*3)*NBATCH+bid], gsize_env[uint((G)*3+1)*NBATCH+bid], gsize_env[uint((G)*3+2)*NBATCH+bid])\n"
+                "#define GSIZE_NOM(G) vec3(geom_size_buf[(G)*3], geom_size_buf[(G)*3+1], geom_size_buf[(G)*3+2])\n";
+    header += "float mjmlx_rb(int t, vec3 s) { return t == 2 ? s.x : (t == 3 ? length(s.xy) : (t == 6 ? length(s) : 0.0)); }\n";
+    pair_load += "\n    rbound_sum += mjmlx_rb(t1, GSIZE(g1)) - mjmlx_rb(t1, GSIZE_NOM(g1)) + mjmlx_rb(t2, GSIZE(g2)) - mjmlx_rb(t2, GSIZE_NOM(g2));";
+  }
   { size_t q = body.find("PAIR_LOAD"); if(q != std::string::npos) body.replace(q, 9, pair_load); }
 
+  body = gsize_def + body;
   // GJK断片(マーカ間)を取り出し、マーカ行は(hfieldの有無によらず)本体から除く。
   const std::string kB = "        //GJK_BEGIN\n", kE = "        //GJK_END\n", kX = "            //GJK_EXTRA\n";
   size_t gb = body.find(kB), ge = body.find(kE);
@@ -745,7 +801,6 @@ vec3 mjmlx_hf_prism_support(vec3 PV[6], vec3 d) {
     // 非重なり側の法線はhfield->geom向き、貫入側の接触点はgeom側の最深点と面の中点(球の真下に置く)にする。さらに貫入方向の候補に三角柱の面法線(上面・底面・側面)を足す。
     std::string g = gjk;
     auto rep = [&](const std::string& a, const std::string& b) { size_t q = g.find(a); g.replace(q, a.size(), b); };
-    rep("vec3 n=msl_norm(wa-wb);", "vec3 n=msl_norm(wb-wa);");
     rep("vec3 cp=(bpa+bpb)*0.5f;", "vec3 cp=bpb+bn*(pen*0.5f);");
     rep("            //GJK_EXTRA\n", R"GLSL(
             {
@@ -770,11 +825,12 @@ vec3 mjmlx_hf_prism_support(vec3 PV[6], vec3 d) {
     // ペアごとの呼び出し(型・番号・margin・hfield idはリテラル)。メインループの後ろに足す。
     std::ostringstream call;
     for(const auto& hp : hf->pairs)
-      call << "ncon = mjmlx_hf_T" << hp.t2 << "(bid, NBATCH, " << hp.g1 << ", " << hp.g2 << ", " << hfield_float_lit(hp.margin) << ", " << hfield_float_lit((float)hp.pair_id) << ", ncon, " << hp.hid << ");\n";
+      call << "ncon = mjmlx_hf_T" << hp.t2 << "(bid, NBATCH, " << hp.g1 << ", " << hp.g2 << ", " << hfield_float_lit(hp.margin) << ", " << hfield_float_lit((float)hp.pair_id) << ", ncon, ndet, " << hp.hid << ");\n";
     size_t q = body.find("contact_count[bid] = float(ncon);");
     body.insert(q, call.str());
   }
-  return mkx::fast::compute_kernel("mjmlx_collision", inputs, {"contact_data", "contact_count"}, body, header);
+  if(rand & DR_GEOM_SIZE) inputs.push_back("gsize_env");
+  return mkx::fast::compute_kernel("mjmlx_collision", inputs, {"contact_data", "contact_count", "contact_overflow"}, body, header);
 }
 
 } // namespace mjmlx::mkx_kernels
