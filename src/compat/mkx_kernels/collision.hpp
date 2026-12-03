@@ -2,6 +2,7 @@
 // Vendored from 20niship/mlx-cross-platform tests/mujoco/collision.hpp at commit 3202339e12231f3a68f9ee67e0b6085a33c52286.
 
 #include <cstdlib>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -745,7 +746,7 @@ vec3 mjmlx_hf_prism_support(vec3 PV[6], vec3 d) {
     // 非重なり側の法線はhfield->geom向き、貫入側の接触点はgeom側の最深点と面の中点(球の真下に置く)にする。さらに貫入方向の候補に三角柱の面法線(上面・底面・側面)を足す。
     std::string g = gjk;
     auto rep = [&](const std::string& a, const std::string& b) { size_t q = g.find(a); g.replace(q, a.size(), b); };
-    rep("vec3 n=msl_norm(wa-wb);", "vec3 n=msl_norm(wb-wa);");
+    // 分離側のGJK法線は#78でwb-wa(1->2規約)に直済みなので、ここでの反転は不要。
     rep("vec3 cp=(bpa+bpb)*0.5f;", "vec3 cp=bpb+bn*(pen*0.5f);");
     rep("            //GJK_EXTRA\n", R"GLSL(
             {
