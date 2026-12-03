@@ -150,6 +150,7 @@ const char* kCommon = R"(
 layout(push_constant) uniform PC {
   uint B; uint ncam; uint nvis; uint tiles_x; uint tiles_y; uint nlights; uint nbody; uint H;
   float aspect; float znear; float zfar; float lodk;
+  uint ngeom; uint ntend; uint nslot; uint ntr;
 } pc;
 )";
 
@@ -233,6 +234,61 @@ void main() {
 }
 )";
 
+// 半透明geom: (env,cam)毎にカメラ奥行き(中心のw)で遠い順にソートし、indirectコマンドを rank*nEC+ec の位置へ書く(同タイルの描画順=遠→近)。
+// 半透明は不透明のあと(vis番号 nvis..nvis+ntr-1)。permは並べ替えたvis(相対)。コマンドはcmdsの不透明ぶん(nvis*nEC)の後ろ。
+const char* kSortT = R"(
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer GX { float geom_xpos[]; };
+layout(std430, binding = 1) readonly buffer GM { float geom_xmat[]; };
+layout(std430, binding = 2) readonly buffer CP { vec4 cam[]; };
+struct G { vec4 rgba; vec4 ms; uvec4 ids; vec4 tx; };
+layout(std430, binding = 3) readonly buffer GT { G gt[]; };
+struct Lod { vec4 sphere; uvec4 lod[4]; };
+layout(std430, binding = 9) readonly buffer LD { Lod lods[]; };
+layout(std430, binding = 10) writeonly buffer IC { uint cmds[]; };
+layout(std430, binding = 18) buffer PM { uint perm[]; };
+)" "$COMMON" R"(
+void main() {
+  uint ec = gl_GlobalInvocationID.x;
+  uint nEC = pc.B * pc.ncam;
+  if (ec >= nEC) return;
+  uint e = ec / pc.ncam;
+  uint nt = pc.ntr;
+  uint base = ec * nt, kbase = nEC * nt + ec * nt;
+  for (uint r = 0u; r < nt; r++) {
+    uint g = gt[pc.nvis + r].ids.x;
+    vec3 gp = vec3(geom_xpos[(g * 3u + 0u) * pc.B + e], geom_xpos[(g * 3u + 1u) * pc.B + e], geom_xpos[(g * 3u + 2u) * pc.B + e]);
+    float w = -dot(cam[ec * 4u + 3u].xyz, gp - cam[ec * 4u].xyz);
+    // 遠い順(wの降順)の挿入ソート。
+    uint j = r;
+    while (j > 0u && uintBitsToFloat(perm[kbase + j - 1u]) < w) { perm[kbase + j] = perm[kbase + j - 1u]; perm[base + j] = perm[base + j - 1u]; j--; }
+    perm[kbase + j] = floatBitsToUint(w); perm[base + j] = r;
+  }
+  for (uint r = 0u; r < nt; r++) {
+    uint vis = pc.nvis + perm[base + r];
+    uint g = gt[vis].ids.x;
+    vec3 gp = vec3(geom_xpos[(g * 3u + 0u) * pc.B + e], geom_xpos[(g * 3u + 1u) * pc.B + e], geom_xpos[(g * 3u + 2u) * pc.B + e]);
+    mat3 R;
+    for (uint i = 0u; i < 3u; i++) for (uint j2 = 0u; j2 < 3u; j2++) R[j2][i] = geom_xmat[(g * 9u + 3u * i + j2) * pc.B + e];
+    Lod L = lods[vis];
+    float rad = L.sphere.w;
+    vec3 d = gp + R * L.sphere.xyz - cam[ec * 4u].xyz;
+    vec3 v = vec3(dot(cam[ec * 4u + 1u].xyz, d), dot(cam[ec * 4u + 2u].xyz, d), dot(cam[ec * 4u + 3u].xyz, d));
+    float w = -v.z, f = cam[ec * 4u].w, fx = f / pc.aspect;
+    bool vis_ok = (w + rad > pc.znear) && (w - rad < pc.zfar)
+        && ((abs(v.x) * fx - w) * inversesqrt(fx * fx + 1.0) <= rad) && ((abs(v.y) * f - w) * inversesqrt(f * f + 1.0) <= rad);
+    float pr = rad * f / max(w, 1e-3) * 0.5 * float(pc.H);
+    float area = 3.14159 * pr * pr * pc.lodk;
+    uint l = 0u;
+    if (pc.lodk > 0.0) { for (l = 0u; l < 3u; l++) if (float(L.lod[l].y / 3u) <= area) break; }
+    uint k = r * nEC + ec;
+    uint b = (pc.nvis * nEC + k) * 5u;
+    cmds[b] = L.lod[l].y; cmds[b + 1u] = vis_ok ? 1u : 0u; cmds[b + 2u] = L.lod[l].x; cmds[b + 3u] = L.lod[l].z; cmds[b + 4u] = pc.nvis * nEC + k;
+  }
+}
+)";
+
 // 1ドローで複数タイルを描くため、タイル境界はviewportでなくgl_ClipDistanceでクリップする。
 const char* kVert = R"(
 #version 450
@@ -244,6 +300,9 @@ layout(std430, binding = 1) readonly buffer GM { float geom_xmat[]; };
 layout(std430, binding = 2) readonly buffer CP { vec4 cam[]; };
 struct G { vec4 rgba; vec4 ms; uvec4 ids; vec4 tx; };
 layout(std430, binding = 3) readonly buffer GT { G gt[]; };
+#ifdef TRANS
+layout(std430, binding = 18) readonly buffer PM { uint perm[]; };
+#endif
 )" "$COMMON" R"(
 layout(location = 0) out vec3 v_world;
 layout(location = 1) out vec3 v_nrm;
@@ -254,7 +313,14 @@ layout(location = 5) out vec2 v_uv;
 out float gl_ClipDistance[4];
 void main() {
   uint idx = uint(gl_InstanceIndex);
+#ifdef TRANS
+  uint nEC = pc.B * pc.ncam;
+  uint t = idx - pc.nvis * nEC;
+  uint ec = t % nEC;
+  uint vis = pc.nvis + perm[ec * pc.ntr + t / nEC];
+#else
   uint vis = idx % pc.nvis, ec = idx / pc.nvis;
+#endif
   uint e = ec / pc.ncam;
   uint g = gt[vis].ids.x;
   vec3 gp = vec3(geom_xpos[(g * 3u + 0u) * pc.B + e], geom_xpos[(g * 3u + 1u) * pc.B + e], geom_xpos[(g * 3u + 2u) * pc.B + e]);
@@ -323,7 +389,11 @@ void main() {
     float sp = nd > 0.0 ? pow(max(dot(N, normalize(Ld + V)), 0.0), shin) : 0.0;
     col += l.ambient.xyz * base + l.diffuse.xyz * nd * base + l.specular.xyz * sp * g.ms.x;
   }
+#ifdef TRANS
+  o_color = vec4(clamp(col, 0.0, 1.0), g.rgba.w);
+#else
   o_color = vec4(clamp(col, 0.0, 1.0), 1.0);
+#endif
   o_depth = v_depth;
 }
 )";
@@ -332,9 +402,17 @@ const char* kCommonT = R"(
 layout(push_constant) uniform PC {
   uint B; uint ncam; uint nvis; uint tiles_x; uint tiles_y; uint nlights; uint nbody; uint H;
   float aspect; float znear; float zfar; float lodk;
-  uint ngeom; uint ntend; uint nslot;
+  uint ngeom; uint ntend; uint nslot; uint ntr;
 } pc;
 )";
+
+// モデル由来の定数(半透明geomの有無など)はシェーダ生成時の#defineで切り替える(GLSL内でifにしない)。
+std::string with_defs(const std::string& src, const std::string& defs) {
+    if (defs.empty()) return src;
+    const std::string v = "#version 450\n";
+    size_t p = src.find(v);
+    return src.substr(0, p + v.size()) + defs + src.substr(p + v.size());
+}
 
 std::string with_common(const std::string& src, bool tendon = false) {
     std::string s = src;
@@ -708,7 +786,7 @@ struct GpuBuf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HAND
 struct GeomRec { float rgba[4]; float ms[4]; uint32_t ids[4]; float tx[4]; };
 struct LightRec { float pos[4], dir[4], diffuse[4], ambient[4], specular[4]; };
 struct CamConst { float a[4], b[4], rl[3][4], rw[3][4]; int32_t ids[4]; };
-struct PushC { uint32_t B, ncam, nvis, tiles_x, tiles_y, nlights, nbody, H; float aspect, znear, zfar, lodk; uint32_t ngeom, ntend, nslot; };
+struct PushC { uint32_t B, ncam, nvis, tiles_x, tiles_y, nlights, nbody, H; float aspect, znear, zfar, lodk; uint32_t ngeom, ntend, nslot, ntr; };
 struct WrapRec { int32_t a[4]; float b[4]; int32_t c[4]; float d[4]; };
 struct TendRec { int32_t a[4]; float col[4]; };
 struct LodRec { float sphere[4]; uint32_t lod[4][4]; };
@@ -727,6 +805,11 @@ struct MjmlxCameraRenderer {
     std::vector<float> clear_rgb = {0.2f, 0.3f, 0.4f};
 
     GpuBuf vbo, ibo, indirect, gtab, lights, camc, campose, texbuf, lodbuf;
+    // 半透明geom(alpha<1, 実geomのみ): 不透明の後ろのvis番号。(env,cam)毎のソート順permと専用パイプライン。
+    GpuBuf permt;
+    uint32_t ntr = 0;
+    VkPipeline gfx_t = VK_NULL_HANDLE, gfx_tb = VK_NULL_HANDLE, sortt = VK_NULL_HANDLE;
+    VkShaderModule m_vert_t = VK_NULL_HANDLE, m_frag_t = VK_NULL_HANDLE, m_sortt = VK_NULL_HANDLE;
     // tendon描画(空間tendonがあるモデルのみ): 線分ごとの円柱の姿勢(仮想geom)と、経路の表。
     GpuBuf tpos, tmat, wtab, ttab;
     uint32_t ntend = 0, nslot = 0;
@@ -875,7 +958,7 @@ struct MjmlxCameraRenderer {
         vkDeviceWaitIdle(h.device);
         if (qpool) vkDestroyQueryPool(h.device, qpool, nullptr);
         if (h.command_pool) vkDestroyCommandPool(h.device, h.command_pool, nullptr);
-        for (auto* b : {&vbo, &ibo, &indirect, &gtab, &lights, &camc, &campose, &texbuf, &lodbuf, &tpos, &tmat, &wtab, &ttab, &rb_color, &rb_depth, &xb_color, &xb_depth}) destroy(*b);
+        for (auto* b : {&vbo, &ibo, &indirect, &gtab, &lights, &camc, &campose, &texbuf, &lodbuf, &permt, &tpos, &tmat, &wtab, &ttab, &rb_color, &rb_depth, &xb_color, &xb_depth}) destroy(*b);
         if (dpool) vkDestroyDescriptorPool(h.device, dpool, nullptr);
         if (pk_pool) vkDestroyDescriptorPool(h.device, pk_pool, nullptr);
         if (pk_pipe) vkDestroyPipeline(h.device, pk_pipe, nullptr);
@@ -886,9 +969,12 @@ struct MjmlxCameraRenderer {
         if (comp) vkDestroyPipeline(h.device, comp, nullptr);
         if (cull) vkDestroyPipeline(h.device, cull, nullptr);
         if (tend) vkDestroyPipeline(h.device, tend, nullptr);
+        if (gfx_t) vkDestroyPipeline(h.device, gfx_t, nullptr);
+        if (gfx_tb) vkDestroyPipeline(h.device, gfx_tb, nullptr);
+        if (sortt) vkDestroyPipeline(h.device, sortt, nullptr);
         if (pipe_layout) vkDestroyPipelineLayout(h.device, pipe_layout, nullptr);
         if (set_layout) vkDestroyDescriptorSetLayout(h.device, set_layout, nullptr);
-        for (auto sm : {m_vert, m_frag, m_comp, m_cull, m_tend}) if (sm) vkDestroyShaderModule(h.device, sm, nullptr);
+        for (auto sm : {m_vert, m_frag, m_comp, m_cull, m_tend, m_vert_t, m_frag_t, m_sortt}) if (sm) vkDestroyShaderModule(h.device, sm, nullptr);
         if (fb) vkDestroyFramebuffer(h.device, fb, nullptr);
         if (render_pass) vkDestroyRenderPass(h.device, render_pass, nullptr);
         for (auto v : {view_color, view_depth, view_zbuf}) if (v) vkDestroyImageView(h.device, v, nullptr);
@@ -1058,8 +1144,21 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
         };
         for (uint32_t q = 0; q < nslot; q++) { ranges.push_back(rc); grecs.push_back(tend_rec((int)q, slot_tendon[q])); }
     }
-    nvis = (uint32_t)ranges.size();
-    (void)nvis_geom;
+    // 半透明(alpha<1)の実geomを末尾へ移す(相対順は保つ)。tendonは不透明扱い。以降 nvis は不透明+tendonの数、半透明は nvis..nvis+ntr-1。
+    {
+        std::vector<uint32_t> order;
+        std::vector<uint32_t> trans;
+        for (uint32_t v = 0; v < (uint32_t)ranges.size(); v++) (v < nvis_geom && grecs[v].rgba[3] < 1.0f ? trans : order).push_back(v);
+        if (!trans.empty()) {
+            order.insert(order.end(), trans.begin(), trans.end());
+            std::vector<LodSet> r2; std::vector<GeomRec> g2;
+            for (uint32_t v : order) { r2.push_back(ranges[v]); g2.push_back(grecs[v]); }
+            ranges.swap(r2); grecs.swap(g2);
+        }
+        ntr = (uint32_t)trans.size();
+    }
+    const uint32_t nvis_all = (uint32_t)ranges.size();
+    nvis = nvis_all - ntr;
     if (std::getenv("MJMLX_CAM_PROF")) {
         uint64_t tri = 0;
         for (auto& rg : ranges) tri += rg.lod[0].count / 3;
@@ -1070,8 +1169,8 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     // 全(env,cam)x可視geomのindirectコマンド。instance indexで(env,cam,geom)を引く。
     ntiles = (uint32_t)B * ncam;
     draw_count = ntiles * nvis;
-    std::vector<LodRec> lods(nvis);
-    for (uint32_t v = 0; v < nvis; v++) {
+    std::vector<LodRec> lods(nvis_all);
+    for (uint32_t v = 0; v < nvis_all; v++) {
         for (int k = 0; k < 4; k++) lods[v].sphere[k] = ranges[v].sphere[k];
         for (int l = 0; l < 4; l++) {
             lods[v].lod[l][0] = ranges[v].lod[l].first; lods[v].lod[l][1] = ranges[v].lod[l].count; lods[v].lod[l][2] = (uint32_t)ranges[v].lod[l].voff;
@@ -1086,7 +1185,7 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     vkGetPhysicalDeviceProperties(h.physical, &props);
     if (img_w > props.limits.maxImageDimension2D || img_h > props.limits.maxImageDimension2D || img_w > props.limits.maxFramebufferWidth || img_h > props.limits.maxFramebufferHeight)
         throw std::runtime_error("mjmlx_camera: tiled image " + std::to_string(img_w) + "x" + std::to_string(img_h) + " exceeds device limit; reduce num_envs*cameras or resolution");
-    if (draw_count > props.limits.maxDrawIndirectCount) throw std::runtime_error("mjmlx_camera: draw count exceeds maxDrawIndirectCount");
+    if (draw_count > props.limits.maxDrawIndirectCount || ntr * ntiles > props.limits.maxDrawIndirectCount) throw std::runtime_error("mjmlx_camera: draw count exceeds maxDrawIndirectCount");
 
     // 光源: 静的(qpos0時点)。headlightはカメラ向きの指向性光源として先頭に入れる。
     std::vector<LightRec> lrecs;
@@ -1138,12 +1237,13 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
 
     vbo = make_device_buf(vtx.data(), vtx.size() * sizeof(Vtx), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     ibo = make_device_buf(idx.data(), idx.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-    indirect = make_buf((size_t)draw_count * sizeof(VkDrawIndexedIndirectCommand), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    indirect = make_buf((size_t)(draw_count + ntr * ntiles) * sizeof(VkDrawIndexedIndirectCommand), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     lodbuf = make_device_buf(lods.data(), lods.size() * sizeof(LodRec), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     if (texels.empty()) texels.push_back(0);
     texbuf = make_device_buf(texels.data(), texels.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     gtab = make_device_buf(grecs.data(), grecs.size() * sizeof(GeomRec), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     lights = make_device_buf(lrecs.data(), lrecs.size() * sizeof(LightRec), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    permt = make_buf((size_t)std::max<uint32_t>(ntr * ntiles * 2, 1) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     camc = make_device_buf(ccs.data(), ccs.size() * sizeof(CamConst), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     campose = make_buf((size_t)ntiles * 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     // tendon用(無いモデルでも束縛は必要なのでダミーを置く)。
@@ -1202,16 +1302,16 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     vk_check(vkCreateFramebuffer(h.device, &fbi, nullptr, &fb), "vkCreateFramebuffer");
 
     // ディスクリプタ: 0 geom_xpos, 1 geom_xmat, 2 campose, 3 geom表, 4 光源, 5 body_xpos, 6 body_xmat, 7 カメラ定数。
-    VkDescriptorSetLayoutBinding lb[15];
-    for (uint32_t i = 0; i < 15; i++) lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutBinding lb[19];
+    for (uint32_t i = 0; i < 19; i++) lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sli.bindingCount = 15; sli.pBindings = lb;
+    sli.bindingCount = 19; sli.pBindings = lb;
     vk_check(vkCreateDescriptorSetLayout(h.device, &sli, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
     VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushC)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1; pli.pSetLayouts = &set_layout; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pr;
     vk_check(vkCreatePipelineLayout(h.device, &pli, nullptr, &pipe_layout), "vkCreatePipelineLayout");
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 15};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 19};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
     vk_check(vkCreateDescriptorPool(h.device, &dpi, nullptr, &dpool), "vkCreateDescriptorPool");
@@ -1223,14 +1323,15 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     VkDescriptorBufferInfo bt{texbuf.buf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo bl{lodbuf.buf, 0, VK_WHOLE_SIZE}, bic{indirect.buf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo btp{tpos.buf, 0, VK_WHOLE_SIZE}, btm{tmat.buf, 0, VK_WHOLE_SIZE}, bwt{wtab.buf, 0, VK_WHOLE_SIZE}, btt{ttab.buf, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w[11]{};
-    uint32_t bind[11] = {2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14};
-    const VkDescriptorBufferInfo* infos[11] = {&bi[0], &bi[1], &bi[2], &bc, &bt, &bl, &bic, &btp, &btm, &bwt, &btt};
-    for (int i = 0; i < 11; i++) {
+    VkDescriptorBufferInfo bpm{permt.buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w[12]{};
+    uint32_t bind[12] = {2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 18};
+    const VkDescriptorBufferInfo* infos[12] = {&bi[0], &bi[1], &bi[2], &bc, &bt, &bl, &bic, &btp, &btm, &bwt, &btt, &bpm};
+    for (int i = 0; i < 12; i++) {
         w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[i].dstSet = dset; w[i].dstBinding = bind[i]; w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = infos[i];
     }
-    vkUpdateDescriptorSets(h.device, 11, w, 0, nullptr);
+    vkUpdateDescriptorSets(h.device, 12, w, 0, nullptr);
 
     // パイプライン。
     const bool has_tend = nslot > 0;
@@ -1249,6 +1350,13 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     }
     m_vert = make_module(compile_glsl(with_common(has_tend ? tendon_variant(kVert, false) : std::string(kVert), has_tend), "vert"));
     m_frag = make_module(compile_glsl(with_common(kFrag), "frag"));
+    if (ntr > 0) {
+        m_sortt = make_module(compile_glsl(with_common(kSortT, true), "comp"));
+        VkComputePipelineCreateInfo cps{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cps.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m_sortt, "main", nullptr};
+        cps.layout = pipe_layout;
+        vk_check(vkCreateComputePipelines(h.device, VK_NULL_HANDLE, 1, &cps, nullptr, &sortt), "vkCreateComputePipelines(sort)");
+    }
     VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m_comp, "main", nullptr};
     cpi.layout = pipe_layout;
@@ -1283,6 +1391,37 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     gpi.pRasterizationState = &rs; gpi.pMultisampleState = &ms; gpi.pDepthStencilState = &ds; gpi.pColorBlendState = &cb;
     gpi.layout = pipe_layout; gpi.renderPass = render_pass; gpi.subpass = 0;
     vk_check(vkCreateGraphicsPipelines(h.device, VK_NULL_HANDLE, 1, &gpi, nullptr, &gfx), "vkCreateGraphicsPipelines");
+    if (ntr > 0) {  // 半透明: alphaブレンド(src_alpha, 1-src_alpha)、depth書き込みなし、線形depth画像はMINブレンドで最前面を書く。
+        m_vert_t = make_module(compile_glsl(with_defs(with_common(has_tend ? tendon_variant(kVert, false) : std::string(kVert), has_tend), "#define TRANS\n"), "vert"));
+        m_frag_t = make_module(compile_glsl(with_defs(with_common(kFrag), std::string("#define TRANS\n")), "frag"));
+        VkPipelineShaderStageCreateInfo st[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, m_vert_t, "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, m_frag_t, "main", nullptr}};
+        VkPipelineDepthStencilStateCreateInfo dst = ds;
+        dst.depthWriteEnable = VK_FALSE;
+        VkPipelineColorBlendAttachmentState cbt[2] = {cba[0], cba[1]};
+        cbt[0].blendEnable = VK_TRUE;
+        cbt[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA; cbt[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; cbt[0].colorBlendOp = VK_BLEND_OP_ADD;
+        cbt[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO; cbt[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE; cbt[0].alphaBlendOp = VK_BLEND_OP_ADD;
+        {   // 線形depthはMuJoCoと同じく半透明も含めた最前面(MIN)。R32Fのブレンド不可なデバイスでは不透明のみ。
+            VkFormatProperties fp;
+            vkGetPhysicalDeviceFormatProperties(h.physical, VK_FORMAT_R32_SFLOAT, &fp);
+            if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) {
+                cbt[1].blendEnable = VK_TRUE; cbt[1].colorBlendOp = VK_BLEND_OP_MIN; cbt[1].alphaBlendOp = VK_BLEND_OP_MIN;
+                cbt[1].srcColorBlendFactor = cbt[1].dstColorBlendFactor = cbt[1].srcAlphaBlendFactor = cbt[1].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            } else cbt[1].colorWriteMask = 0;
+        }
+        VkPipelineColorBlendStateCreateInfo cbs = cb;
+        cbs.pAttachments = cbt;
+        VkGraphicsPipelineCreateInfo gpt = gpi;
+        gpt.pStages = st; gpt.pDepthStencilState = &dst; gpt.pColorBlendState = &cbs;
+        vk_check(vkCreateGraphicsPipelines(h.device, VK_NULL_HANDLE, 1, &gpt, nullptr, &gfx_t), "vkCreateGraphicsPipelines(translucent)");
+        // MuJoCoと同様、半透明は背面→前面の順に重ねる(背面だけ描くパイプライン)。
+        VkPipelineRasterizationStateCreateInfo rsb = rs;
+        rsb.cullMode = VK_CULL_MODE_FRONT_BIT;
+        gpt.pRasterizationState = &rsb;
+        vk_check(vkCreateGraphicsPipelines(h.device, VK_NULL_HANDLE, 1, &gpt, nullptr, &gfx_tb), "vkCreateGraphicsPipelines(translucent back)");
+    }
 }
 
 // マップしたGPU可視メモリの読み出しは単一スレッドだと約1GB/sしか出ないので、複数スレッドで分担する。
@@ -1353,7 +1492,7 @@ MJMLX_API int mjmlx_camera_render(MjmlxCameraRenderer* r) {
         }
         vkUpdateDescriptorSets(r->h.device, 4, w, 0, nullptr);
 
-        PushC pc{(uint32_t)r->B, (uint32_t)r->ncam, r->nvis, r->tiles_x, r->tiles_y, r->nlights, (uint32_t)r->nbody, (uint32_t)r->H, (float)r->W / (float)r->H, r->znear, r->zfar, r->lodk, (uint32_t)r->ngeom, r->ntend, r->nslot};
+        PushC pc{(uint32_t)r->B, (uint32_t)r->ncam, r->nvis, r->tiles_x, r->tiles_y, r->nlights, (uint32_t)r->nbody, (uint32_t)r->H, (float)r->W / (float)r->H, r->znear, r->zfar, r->lodk, (uint32_t)r->ngeom, r->ntend, r->nslot, r->ntr};
         r->draw_calls = 0;
         const bool prof = std::getenv("MJMLX_CAM_PROF") != nullptr;
         if (prof && !r->qpool) {
@@ -1379,8 +1518,12 @@ MJMLX_API int mjmlx_camera_render(MjmlxCameraRenderer* r) {
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, r->cull);
             vkCmdDispatch(c, (r->draw_count + 63) / 64, 1, 1);
             VkMemoryBarrier mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            mb2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb2.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb2, 0, nullptr, 0, nullptr);
+            if (r->ntr > 0) {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, r->sortt);
+                vkCmdDispatch(c, ((uint32_t)r->B * r->ncam + 63) / 64, 1, 1);
+            }
+            mb2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb2.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | (r->ntr > 0 ? VK_ACCESS_SHADER_READ_BIT : 0);
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | (r->ntr > 0 ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0), 0, 1, &mb2, 0, nullptr, 0, nullptr);
             if (prof) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->qpool, 1);
             VkClearValue cv[3]{};
             for (int k = 0; k < 3; k++) cv[0].color.float32[k] = r->clear_rgb[k];
@@ -1397,6 +1540,13 @@ MJMLX_API int mjmlx_camera_render(MjmlxCameraRenderer* r) {
             vkCmdBindIndexBuffer(c, r->ibo.buf, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexedIndirect(c, r->indirect.buf, 0, r->draw_count, sizeof(VkDrawIndexedIndirectCommand));
             r->draw_calls++;
+            if (r->ntr > 0) {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, r->gfx_tb);
+                vkCmdDrawIndexedIndirect(c, r->indirect.buf, (VkDeviceSize)r->draw_count * sizeof(VkDrawIndexedIndirectCommand), r->ntr * r->ntiles, sizeof(VkDrawIndexedIndirectCommand));
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, r->gfx_t);
+                vkCmdDrawIndexedIndirect(c, r->indirect.buf, (VkDeviceSize)r->draw_count * sizeof(VkDrawIndexedIndirectCommand), r->ntr * r->ntiles, sizeof(VkDrawIndexedIndirectCommand));
+                r->draw_calls++;
+            }
             vkCmdEndRenderPass(c);
             if (prof) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->qpool, 2);
             if (r->gpu_mode) r->record_pack(c);
