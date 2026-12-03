@@ -73,7 +73,9 @@ const char* WARN_XML = R"(
   <worldbody>
     <geom type="hfield" hfield="h"/>
     <body pos="0 0 1"><freejoint/><geom type="ellipsoid" size="0.1 0.1 0.05"/></body>
+    <body pos="0 0 2"><joint name="j" type="hinge"/><geom type="sphere" size="0.05"/></body>
   </worldbody>
+  <actuator><general joint="j" dyntype="filter" dynprm="0.1" gainprm="1"/></actuator>
 </mujoco>)";
 
 const char* CLEAN_XML = R"(<mujoco><worldbody><body pos="0 0 1"><joint type="hinge"/><geom type="sphere" size="0.05"/></body></worldbody></mujoco>)";
