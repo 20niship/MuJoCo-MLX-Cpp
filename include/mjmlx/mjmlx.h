@@ -223,6 +223,11 @@ MJMLX_API int mjmlx_batched_reset_keyframe(MjmlxBatchedSim* sim, const int* key_
 MJMLX_API void mjmlx_batched_set_env_qpos(MjmlxBatchedSim* sim, int env_idx, const float* qpos, int nq);
 MJMLX_API void mjmlx_batched_set_env_qvel(MjmlxBatchedSim* sim, int env_idx, const float* qvel, int nv);
 
+// inverse dynamics (mj_inverse相当)。現在のqpos/qvelと与えたqacc[B*nv]から、qfrc_inverse[B*nv] = M*qacc + qfrc_bias - qfrc_passive を各envで返す
+// (MuJoCoのqfrc_inverseは「qfrc_applied + J'*xfrc_applied + qfrc_actuator」に等しい力)。passiveはバネ/ダンパ/gravcomp/fluidを含む。
+// GPUは拘束力(接触/limit/等式/frictionloss/tendon拘束)を含まない自由空間のみ対応。拘束が有効な状態ではmj_inverseと一致しない。CPUモードはmj_inverse(拘束込み)。
+MJMLX_API void mjmlx_batched_inverse(MjmlxBatchedSim* sim, const float* qacc_in, float* qfrc_out);
+
 // env別の物理ランダム化(MjmlxBatchedConfig.domain_rand=1の時のみ。初期値は恒等)。env_idx[n]の各envに対し、NULLでない引数だけ更新する(env_idx=NULLならn=num_envsで全env)。
 //   mass_scale[n*nbody]: bodyごとの質量と慣性の倍率(MuJoCoでbody_mass/body_inertiaを倍するのと同じ)
 //   com_delta[n*nbody*3]: body座標系のCOM位置(body_ipos)に足すずれ[m]

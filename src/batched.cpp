@@ -1268,6 +1268,16 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             auto qpos_batch = state[0];
             auto qvel_batch = state[1];
             auto ctrl_batch = state[2];
+            // 4番目の入力qacc(B,nv)があればinverse dynamicsモード: forwardの後、衝突/ソルバを走らせずにqfrc_inverseだけ返す。
+            // MuJoCo mj_inverseの qfrc_inverse = M*qacc + qfrc_bias - qfrc_passive - qfrc_constraint は、forwardの qfrc_smooth = passive + actuator + applied - bias を使うと
+            // M*qacc - qfrc_smooth + qfrc_actuator(+applied=0) になる(actuatorはctrlによらず相殺する)。拘束力(接触・limit・等式・frictionloss)は含めない(自由空間のみ)。
+            const bool inv = state.size() > 3;
+            auto inverse_from_fwd = [&](const mx::array& qM_soa, const mx::array& qsmooth_soa, const mx::array& qact_aos) {
+                auto M = mx::reshape(mx::transpose(mx::reshape(qM_soa, {nv * nv, B})), {B, nv, nv});
+                auto qsm = mx::transpose(mx::reshape(qsmooth_soa, {nv, B}));
+                auto Mqacc = mx::sum(mx::multiply(M, mx::reshape(mx::astype(state[3], mx::float32), {B, 1, nv})), 2);
+                return std::vector<mx::array>{mx::add(mx::subtract(Mqacc, qsm), qact_aos)};
+            };
 
             // ── Phase 1: GPU kinematics ──
             auto qpos_flat = mx::astype(mx::flatten(qpos_batch), mx::float32);
@@ -1381,6 +1391,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 cvel_out = fwd_aos(4, nb * 6, {B, nb, 6});
                 qfrc_actuator_out = fwd_aos(5, nv, {B, nv});
                 auto cdof_flat = fwd[7]; // (B * nv * 6)
+                if (inv) return inverse_from_fwd(qM_flat, qfrc_smooth_flat, qfrc_actuator_out);
 
                 // ── Collision + Solver ──
                 if (ctx->uses_gpu_collision) {
@@ -1489,6 +1500,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 cinert_out = mx::reshape(mid[5], {B, nb, 10});
                 cvel_out = mx::reshape(mid[6], {B, nb, 6});
                 qfrc_actuator_out = mid[7];
+                if (inv) return inverse_from_fwd(qM_flat, qfrc_smooth_flat, qfrc_actuator_out);
             }
 
             // ── Phase 3: GPU Euler ──
@@ -1965,6 +1977,31 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
 }
 
 MJMLX_API void mjmlx_batched_step(MjmlxBatchedSim* sim, const float* ctrl_flat) { mjmlx_batched_step_n(sim, ctrl_flat, 1); }
+
+// inverse dynamics。現在のqpos/qvelと与えたqaccから qfrc_inverse(=M*qacc + qfrc_bias - qfrc_passive)を各envで出す。
+// GPUは接触/limit/等式/frictionloss等の拘束力を含まない自由空間のみ(拘束がある状態ではMuJoCoのmj_inverseと一致しない)。CPUモードはmj_inverse(拘束込み)。
+MJMLX_API void mjmlx_batched_inverse(MjmlxBatchedSim* sim, const float* qacc_in, float* qfrc_out) {
+    if (!sim || !qacc_in || !qfrc_out) return;
+    const int nv = sim->sim.model->nv, B = sim->sim.num_envs;
+    if (nv == 0) return;
+    if (sim->cpu_mode) {
+        cpu_sync_state(sim);
+        for (int i = 0; i < B; i++) {
+            mjData* d = sim->cpu_datas[i];
+            mj_forward(sim->cpu_model, d);
+            for (int j = 0; j < nv; j++) d->qacc[j] = (double)qacc_in[i * nv + j];
+            mj_inverse(sim->cpu_model, d);
+            for (int j = 0; j < nv; j++) qfrc_out[i * nv + j] = (float)d->qfrc_inverse[j];
+        }
+        return;
+    }
+    auto& s = sim->sim;
+    mx::eval(s.qpos, s.qvel);
+    auto qacc = mx::reshape(mx::array(qacc_in, {B * nv}, mx::float32), {B, nv});
+    auto r = s.compiled_step({s.qpos, s.qvel, mx::zeros({B, std::max(1, s.model->nu)}), qacc});
+    mx::eval(r[0]);
+    std::copy(r[0].data<float>(), r[0].data<float>() + (size_t)B * nv, qfrc_out);
+}
 
 MJMLX_API int mjmlx_batched_set_env_params(MjmlxBatchedSim* sim, const int* env_idx, int n, const float* mass_scale, const float* com_delta, const float* friction_scale, const float* gain_scale) {
     if (!sim || sim->cpu_mode || !sim->sim.env_rand || n < 0 || !(sim->sim.env_rand->flags & mjmlx::mkx_kernels::DR_BASE)) return -1;
