@@ -238,6 +238,13 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
     if ((a == 2 || a == 3) && (b == 2 || b == 3)) has_spherical = true;
   }
   if (has_spherical) ss << "#define MJMLX_HAS_SPHERICAL\n";
+  // plane vs capsule/cylinder/box の解析多点接触(MuJoCo mjc_PlaneCapsule/PlaneCylinder/PlaneBox相当)も、該当ペアがあるモデルだけ含める。
+  bool has_plane_multi = pair_data_host == nullptr;
+  for (int p = 0; pair_data_host && p < npairs; p++) {
+    int a = int(pair_data_host[p * 6 + 2]), b = int(pair_data_host[p * 6 + 3]);
+    if ((a == 0 && (b == 3 || b == 5 || b == 6)) || (b == 0 && (a == 3 || a == 5 || a == 6))) has_plane_multi = true;
+  }
+  if (has_plane_multi) ss << "#define MJMLX_HAS_PLANE_MULTI\n";
 
   ss << R"GLSLBODY(
 #define MJMLX_EMIT(P, N, D) if (ncon < MAX_CON) { int ei_ = int(con_off) + ncon * STRIDE; contact_data[ei_+0]=(P).x; contact_data[ei_+1]=(P).y; contact_data[ei_+2]=(P).z; contact_data[ei_+3]=(N).x; contact_data[ei_+4]=(N).y; contact_data[ei_+5]=(N).z; contact_data[ei_+6]=(D); contact_data[ei_+7]=float(p); ncon++; }
@@ -330,14 +337,58 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         int adr = (xt == 7) ? int(mesh_vertadr_buf[mesh_id]) : 0;
         int nverts = (xt == 7) ? int(mesh_vertnum_buf[mesh_id]) : 0;
 
+#ifdef MJMLX_HAS_PLANE_MULTI
+        if (xt == 3 || xt == 5 || xt == 6) {
+            vec3 ax = vec3(xR[2], xR[5], xR[8]);
+            if (xt == 3) {
+                // カプセル: 両端球それぞれがmargin内なら接触(最大2点)
+                for (int k = 0; k < 2; k++) {
+                    vec3 e = xpos_ + ax * ((k == 0) ? xsize.y : -xsize.y);
+                    float d = msl_dot(e - ppos, normal) - xsize.x;
+                    if (d < pair_margin) { vec3 cp = e - normal * (xsize.x + 0.5 * d); MJMLX_EMIT(cp, normal, d); }
+                }
+            } else if (xt == 6) {
+                // 箱: 中心より下側(法線方向成分<=0)の角でmargin内のものを最大4点
+                float dc = msl_dot(xpos_ - ppos, normal);
+                int nb = 0;
+                for (int i = 0; i < 8 && nb < 4; i++) {
+                    vec3 lv = vec3(((i & 1) != 0) ? xsize.x : -xsize.x, ((i & 2) != 0) ? xsize.y : -xsize.y, ((i & 4) != 0) ? xsize.z : -xsize.z);
+                    vec3 corner = vec3(xR[0]*lv.x+xR[1]*lv.y+xR[2]*lv.z, xR[3]*lv.x+xR[4]*lv.y+xR[5]*lv.z, xR[6]*lv.x+xR[7]*lv.y+xR[8]*lv.z);
+                    float ld = msl_dot(normal, corner);
+                    float cd = dc + ld;
+                    if (cd > pair_margin || ld > 0.0) continue;
+                    vec3 cp = xpos_ + corner - normal * (0.5 * cd);
+                    MJMLX_EMIT(cp, normal, cd);
+                    nb++;
+                }
+            } else {
+                // 円柱: 下側の端面の最深リム点と、その両側120度の2点(平らに置いたとき3点)、上側端面の最深リム点(横倒しで2端)。各点はmargin内のものだけ。
+                float pa = msl_dot(normal, ax);
+                vec3 lat = -(normal - pa * ax);
+                float ll = msl_len(lat);
+                lat = (ll > 1e-4) ? lat / ll : vec3(xR[0], xR[3], xR[6]);
+                float sg = (pa > 0.0) ? 1.0 : -1.0;
+                vec3 cl = xpos_ - ax * (sg * xsize.y), cu = xpos_ + ax * (sg * xsize.y);
+                vec3 perp = msl_cross(ax, lat);
+                for (int k = 0; k < 4; k++) {
+                    vec3 dir = (k == 0 || k == 3) ? lat : (lat * -0.5 + perp * ((k == 1) ? 0.8660254 : -0.8660254));
+                    vec3 pt = ((k == 3) ? cu : cl) + dir * xsize.x;
+                    float d = msl_dot(pt - ppos, normal);
+                    if (d < pair_margin) { vec3 cp = pt - normal * (0.5 * d); MJMLX_EMIT(cp, normal, d); }
+                }
+            }
+        } else
+#endif
+        {
         vec3 best_w = mjmlx_support(xt, xpos_, xR, xsize, adr, nverts, -normal);
         float best_d = msl_dot(best_w - ppos, normal);
         if (best_d < pair_margin) {
-            vec3 cp = best_w - normal * best_d;
+            vec3 cp = best_w - normal * (0.5 * best_d);
             c_pos[0]=cp.x; c_pos[1]=cp.y; c_pos[2]=cp.z;
             c_norm[0]=normal.x; c_norm[1]=normal.y; c_norm[2]=normal.z;
             c_dist = best_d;
             has_contact = true;
+        }
         }
     } else {
         vec3 pos1 = GP[g1];
