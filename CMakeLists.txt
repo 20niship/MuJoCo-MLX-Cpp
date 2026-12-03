@@ -259,6 +259,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_mocap_keyframe tests/test_mocap_keyframe.cpp)
+    target_link_libraries(test_mocap_keyframe PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_mocap_keyframe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_ball_limit tests/test_ball_limit.cpp)
     target_link_libraries(test_ball_limit PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_ball_limit PRIVATE
@@ -434,6 +441,9 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME equality_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400)
     set_tests_properties(equality_connect_gpu equality_weld_gpu equality_inactive_gpu PROPERTIES LABELS "correctness")
+    # mocap body(weld/connectのターゲットを毎step動かす)と keyframe リセット(env別のkey)のGPUバッチ vs MuJoCo C。
+    add_test(NAME mocap_keyframe COMMAND test_mocap_keyframe ${_M}/mocap_keyframe.xml --steps 400)
+    set_tests_properties(mocap_keyframe PROPERTIES LABELS "correctness")
     add_test(NAME gpu_vs_cpu_tendon_arm26 COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml --seconds 2 --ctrl sin --tol-joint 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_arm26_step COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml 1e-4 1e-4 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_sphere COMMAND test_gpu_vs_cpu ${_M}/tendon_sphere.xml 1e-4 1e-4 1e-2)
