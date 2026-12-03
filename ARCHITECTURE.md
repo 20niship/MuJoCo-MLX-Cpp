@@ -13,7 +13,7 @@ Design notes for MuJoCo-MLX-Cpp: how the batched GPU simulation is structured an
 
 ```
 libmjb  (src/mjb.cpp)      unified C API: MJB_BACKEND_CPU -> MuJoCo C with a thread pool over mjData*
-   |                                      MJB_BACKEND_MLX -> libmjmlx (the GPU engine; name is historical)
+   |                                      MJB_BACKEND_GPU -> libmjmlx (the GPU engine; the library name is historical; MJB_BACKEND_MLX is a deprecated alias)
 libmjmlx
    io.cpp                  MJCF (via MuJoCo C mjModel) -> internal Model + ModelCache, load-time options
    batched.cpp             builds the step: kernels, buffers, per-step dispatch order, packed read-back

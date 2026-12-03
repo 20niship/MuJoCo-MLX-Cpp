@@ -16,10 +16,11 @@
 //
 // Provides a single physics API that dispatches to either:
 //   MJB_BACKEND_CPU  -- MuJoCo C (double-precision, CPU thread pool)
-//   MJB_BACKEND_MLX  -- MuJoCo-MLX (float32, GPU GPU via MLX)
+//   MJB_BACKEND_GPU  -- GPU engine (float32, Vulkan compute)
+//                       (MJB_BACKEND_MLX is a deprecated alias)
 //
 // All state exchange uses float* pointers. The CPU backend converts
-// double <-> float transparently. The MLX backend returns zero-copy
+// double <-> float transparently. The GPU backend returns zero-copy
 // pointers into unified memory.
 
 #ifndef MJB_H
@@ -193,7 +194,7 @@ MJB_API void mjb_model_set_hfield_data(MjbModel* model, int offset,
 
 // Create batched simulation.
 // CPU backend: internally thread-pools over N mjData* instances.
-// MLX backend: uses compiled+vmapped GPU GPU step.
+// GPU backend: uses the batched GPU step.
 MJB_API MjbBatchedSim* mjb_batched_create(
     MjbModel* model,
     const MjbBatchedConfig* config);
@@ -225,7 +226,7 @@ MJB_API const float* mjb_batched_get_cfrc_ext(const MjbBatchedSim* sim, int* n_o
 
 // Per-env state setters (for custom RSI resets with noise).
 // CPU backend: writes directly to env's mjData.
-// MLX backend: eval + copy + modify row + create new mx::array.
+// GPU backend: eval + copy + modify row + create new mx::array.
 MJB_API void mjb_batched_set_env_qpos(MjbBatchedSim* sim, int env_idx, const float* qpos, int nq);
 MJB_API void mjb_batched_set_env_qvel(MjbBatchedSim* sim, int env_idx, const float* qvel, int nv);
 
@@ -233,7 +234,7 @@ MJB_API void mjb_batched_set_env_qvel(MjbBatchedSim* sim, int env_idx, const flo
 MJB_API void mjb_batched_eval_state(const MjbBatchedSim* sim);
 
 // ============================================================
-// Differentiable simulation (MLX backend only)
+// Differentiable simulation (GPU backend only)
 // ============================================================
 
 // Compute d(next_state)/d(ctrl). Returns -1 if backend doesn't support it.
