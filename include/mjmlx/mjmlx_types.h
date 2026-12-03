@@ -87,6 +87,7 @@ enum {
     MJMLX_DR_STIFFNESS = 8,   // dofごとのstiffnessスケール
     MJMLX_DR_GRAVITY = 16,    // 重力ベクトル
     MJMLX_DR_CONTACT = 32,    // 接触のsolref/solimp(全geom共通の値を設定する)
+    MJMLX_DR_GEOM_SIZE = 128, // sphere/capsule/boxのsizeをenv別にする(衝突のみ。質量/慣性は連動しないのでMJMLX_DR_BASEのmass_scaleで別途指定する)
     MJMLX_DR_INVWEIGHT = 64,  // 質量スケールから接触のinvweightを 1/mass_scale で近似更新する(MJMLX_DR_BASEが必要。mj_setConstの再計算ではない)
 };
 

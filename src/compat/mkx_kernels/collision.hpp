@@ -4,15 +4,18 @@
 #include <cstdlib>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <mkx/ops/fast_kernel.hpp>
+
+#include "rand_flags.hpp"
 
 // MuJoCo-MLX-Cpp make_collision_source逐語GLSL移植。元コードもplane-mesh/mesh-meshの2組み合わせしか実装しておらず他のgeom型ペアはhas_contact=falseのまま、本体は形状非依存の固定テンプレートなので次元(NG/NUM_PAIRS)だけホスト側展開にした。
 
 namespace mjmlx::mkx_kernels {
 
 inline mkx::fast::Kernel<> make_collision_kernel(int ng, int npairs, int max_contacts_per_env = 128,
-                                                int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr) {
+                                                int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr, int rand = 0) {
   const int contact_stride = 8;
 
   std::string header = R"GLSL(
@@ -316,7 +319,7 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         vec3 normal = vec3(pR[2], pR[5], pR[8]);
         vec3 xpos_ = GP[xg];
         float xR[9]; for (int k=0;k<9;k++) xR[k] = geom_xmat[uint(xg*9+k)*NBATCH+bid];
-        vec3 xsize = vec3(geom_size_buf[xg*3], geom_size_buf[xg*3+1], geom_size_buf[xg*3+2]);
+        vec3 xsize = GSIZE(xg);
         int mesh_id = (xt == 7) ? int(geom_dataid_buf[xg]) : 0;
         int adr = (xt == 7) ? int(mesh_vertadr_buf[mesh_id]) : 0;
         int nverts = (xt == 7) ? int(mesh_vertnum_buf[mesh_id]) : 0;
@@ -335,8 +338,8 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         vec3 pos2 = GP[g2];
         float R1[9]; for (int k=0;k<9;k++) R1[k] = geom_xmat[uint(g1*9+k)*NBATCH+bid];
         float R2[9]; for (int k=0;k<9;k++) R2[k] = geom_xmat[uint(g2*9+k)*NBATCH+bid];
-        vec3 size1 = vec3(geom_size_buf[g1*3], geom_size_buf[g1*3+1], geom_size_buf[g1*3+2]);
-        vec3 size2 = vec3(geom_size_buf[g2*3], geom_size_buf[g2*3+1], geom_size_buf[g2*3+2]);
+        vec3 size1 = GSIZE(g1);
+        vec3 size2 = GSIZE(g2);
         int mid1 = (t1 == 7) ? int(geom_dataid_buf[g1]) : 0;
         int mid2 = (t2 == 7) ? int(geom_dataid_buf[g2]) : 0;
         int adr1 = (t1 == 7) ? int(mesh_vertadr_buf[mid1]) : 0;
@@ -515,8 +518,19 @@ contact_count[bid] = float(ncon);
     header += pc.str();
     pair_load = "int g1 = PD_G1[p], g2 = PD_G2[p];\n    int t1 = PD_T1[p], t2 = PD_T2[p];\n    float pair_margin = PD_M[p];\n    float rbound_sum = PD_R[p];";
   }
+  // DR_GEOM_SIZE: sizeをenv別SoA(gsize_env[(g*3+k)*NBATCH+bid])から読み、bounding radius和をnominalとの差で補正する。無効ならgeom_size_bufのまま(追加コスト0)。
+  std::string gsize_def = "#define GSIZE(G) vec3(geom_size_buf[(G)*3], geom_size_buf[(G)*3+1], geom_size_buf[(G)*3+2])\n";
+  if(rand & DR_GEOM_SIZE) {
+    gsize_def = "#define GSIZE(G) vec3(gsize_env[uint((G)*3)*NBATCH+bid], gsize_env[uint((G)*3+1)*NBATCH+bid], gsize_env[uint((G)*3+2)*NBATCH+bid])\n"
+                "#define GSIZE_NOM(G) vec3(geom_size_buf[(G)*3], geom_size_buf[(G)*3+1], geom_size_buf[(G)*3+2])\n";
+    header += "float mjmlx_rb(int t, vec3 s) { return t == 2 ? s.x : (t == 3 ? length(s.xy) : (t == 6 ? length(s) : 0.0)); }\n";
+    pair_load += "\n    rbound_sum += mjmlx_rb(t1, GSIZE(g1)) - mjmlx_rb(t1, GSIZE_NOM(g1)) + mjmlx_rb(t2, GSIZE(g2)) - mjmlx_rb(t2, GSIZE_NOM(g2));";
+  }
   { size_t q = body.find("PAIR_LOAD"); if(q != std::string::npos) body.replace(q, 9, pair_load); }
-  return mkx::fast::compute_kernel("mjmlx_collision", {"geom_xpos", "geom_xmat", "mesh_verts", "pair_data", "mesh_vertadr_buf", "mesh_vertnum_buf", "geom_dataid_buf", "geom_size_buf", "sdf_info", "sdf_grid"}, {"contact_data", "contact_count"}, body, header);
+  body = gsize_def + body;
+  std::vector<std::string> in_names = {"geom_xpos", "geom_xmat", "mesh_verts", "pair_data", "mesh_vertadr_buf", "mesh_vertnum_buf", "geom_dataid_buf", "geom_size_buf", "sdf_info", "sdf_grid"};
+  if(rand & DR_GEOM_SIZE) in_names.push_back("gsize_env");
+  return mkx::fast::compute_kernel("mjmlx_collision", in_names, {"contact_data", "contact_count"}, body, header);
 }
 
 } // namespace mjmlx::mkx_kernels

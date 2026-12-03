@@ -570,7 +570,9 @@ struct SensorCtx;  // sensor.cpp。モデルにsensorがあるときだけ確保
 // env別の物理ランダム化(MjmlxBatchedConfig::domain_rand=1の時だけ作る)。ホスト側はenv主(AoS)、GPU側はカーネルが読むSoA(成分*B+env)。
 struct EnvRand {
     int flags = 0;  // MJMLX_DR_*。有効な項目のバッファだけ作ってカーネルに渡す
-    int B = 0, nb = 0, nu = 0, nv = 0;
+    int B = 0, nb = 0, nu = 0, nv = 0, ng = 0;
+    std::vector<float> gsize;  // DR_GEOM_SIZE: (B,ng,3) env別のgeom_size。GPUはSoA gsize_a[(g*3+k)*B+env]
+    mx::array gsize_a = mx::array({});
     // 拡張項目(dofごとの倍率はdamping/armature/stiffness、重力、接触のsolref(2)+solimp(5))。ホストはenv主、GPUはdof/重力がSoA、接触はenv主(solverがworkgroup=envで読む)。
     std::vector<float> dscale, ascale, kscale, grav, csr;
     mx::array dscale_a = mx::array({}), ascale_a = mx::array({}), kscale_a = mx::array({}), grav_a = mx::array({}), csr_a = mx::array({});
