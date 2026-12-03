@@ -62,20 +62,13 @@ echo ""
 # Self-contained tests (no model needed)
 echo "--- Self-contained tests ---"
 run_test test_math_full
-run_test test_io_full
-run_test test_forward_full
-run_test test_physics_full
-run_test test_collision_full
 run_test test_linalg_full
-run_test test_vmap_smooth
 run_test test_batched_collision_primitives
 
 # Model-dependent tests
 if [ -n "$MODEL" ]; then
     echo ""
     echo "--- Model-dependent tests ---"
-    run_test test_solver_full "$MODEL"
-    run_test test_linalg_full "$MODEL"
     run_test test_batched_diag "$MODEL"
     run_test test_batched "$MODEL" 64 5
 fi

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Model I/O: load MuJoCo C models and convert to MLX arrays.
+// Model I/O: load MuJoCo C models and convert to GPU arrays.
 // Port of Python mjmlx._src.io (put_model, make_data, put_data).
 
 #include "internal.h"
@@ -386,6 +386,7 @@ static Model convert_model(mjModel* m) {
         model.actuator_forcerange = to_mx_f2(m->actuator_forcerange, (int)m->nu, 2);
         model.actuator_actadr = to_mx_i(m->actuator_actadr, (int)m->nu);
         model.actuator_actnum = to_mx_i(m->actuator_actnum, (int)m->nu);
+        model.actuator_actearly = to_mx_byte(m->actuator_actearly, (int)m->nu);
         model.actuator_actlimited = to_mx_byte(m->actuator_actlimited, (int)m->nu);
         model.actuator_actrange = to_mx_f2(m->actuator_actrange, (int)m->nu, 2);
     }
@@ -537,8 +538,6 @@ static void validate_model(const mjModel* m) {
         fprintf(stderr, "[mjmlx WARNING] Model has SITE transmission but no sites -- actuator will produce zero force.\n");
     if (has_muscle)
         fprintf(stderr, "[mjmlx WARNING] Model has MUSCLE actuators -- act_dot not computed, activation stays at zero.\n");
-    for (int i = 0; i < m->nu; i++)
-        if (m->actuator_actearly[i]) { fprintf(stderr, "[mjmlx WARNING] Model has actearly actuators -- the batched path applies the force with the pre-step activation.\n"); break; }
 
     // Check for spatial tendons (wrapping geometry types other than JOINT)
     if (m->nwrap > 0) {
@@ -560,8 +559,20 @@ static void validate_model(const mjModel* m) {
     // elliptic coneはbatched GPUソルバが法線行のみ(摩擦行なし)で解くため、摩擦が効かない。
     if (m->opt.cone == mjCONE_ELLIPTIC)
         fprintf(stderr, "[mjmlx WARNING] cone=elliptic -- the batched GPU solver builds only normal rows (no friction rows), so contact friction is ignored; use cone=pyramidal.\n");
-    if (has_hfield)
-        fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms -- the batched GPU collision kernel ignores them (no contacts; cameras still render them).\n");
+    // hfieldはsphere/capsule/boxとの接触だけbatched GPU衝突カーネルが対応する。他の形状(contype/conaffinityが合うもの)との接触は出ない。
+    if (has_hfield) {
+        bool unsupported = false;
+        for (int h = 0; h < m->ngeom && !unsupported; h++) {
+            if (m->geom_type[h] != mjGEOM_HFIELD) continue;
+            for (int g = 0; g < m->ngeom; g++) {
+                int t = m->geom_type[g];
+                if (g == h || t == mjGEOM_SPHERE || t == mjGEOM_CAPSULE || t == mjGEOM_BOX || t == mjGEOM_PLANE) continue;
+                if ((m->geom_contype[h] & m->geom_conaffinity[g]) || (m->geom_contype[g] & m->geom_conaffinity[h])) { unsupported = true; break; }
+            }
+        }
+        if (unsupported)
+            fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms that can collide with ellipsoid/cylinder/mesh/hfield/sdf geoms -- the batched GPU collision kernel supports hfield only against sphere/capsule/box (those other pairs give no contacts; cameras still render them).\n");
+    }
     if (m->opt.density != 0 || m->opt.viscosity != 0 || m->opt.wind[0] != 0 || m->opt.wind[1] != 0 || m->opt.wind[2] != 0)
         fprintf(stderr, "[mjmlx WARNING] opt.wind/density/viscosity are non-zero -- fluid forces are not computed (ignored).\n");
 
