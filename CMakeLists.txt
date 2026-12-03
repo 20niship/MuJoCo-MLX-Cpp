@@ -335,6 +335,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_rk4_batched tests/test_rk4_batched.cpp)
+    target_link_libraries(test_rk4_batched PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_rk4_batched PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_actuator_limits tests/test_actuator_limits.cpp)
     target_link_libraries(test_actuator_limits PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_actuator_limits PRIVATE
@@ -420,6 +427,11 @@ if(MJMLX_BUILD_TESTS)
     set_tests_properties(ball_limit PROPERTIES LABELS "correctness")
 
     # actuatorのactivation動力学(FILTER/FILTEREXACT/INTEGRATOR+actrange)のGPUバッチ vs MuJoCo C(mj_step)。
+    # RK4(mj_RungeKutta相当): 接触なし(hinge/slide, free/ball)と接触あり(球と床)をmj_step(RK4)と比較
+    add_test(NAME rk4_double_pendulum COMMAND test_rk4_batched ${_M}/rk4_double_pendulum.xml 100 2e-3 5)
+    add_test(NAME rk4_free_ball COMMAND test_rk4_batched ${_M}/rk4_free_ball.xml 200 1e-3 5)
+    add_test(NAME rk4_sphere_floor COMMAND test_rk4_batched ${_M}/rk4_sphere_floor.xml 200 1e-4 5 0)
+    set_tests_properties(rk4_double_pendulum rk4_free_ball rk4_sphere_floor PROPERTIES LABELS "correctness")
     add_test(NAME actuator_activation COMMAND test_actuator_activation ${_M}/actuator_activation.xml ${_M}/stiff_springs.xml)
     set_tests_properties(actuator_activation PROPERTIES LABELS "correctness")
 
