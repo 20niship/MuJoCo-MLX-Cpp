@@ -184,6 +184,7 @@ struct Model {
     mx::array actuator_forcerange = mx::array({});
     mx::array actuator_actadr = mx::array({});      // (nu,) int: first activation address (-1 = stateless)
     mx::array actuator_actnum = mx::array({});      // (nu,) int: number of activation variables
+    mx::array actuator_actearly = mx::array({});    // (nu,) byte: force uses the next activation (actearly)
     mx::array actuator_actlimited = mx::array({});  // (nu,) byte: has activation limits
     mx::array actuator_actrange = mx::array({});    // (nu, 2) float: activation limits
 
@@ -220,6 +221,7 @@ struct Model {
     mx::array geom_solref = mx::array({});
     mx::array geom_solimp = mx::array({});
     mx::array geom_priority = mx::array({});  // MuJoCo C: geom_priority (contact param mixing rule)
+    mx::array geom_fluid = mx::array({});     // (ngeom, 12) 流体力係数(mjNFLUID)
     mx::array geom_margin = mx::array({});
     mx::array geom_gap = mx::array({});
     mx::array geom_contype = mx::array({});
@@ -580,6 +582,16 @@ struct EnvRand {
     void upload();
 };
 
+// mocap body(nmocap>0のモデルだけ作る)。host主(env主AoS: [env][mocapid][pos3,quat4])で、upload()がGPUへ上げる配列arrを作り直す。運動学カーネルが読む。
+struct MocapBuf {
+    int B = 0, nmocap = 0;
+    std::vector<int> body;       // mocapid -> body id
+    std::vector<float> init;     // 初期値(1env分 nmocap*7: body_pos/body_quat。mj_resetDataと同じ)
+    std::vector<float> host;     // B*nmocap*7
+    mx::array arr = mx::array({});
+    void upload() { arr = mx::array(host.data(), {B * nmocap * 7}, mx::float32); mx::eval(arr); }
+};
+
 struct BatchedSim {
     const Model* model;
     int num_envs;
@@ -597,6 +609,7 @@ struct BatchedSim {
     mx::array cvel = mx::array({});          // (B, nbody, 6)
     mx::array qfrc_actuator = mx::array({}); // (B, nv)
     mx::array cfrc_ext = mx::array({});      // (B, nbody, 6)
+    mx::array overflow_coll = mx::array({}), overflow_solver = mx::array({});  // 直近stepで上限超過により落とした接触数(B)。GPU衝突+ソルバ経路のみ
 
     // Compiled+vmapped step function
     std::function<std::vector<mx::array>(const std::vector<mx::array>&)> compiled_step;
@@ -613,6 +626,11 @@ struct BatchedSim {
     // actuatorのactivation(B, na)。act_stepはna>0かつ動力学ありのactuatorがある時だけ設定され、{ctrl, act}から{forwardに渡すctrl, 次のact}を返す
     mx::array act = mx::array({});
     std::function<std::vector<mx::array>(const mx::array&, const mx::array&)> act_step;
+
+    // mocap body(nmocap>0のときだけ非null)
+    std::shared_ptr<MocapBuf> mocap;
+    // mjmlx_batched_reset_keyframeが設定するctrl(B, max(nu,1))。stepにctrl=NULLを渡したときに使う(空ならゼロ)。
+    mx::array ctrl_held = mx::array({});
 };
 
 // sensor.cpp
@@ -667,18 +685,11 @@ mx::array xfrc_accumulate(const Model& m, const Data& d);
 std::pair<mx::array, mx::array> jac(const Model& m, const Data& d,
                                      const mx::array& point, int body_id);
 
-// forward.cpp
-Data forward(const Model& m, Data d);
-Data step(const Model& m, Data d);
-Data step1(const Model& m, Data d);
-Data step2(const Model& m, Data d);
-Data rne_post_constraint(const Model& m, Data d);
-
 // batched.cpp
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
                   std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr,
-                  std::shared_ptr<EnvRand> env_rand = nullptr);
+                  std::shared_ptr<EnvRand> env_rand = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false);
 
 // ── Vmap-compatible functions (pure MLX graph, no eval/data) ──
 

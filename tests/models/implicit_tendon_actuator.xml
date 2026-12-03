@@ -1,0 +1,33 @@
+<!-- implicitfast: 固定tendon+空間tendon(arm26のcylinder wrap)を介したPD actuator。J^T d J の非対角が出る。 -->
+<mujoco model="implicit_tendon_actuator">
+  <option timestep="0.02" integrator="implicitfast" gravity="0 0 -9.81"/>
+  <default>
+    <joint type="hinge" axis="0 0 1" damping="0.1"/>
+  </default>
+  <worldbody>
+    <site name="s0" pos="-0.15 0 0" size="0.02"/>
+    <body>
+      <geom type="capsule" size="0.045" fromto="0 0 0  0.5 0 0" mass="1"/>
+      <joint name="shoulder"/>
+      <geom name="shoulder" type="cylinder" pos="0 0 0" size=".1 .05" mass="0" group="1"/>
+      <site name="s1" pos="0.15 0.06 0" size="0.02"/>
+      <site name="s5" pos="0.25 0.1 0" size="0.02"/>
+      <body pos="0.5 0 0">
+        <geom type="capsule" size="0.035" fromto="0 0 0  0.5 0 0" mass="1"/>
+        <joint name="elbow"/>
+        <geom name="elbow" type="cylinder" pos="0 0 0" size=".08 .05" mass="0" group="1"/>
+        <site name="s7" pos="0.11 0.05 0" size="0.02"/>
+      </body>
+    </body>
+  </worldbody>
+  <tendon>
+    <spatial name="SF" width="0.01"><site site="s0"/><geom geom="shoulder"/><site site="s1"/></spatial>
+    <spatial name="BF" width="0.009"><site site="s0"/><geom geom="shoulder"/><site site="s5"/><geom geom="elbow"/><site site="s7"/></spatial>
+    <fixed name="fx"><joint joint="shoulder" coef="0.5"/><joint joint="elbow" coef="0.7"/></fixed>
+  </tendon>
+  <actuator>
+    <position name="aSF" tendon="SF" kp="300" kv="30"/>
+    <position name="aBF" tendon="BF" kp="300" kv="30"/>
+    <position name="aFX" tendon="fx" kp="300" kv="30" gear="2"/>
+  </actuator>
+</mujoco>

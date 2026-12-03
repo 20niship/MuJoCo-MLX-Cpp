@@ -23,7 +23,7 @@ Vulkan上でMuJoCoの物理とカメラ描画をGPUバッチ実行する、数�
 - **強化学習**: Unitree Go2環境(Isaac Lab準拠の観測・報酬)を[rsl_rl](https://github.com/leggedrobotics/rsl_rl)のPPOで学習。
 - **ライブラリ**: `libmjmlx`(GPU物理、C API `mjmlx.h`)と`libmjb`(CPU=MuJoCo C / GPUエンジンを切り替えられるC API `mjb.h`)。Pythonはnanobind。
 
-テンソルバックエンドは[`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan)(MKX。Vulkan compute上のMLX風配列ライブラリ)をgit submoduleで取り込んでいる。Metalバックエンドは削除済みで、GPUバックエンドはVulkanのみ。(API中の`MJB_BACKEND_MLX`や`mlx`という名前は歴史的なもので「GPUエンジン」を指す。)
+テンソルバックエンドは[`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan)(MKX。Vulkan compute上のMLX風配列ライブラリ)をgit submoduleで取り込んでいる。Metalバックエンドは削除済みで、GPUバックエンドはVulkanのみ。(API中の`MJB_BACKEND_GPU`や`mlx`という名前は歴史的なもので「GPUエンジン」を指す。)
 
 ## 特長
 
@@ -348,7 +348,7 @@ GPUエンジンとMuJoCo Cを並べて軌道を比較する: `test_gpu_vs_cpu`(h
 ```c
 #include <mjmlx/mjb.h>
 
-MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_MLX);   // GPUエンジン。MJB_BACKEND_CPU = MuJoCo C (double, スレッド並列)
+MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_GPU);   // GPUエンジン。MJB_BACKEND_CPU = MuJoCo C (double, スレッド並列)
 MjbModel* model = mjb_load_model(gpu, "humanoid.xml");
 MjbBatchedConfig cfg = { .num_envs = 8192 };
 MjbBatchedSim* sim = mjb_batched_create(model, &cfg);
@@ -356,17 +356,17 @@ mjb_batched_step(sim, controls);
 const float* qpos = mjb_batched_get_qpos(sim, &n);
 ```
 
-`mjb.h`は両バックエンドで動く。`mjmlx.h`はGPU専用の低レベルAPI(`mjmlx_batched_*`、センサ、カメラ、まとめ読み出し`mjmlx_batched_set_pack_spec/get_pack`)。**単体env用のpipeline(`mjmlx_step`、`mjmlx_forward`など)は削除済みで例外を投げる。batched APIを使うこと**(env数1でも可)。`mjmlx_grad_step`はスタブで、微分可能物理は未実装。ヘッダは[`include/mjmlx/`](include/mjmlx/)。
+`mjb.h`は両バックエンドで動く。`mjmlx.h`はGPU専用の低レベルAPI(`mjmlx_batched_*`、センサ、カメラ、まとめ読み出し`mjmlx_batched_set_pack_spec/get_pack`)。**単体env用のpipeline(`mjmlx_step`、`mjmlx_forward`など)はヘッダから削除済み。batched APIを使うこと**(env数1でも可)。`mjmlx_batched_grad_step`はスタブで、微分可能物理は未実装。ヘッダは[`include/mjmlx/`](include/mjmlx/)。
 
 ## 対応状況
 
 batched GPU経路。MuJoCo Cとの照合結果。全機能表と既知の欠落は[CONFORMANCE.md](CONFORMANCE.md)、設計は[ARCHITECTURE.md](ARCHITECTURE.md)。
 
-- 関節: free, ball, hinge, slide。積分: Euler(implicit/implicitfastはdampingの項で陰的に扱う。RK4は無し)。
+- 関節: free, ball, hinge, slide。積分: Euler, RK4(actuatorのactivationは段ごとではなく1stepにつき1回進める), implicit/implicitfastはdampingの項で陰的に扱う。
 - 接触: ピラミッド摩擦、condim 3/4/6、margin/gap。plane/sphere/capsule/box/cylinder/ellipsoid/mesh(GJK/EPA)、sphere/capsule-boxの解析接触、SDF-SDF・SDF-mesh。
 - 拘束: 関節リミット、DOF摩擦損失、固定・空間tendon(リミット・摩擦損失・wrap)。
 - 重力補償、TENDON/SITE transmission、接触力(`cfrc_ext`)、センサ19種(IMU・フレーム・関節・アクチュエータ・subtreecom)。
-- batched経路で未対応: 等式拘束、アクチュエータのactivation動力学(FILTER/INTEGRATOR/MUSCLE)、hfieldの接触(カメラ描画は対応)、RK4、逆動力学、island/noslip/sleep、微分可能物理。
+- batched経路で未対応: 等式拘束、アクチュエータのactivation動力学(FILTER/INTEGRATOR/MUSCLE)、hfieldの接触(カメラ描画は対応)、逆動力学、island/noslip/sleep、微分可能物理。
 
 ## ディレクトリ構成
 

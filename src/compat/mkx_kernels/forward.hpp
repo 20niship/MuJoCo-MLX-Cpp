@@ -9,6 +9,7 @@
 
 #include <mkx/ops/fast_kernel.hpp>
 
+#include "fluid.hpp"
 #include "tendon.hpp"
 
 // MuJoCo-MLX-Cpp
@@ -57,7 +58,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
                                              const std::vector<float>& qpos_spring, const std::vector<float>& act_gain0, const std::vector<float>& act_bias0, const std::vector<int>& dof_jtype, const std::vector<int>& dof_rotaxis, const std::vector<int>& dof_jid,
                                              const std::vector<std::vector<int>>& body_dofs, int jnt_dofadr0,
                                              const std::vector<float>& act_gain1, const std::vector<float>& act_gain2, const std::vector<float>& act_bias1, const std::vector<float>& act_bias2,
-                                             const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, const TendonHost* th = nullptr, bool rand = false, const std::vector<int>& free_dofs = {}, const ActLimits* lim = nullptr) {
+                                             const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, const TendonHost* th = nullptr, bool rand = false, const std::vector<int>& free_dofs = {}, const ActLimits* lim = nullptr, const FluidHost* fluid = nullptr) {
   using namespace detail_forward;
   const bool has_ten = th && th->nten > 0;
 
@@ -488,6 +489,8 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
     }
   }
 
+  if(fluid && fluid->on) emit_fluid(ss, *fluid, nb, body_parentid, body_rootid, body_dofs, body_mass, body_inertia);
+
   ss << "for (int di=0;di<NV;di++) {\n"
      << "  qfrc_smooth_out[uint(di)*NBATCH+bid] = scratch[SCR_IDX(S_PASS+di)] - scratch[SCR_IDX(S_BIAS+di)] + qfrc_actuator_out[uint(di)*NBATCH+bid] + qfrc_gc[di];\n"
      << "}\n";
@@ -519,6 +522,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
       header = tendon_glsl_header(*th);
     }
   }
+  header += fluid_glsl_header(fluid);
   if(rand) for(const char* n : {"mass_scale", "com_delta", "gain_scale"}) in_names.push_back(n);
   if(rand && !free_dofs.empty()) in_names.push_back("drag_k");
   return mkx::fast::compute_kernel("mjmlx_forward", in_names, out_names, src, header);
