@@ -60,6 +60,8 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 
 IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/xyzaxis/linvel/angvel (including `reftype`/`refid` relative to a site/body/geom/camera frame; `sensors_ref`), joint and ball pos/vel, actuator pos/vel, subtreecom, touch, rangefinder, camprojection: 22 types, `test_sensors`, G1's built-in MJCF sensors in `model_sensors_g1`. force/torque (`sensors_force_air/_contact`; qacc is recovered from the one-step velocity change, Euler with frame_skip 1 only; contacts need `MjmlxBatchedConfig.cfrc_wrench=1`, and accuracy follows the contact solution, e.g. box-plane multi-contact needs #80). Not supported: other camera sensors.
 
+Height scanner / LiDAR: `scripts/mjmlx_sensors.RayCaster` (Isaac Lab `RayCaster` equivalent on `sim.raycast`; grid / lidar patterns, yaw/base/world alignment, `max_distance`), `ray_caster` test vs `mj_ray`.
+
 ## Robots in the RL environments
 
 | Robot | Status |
