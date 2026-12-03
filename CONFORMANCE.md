@@ -56,7 +56,7 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 
 | Robot | Status |
 |---|---|
-| Unitree Go2 | training env (`mjmlx_go2_env.py`), flat + stairs |
+| Unitree Go2 | training env (`mjmlx_go2_env.py`), flat + stairs; optional terrain curriculum (`terrain_curriculum=True`: per-level stair lanes, Isaac `terrain_levels_vel` criterion, `go2_terrain_curriculum` test) |
 | Unitree G1 (menagerie, 29 DoF) | training env (`mjmlx_g1_env.py`, flat, Isaac Lab `Isaac-Velocity-Flat-G1-v0`); runs on the non-shared solver path (nv=35), about 4-5K env-steps/s |
 | Unitree H1 | CPU/GPU trajectory test only |
 

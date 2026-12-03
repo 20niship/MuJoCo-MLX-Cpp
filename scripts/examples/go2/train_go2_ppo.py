@@ -27,6 +27,8 @@ def main() -> None:
     parser.add_argument("--max-condim", type=int, default=0, help="簡略化オプション: ロボットのgeomのcondim上限。3で足のねじり・転がり摩擦が無くなる(既定0=モデルのまま)")
     parser.add_argument("--domain-rand", action="store_true", help="env別の物理ランダム化(摩擦・base質量・base COM・アクチュエータ出力)を起動時に1回適用する")
     parser.add_argument("--use-sensors", action="store_true", help="観測のbase速度・重力と接触判定をMJCFの<sensor>/ContactSensor(Isaac Lab形式)から取る")
+    parser.add_argument("--terrain-curriculum", action="store_true", help="地形カリキュラム: 段差の高さが違う通路をenvごとに割り当て、エピソード終了時に歩いた距離でレベルを上下する(Isaac Labのterrain_levels_vel)。--flatと併用不可")
+    parser.add_argument("--num-levels", type=int, default=4, help="地形カリキュラムのレベル数(通路の本数。増やすと箱が増えて急に遅くなる)")
     parser.add_argument("--cmd-vel-min", type=float, default=0.2, help="||cmd_vel||の下限[m/s or rad/s]")
     parser.add_argument("--cmd-vel-max", type=float, default=1.0, help="||cmd_vel||の上限[m/s or rad/s]")
     args = parser.parse_args()
@@ -47,6 +49,8 @@ def main() -> None:
         self_collision=not args.no_self_collision,
         max_condim=args.max_condim,
         domain_rand=args.domain_rand,
+        terrain_curriculum=args.terrain_curriculum,
+        num_levels=args.num_levels,
     )
 
     train_cfg = make_train_cfg(args.seed, args.max_iterations)
