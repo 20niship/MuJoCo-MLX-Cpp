@@ -567,6 +567,15 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME fluid_inertiabox_gpu COMMAND test_fluid_gpu ${_M}/fluid_inertiabox.xml --steps 300 --min-effect 0.05)
     add_test(NAME fluid_ellipsoid_gpu COMMAND test_fluid_gpu ${_M}/fluid_ellipsoid.xml --steps 300 --min-effect 0.05)
     set_tests_properties(fluid_inertiabox_gpu fluid_ellipsoid_gpu PROPERTIES LABELS "correctness")
+
+    # eq_activeの実行時切替(env別に別タイミング)をMuJoCo Cのd->eq_activeと比較。
+    add_test(NAME equality_toggle_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --toggle 1 --tol-v 0.5 --min-effect 0.05)
+    add_test(NAME equality_toggle_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --toggle 1 --tol-v 0.5 --min-effect 0.05)
+    add_test(NAME equality_toggle_joint_gpu COMMAND test_equality_gpu ${_M}/equality_joint.xml --steps 400 --toggle 1 --perturb 0.02 --ctrl 0.1 --tol-q 1e-3 --tol-v 1e-3 --min-effect 0.005)
+    add_test(NAME equality_toggle_tendon_gpu COMMAND test_equality_gpu ${_M}/equality_tendon.xml --steps 400 --toggle 1 --perturb 0.5 --ctrl 0.5 --tol-q 1e-3 --tol-v 1e-3 --min-effect 0.1)
+    add_test(NAME equality_toggle_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400 --toggle 1)
+    set_tests_properties(equality_toggle_connect_gpu equality_toggle_weld_gpu equality_toggle_joint_gpu equality_toggle_tendon_gpu equality_toggle_inactive_gpu PROPERTIES LABELS "correctness")
+
     add_test(NAME gpu_vs_cpu_tendon_arm26 COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml --seconds 2 --ctrl sin --tol-joint 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_arm26_step COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml 1e-4 1e-4 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_sphere COMMAND test_gpu_vs_cpu ${_M}/tendon_sphere.xml 1e-4 1e-4 1e-2)

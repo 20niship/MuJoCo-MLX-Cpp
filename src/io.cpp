@@ -1736,8 +1736,9 @@ void Model::init_cache() const {
         auto biw = body_invweight0.data<float>();
 
         for (int i = 0; i < neq; i++) {
-            if (!eq_active0.empty() && !eq_active0[i]) continue;  // active="false"の等式は初期状態で無効
             ModelCache::EqualityCache ec;
+            ec.eq_id = i;
+            ec.active0 = eq_active0.empty() || eq_active0[i];
             ec.type = et[i];
             ec.id1 = eo1[i];
             ec.id2 = eo2[i];
