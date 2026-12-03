@@ -191,6 +191,10 @@ MJMLX_API const float* mjmlx_batched_get_subtree_com(const MjmlxBatchedSim* sim,
 MJMLX_API const float* mjmlx_batched_get_cinert(const MjmlxBatchedSim* sim, int* n_out);
 MJMLX_API const float* mjmlx_batched_get_cvel(const MjmlxBatchedSim* sim, int* n_out);
 MJMLX_API const float* mjmlx_batched_get_qfrc_actuator(const MjmlxBatchedSim* sim, int* n_out);
+// 直近のstepで接触数/拘束行の上限(衝突バッファ128/env、ソルバ行72or256)を超えて落とした接触数をenv別(各num_envs要素)に取得する。
+// coll_out=衝突バッファあふれ, solver_out=ソルバ行あふれ(不要ならNULL)。落とす際は貫入の浅い接触から。呼ぶとevalして同期するので毎stepは呼ばない。
+// 戻り値: 0=成功, -1=非対応(CPUモード等)。環境変数MJMLX_WARN_OVERFLOW=1なら初回超過でstderrに[mjmlx WARNING]を1回出す(step毎に同期するので診断用)。
+MJMLX_API int mjmlx_batched_get_contact_overflow(const MjmlxBatchedSim* sim, float* coll_out, float* solver_out);
 MJMLX_API const float* mjmlx_batched_get_cfrc_ext(const MjmlxBatchedSim* sim, int* n_out);
 
 // MJCF <sensor>の値。float[num_envs * nsensordata]、各envの並びはMuJoCoのd->sensordata(sensor_adr)と同一。
@@ -203,6 +207,17 @@ MJMLX_API const float* mjmlx_batched_get_sensordata(const MjmlxBatchedSim* sim, 
 MJMLX_API int mjmlx_batched_num_act(const MjmlxBatchedSim* sim);
 MJMLX_API void mjmlx_batched_get_act(const MjmlxBatchedSim* sim, float* act_out);
 MJMLX_API void mjmlx_batched_set_act(MjmlxBatchedSim* sim, const float* act);
+
+// mocap body(MJCF mocap="true")。mocap_pos/mocap_quatからxpos/xquatが決まる(自由度なし)。weld等式拘束のターゲットに使う。nmocap==0のモデルは従来と同じシェーダ・入力。
+// set/get: env_idx>=0でそのenv(pos[nmocap*3], quat[nmocap*4])、env_idx<0で全env(env主)。pos/quatはNULL可(その分は変更/取得しない)。resetでmocapはbody_pos/body_quatに戻る(mj_resetData)。戻り値: 0=OK, -1=不正/mocapなし。
+MJMLX_API int mjmlx_batched_num_mocap(const MjmlxBatchedSim* sim);
+MJMLX_API int mjmlx_batched_set_mocap(MjmlxBatchedSim* sim, int env_idx, const float* pos, const float* quat);
+MJMLX_API int mjmlx_batched_get_mocap(const MjmlxBatchedSim* sim, int env_idx, float* pos, float* quat);
+
+// keyframe(MJCF <keyframe>)からの初期化(mj_resetDataKeyframe相当)。key_ids[num_envs]: 0以上のenvだけそのkeyframeのqpos/qvel/act/mocap_pos/mocap_quat/ctrlをコピー(負は変更なし)。
+// ctrlはstepにctrl=NULLを渡したときに使われる。戻り値: 0=OK, -1=不正, -2=key idが範囲外。
+MJMLX_API int mjmlx_batched_num_keyframes(const MjmlxBatchedSim* sim);
+MJMLX_API int mjmlx_batched_reset_keyframe(MjmlxBatchedSim* sim, const int* key_ids);
 
 // Per-env state setters (for custom RSI resets with noise).
 MJMLX_API void mjmlx_batched_set_env_qpos(MjmlxBatchedSim* sim, int env_idx, const float* qpos, int nq);

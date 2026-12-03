@@ -1,0 +1,47 @@
+<mujoco model="mocap weld + keyframes">
+  <option timestep="0.002" gravity="0 0 -9.81" solver="Newton" iterations="50" tolerance="1e-10"/>
+  <default><geom contype="0" conaffinity="0"/></default>
+  <worldbody>
+    <geom type="plane" pos="0 0 -5" size="5 5 0.1" contype="1" conaffinity="1"/>
+    <!-- mocap body(weldのターゲット)。target2は子bodyが関節を持つ -->
+    <body name="target" mocap="true" pos="0.5 0 1" euler="0 0 20">
+      <geom type="box" size="0.03 0.03 0.03"/>
+    </body>
+    <!-- weldでtargetに追従する自由ボディ -->
+    <body name="hand" pos="0.5 0 1" euler="0 0 20">
+      <freejoint/>
+      <geom type="box" contype="1" conaffinity="1" size="0.04 0.03 0.02" mass="0.3"/>
+    </body>
+    <!-- connectでtarget2に先端が追従するアーム -->
+    <body name="L1" pos="-0.3 0.4 1.1">
+      <joint name="j1z" type="hinge" axis="0 0 1" damping="0.1"/>
+      <joint name="j1" type="hinge" axis="0 1 0" damping="0.1"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.015" mass="0.5"/>
+      <body name="L2" pos="0.3 0 0" euler="0 70 0">
+        <joint name="j2" type="hinge" axis="0 1 0" damping="0.1"/>
+        <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.015" mass="0.5"/>
+      </body>
+    </body>
+    <body name="target2" mocap="true" pos="0.1 0.4 0.9">
+      <geom type="sphere" size="0.02"/>
+      <body name="tchild" pos="0.1 0 0">
+        <joint name="cj" type="hinge" axis="0 1 0" damping="0.01"/>
+        <geom type="capsule" fromto="0 0 0 0.1 0 0" size="0.01" mass="0.1"/>
+      </body>
+    </body>
+  </worldbody>
+  <equality>
+    <weld name="follow" body1="target" body2="hand"/>
+    <connect name="reach" body1="L2" body2="target2" anchor="0.3 0 0"/>
+  </equality>
+  <actuator>
+    <motor name="m1" joint="j1" gear="1"/>
+    <general name="f2" joint="j2" dyntype="filter" dynprm="0.05" gainprm="2" biasprm="0 -2 0" ctrlrange="-1 1"/>
+  </actuator>
+  <!-- qpos: hand(7) j1z j1 j2 cj / qvel: 6+4 / act: 1 / ctrl: 2 / mocap: 2本 -->
+  <keyframe>
+    <key name="k0" qpos="0.5 0 1 1 0 0 0  0 0 0 0" ctrl="0 0" mpos="0.5 0 1  0 0.4 1.1" mquat="1 0 0 0  1 0 0 0"/>
+    <key name="k1" qpos="0.6 0.1 1.2 0.9239 0 0 0.3827  0.1 0.3 -0.4 0.2" qvel="0.1 0 0 0 0 0.2 0.1 0.2 0.1 0" act="0.1" ctrl="0.2 -0.3" mpos="0.6 0.1 1.2  0.1 0.4 1.0" mquat="0.9239 0 0 0.3827  0.9659 0 0.2588 0"/>
+    <key name="k2" qpos="0.3 -0.2 0.9 0.7071 0.7071 0 0  -0.1 -0.2 0.5 -0.3" qvel="0 0.1 0 0.3 0 0 0 0 0 0.1" act="-0.2" ctrl="-0.5 0.4" mpos="0.3 -0.2 0.9  -0.1 0.5 1.2" mquat="0.7071 0.7071 0 0  1 0 0 0"/>
+  </keyframe>
+</mujoco>

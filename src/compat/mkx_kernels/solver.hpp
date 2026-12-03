@@ -124,6 +124,8 @@ inline int solver_max_efc() { static const int v = getenv("MJMLX_MAX_EFC") ? ato
 // 小さいモデル(nv<=32)は拘束行列などをworkgroup共有メモリに置く。globalメモリのレイテンシ(数百cycle)が直列部分を支配するため。
 // 共有メモリに載せるため拘束行数の上限を下げる(超過分の接触は落ちる)。MJMLX_SOLVER_SHARED=0で無効。
 inline bool solver_use_shared(int nv) { static const bool on = !getenv("MJMLX_SOLVER_SHARED") || atoi(getenv("MJMLX_SOLVER_SHARED")) != 0; return on && nv <= 32; }
+// 拘束行が溢れたとき、接触を貫入の深い順に残す(既定on)。MJMLX_OVERFLOW_PRIORITY=0で従来(接触の並び順で打ち切り)。溢れない場合はどちらも同じ。
+inline bool solver_overflow_priority() { static const bool on = !getenv("MJMLX_OVERFLOW_PRIORITY") || atoi(getenv("MJMLX_OVERFLOW_PRIORITY")) != 0; return on; }
 inline int solver_max_efc_for(int nv) { return solver_use_shared(nv) ? std::min(solver_max_efc(), 72) : solver_max_efc(); }
 
 // H領域はCGの作業ベクトル(r,p,Ap)3本=3*nvも兼ねるため、nv<3でもあふれないようmax(nv*nv, 3*nv)とる。
@@ -590,22 +592,42 @@ for (int li = 0; li < NTLIM; li++) {
 )GLSL";
   }
 
-  ss << R"GLSL(
-int ncp = 0;
-{
-    // 各接触が使う拘束行数(ピラミッド錐でcondim>=3なら4行、他は1行、非アクティブは0)を先に数えて行オフセットを決める。
-    int r_run = nefc;
-    for (int ci = 0; ci < ncon && r_run < MAX_EFC_N - 10; ci++) {
+  // 接触ciが使う拘束行数nr_(ピラミッド錐でcondim>=3なら4行、他は1行、非アクティブは0)。行オフセット決定と超過時の選別で共有する。
+  const std::string rows_block = R"GLSL(
         int ci_o = int(con_off) + ci * CON_STRIDE;
         int pp_ = int(contact_data_in[ci_o+7]) * 18;
         bool act_ = contact_data_in[ci_o+6] < pair_props[pp_+3];
         int cd_ = int(pair_props[pp_+2]);
-        tg_crow0[ci] = r_run; ncp = ci + 1;
-        r_run += act_ ? (PYR_FULL ? (cd_ >= 2 ? 2*(cd_-1) : 1) : ELL_NROW) : 0;
-    }
-    tg_crow0[ncp] = r_run; tg_ncp = ncp; tg_nefc = r_run;
-}
-} // end if (tid == 0)
+        int nr_ = act_ ? (PYR_FULL ? (cd_ >= 2 ? 2*(cd_-1) : 1) : ELL_NROW) : 0;
+)GLSL";
+  ss << "int ncp = 0;\nint dropped_ = 0;\n{\n    int r_run = nefc;\n    for (int ci = 0; ci < ncon && r_run < MAX_EFC_N - 10; ci++) {\n"
+     << rows_block << "        tg_crow0[ci] = r_run; ncp = ci + 1;\n        r_run += nr_;\n    }\n    tg_crow0[ncp] = r_run;\n";
+  // 行が溢れたとき(ncp<ncon)だけ動く。通常は従来と同じ経路。拘束行の優先順位は、等式 > frictionloss > limit > 接触(行番号の前から確保済み)。接触は貫入が深い(dist小)ものから、残りの行に収まる分だけ採用する。
+  if(solver_overflow_priority()) {
+    ss << "    if (ncp < ncon) {\n"
+       << "        for (int ci = 0; ci < ncon; ci++) tg_crow0[ci] = 0;\n"  // 0=未採用 1=採用(後で行オフセットに置換)
+       << "        r_run = nefc;\n"
+       << "        while (r_run < MAX_EFC_N - 10) {\n"
+       << "            int best_ = -1; float bd_ = 1e30f;\n"
+       << "            for (int ci = 0; ci < ncon; ci++) {\n                if (tg_crow0[ci] != 0) continue;\n" << rows_block
+       << "                if (nr_ == 0) continue;\n"
+       << "                float d_ = contact_data_in[ci_o+6];\n                if (d_ < bd_) { bd_ = d_; best_ = ci; }\n            }\n"
+       << "            if (best_ < 0) break;\n"
+       << "            tg_crow0[best_] = 1;\n"
+       << "            { int ci = best_;\n" << rows_block << "            r_run += nr_; }\n"
+       << "        }\n"
+       << "        int rr_ = nefc;\n"
+       << "        for (int ci = 0; ci < ncon; ci++) {\n            bool keep_ = tg_crow0[ci] != 0;\n" << rows_block
+       << "            tg_crow0[ci] = rr_;\n            if (keep_) rr_ += nr_; else if (nr_ > 0) dropped_++;\n        }\n"
+       << "        tg_crow0[ncon] = rr_; ncp = ncon; r_run = rr_;\n"
+       << "    }\n";
+  } else {
+    ss << "    for (int ci = ncp; ci < ncon; ci++) {\n" << rows_block << "        if (nr_ > 0) dropped_++;\n    }\n";
+  }
+  ss << "    tg_ncp = ncp; tg_nefc = r_run;\n}\n"
+     << "overflow_out[bid] = float(dropped_);\n"
+     << "} // end if (tid == 0)\n";
+  ss << R"GLSL(
 barrier(); memoryBarrierBuffer(); memoryBarrierShared();
 // 接触ごとの拘束行を並列(スレッド=接触)に組む。jacp_tmpはスレッド専用領域。
 for (int ci = int(tid); ci < tg_ncp; ci += NV) {
@@ -1204,7 +1226,7 @@ if (tid == 0u) {
   if(ntlim + ntfl + nteq > 0) { in_names.push_back("ten_in"); in_names.push_back("tlim_tab"); in_names.push_back("tfric_tab"); }
   if(!cw.empty()) { in_names.push_back("cw_tab"); in_names.push_back("bxpos_in"); in_names.push_back("bxmat_in"); in_names.push_back("bxquat_in"); }
   if(rand) in_names.push_back("fric_scale");
-  return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out"}, ss.str(), header);
+  return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, ss.str(), header);
 }
 
 

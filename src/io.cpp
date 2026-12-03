@@ -429,6 +429,7 @@ static Model convert_model(mjModel* m) {
         model.geom_solref = to_mx_f2(m->geom_solref, (int)m->ngeom, 2);
         model.geom_solimp = to_mx_f2(m->geom_solimp, (int)m->ngeom, 5);
         model.geom_priority = to_mx_i(m->geom_priority, (int)m->ngeom);
+        model.geom_fluid = to_mx_f2(m->geom_fluid, (int)m->ngeom, 12);
         model.geom_margin = to_mx_f(m->geom_margin, (int)m->ngeom);
         model.geom_gap = to_mx_f(m->geom_gap, (int)m->ngeom);
         model.geom_contype = to_mx_i(m->geom_contype, (int)m->ngeom);
@@ -579,8 +580,6 @@ static void validate_model(const mjModel* m) {
         if (unsupported)
             fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms that can collide with ellipsoid/cylinder/mesh/hfield/sdf geoms -- the batched GPU collision kernel supports hfield only against sphere/capsule/box (those other pairs give no contacts; cameras still render them).\n");
     }
-    if (m->opt.density != 0 || m->opt.viscosity != 0 || m->opt.wind[0] != 0 || m->opt.wind[1] != 0 || m->opt.wind[2] != 0)
-        fprintf(stderr, "[mjmlx WARNING] opt.wind/density/viscosity are non-zero -- fluid forces are not computed (ignored).\n");
 
     // sensorはbatched経路(mjmlx_batched_get_sensordata)のみ対応。単体経路では計算しない。
     if (m->nsensor > 0)
