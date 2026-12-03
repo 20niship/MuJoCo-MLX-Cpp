@@ -665,6 +665,7 @@ using KernelFn = mkx::fast::Kernel<>;
 
 struct BatchedStepContext {
     std::shared_ptr<EnvRand> er;  // nullptrならランダム化なし(カーネルは従来のまま)
+    std::shared_ptr<MocapBuf> mocap;  // nullptrならmocapなし(運動学カーネルは従来のまま)
     std::optional<KernelFn> kin_kernel;
     std::optional<KernelFn> euler_kernel;
     std::optional<KernelFn> euler_devmem_kernel;
@@ -737,9 +738,18 @@ struct BatchedStepContext {
     int nbody = 0, njnt = 0, nq = 0, nv = 0, nu = 0, ngeom = 0;
 };
 
-static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr, bool cfrc_wrench = false) {
+// 運動学カーネルの入力(mocapがあるモデルだけ末尾にmocap配列を足す)
+static std::vector<mx::array> kin_inputs(const BatchedStepContext& c, const mx::array& qpos_flat) {
+    std::vector<mx::array> v = {c.body_parentid, c.body_pos, c.body_quat, c.body_ipos, c.body_iquat, c.body_jntadr, c.body_jntnum,
+        c.jnt_type_arr, c.jnt_qposadr_arr, c.jnt_pos_arr, c.jnt_axis_arr, c.qpos0, c.geom_bodyid_arr, c.geom_pos_arr, c.geom_quat_arr, qpos_flat};
+    if (c.mocap) v.push_back(c.mocap->arr);
+    return v;
+}
+
+static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false) {
     auto ctx = std::make_shared<BatchedStepContext>();
     ctx->er = er;
+    ctx->mocap = mocap;
     ctx->nbody = m.nbody;
     ctx->njnt = m.njnt;
     ctx->nq = m.nq;
@@ -782,7 +792,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     // large, we skip the GPU kernel and fall back to the scalar CPU path.
     int stack_bytes = m.nbody * 7 * 4;
     if (stack_bytes <= 24000) {
-        ctx->kin_kernel = mkx_kernels::make_kinematics_kernel(m.nbody, m.njnt, m.nq, m.ngeom);
+        ctx->kin_kernel = mkx_kernels::make_kinematics_kernel(m.nbody, m.njnt, m.nq, m.ngeom, mocap ? mocap->body : std::vector<int>{});
     }
 
     // Extract joint integration plan (shared by both euler kernel variants)
@@ -1101,9 +1111,10 @@ make_rk4_step(const std::shared_ptr<BatchedStepContext>& ctx, int B, int nq, int
 
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override, const void* owner,
-                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, bool cfrc_wrench) {
+                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, std::shared_ptr<MocapBuf> mocap, bool cfrc_wrench) {
     m.init_cache();
-    auto ctx = build_context(m, solver_iterations_override, env_rand, cfrc_wrench);
+    auto ctx = build_context(m, solver_iterations_override, env_rand, mocap, cfrc_wrench);
+    if (mocap && !ctx->kin_kernel) throw std::runtime_error("mocap needs the GPU kinematics kernel");
     if (env_rand && !ctx->uses_gpu_forward) throw std::runtime_error("domain_rand needs the GPU forward kernel (the model must have collision pairs)");
     int B = num_envs;
 
@@ -1142,9 +1153,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                     (ng > 0) ? mx::Shape{B * ng * 3} : mx::Shape{1}, (ng > 0) ? mx::Shape{B * ng * 9} : mx::Shape{1},
                 };
                 auto raw = (*ctx->kin_kernel)(
-                    mx::fast::kernel_inputs({ctx->body_parentid, ctx->body_pos, ctx->body_quat, ctx->body_ipos, ctx->body_iquat,
-                     ctx->body_jntadr, ctx->body_jntnum, ctx->jnt_type_arr, ctx->jnt_qposadr_arr, ctx->jnt_pos_arr, ctx->jnt_axis_arr,
-                     ctx->qpos0, ctx->geom_bodyid_arr, ctx->geom_pos_arr, ctx->geom_quat_arr, mx::astype(mx::flatten(qpos), mx::float32)}),
+                    mx::fast::kernel_inputs(kin_inputs(*ctx, mx::astype(mx::flatten(qpos), mx::float32))),
                     mx::fast::kernel_shapes(shapes),
                     std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "KIN", 64u), 1, 1});
                 return mx::fast::kernel_outputs(raw);
@@ -1211,14 +1220,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 (ng > 0) ? mx::Shape{B * ng * 9} : mx::Shape{1},
             };
             auto kin_raw = (*ctx->kin_kernel)(
-                mx::fast::kernel_inputs({ctx->body_parentid, ctx->body_pos, ctx->body_quat,
-                 ctx->body_ipos, ctx->body_iquat,
-                 ctx->body_jntadr, ctx->body_jntnum,
-                 ctx->jnt_type_arr, ctx->jnt_qposadr_arr,
-                 ctx->jnt_pos_arr, ctx->jnt_axis_arr,
-                 ctx->qpos0,
-                 ctx->geom_bodyid_arr, ctx->geom_pos_arr, ctx->geom_quat_arr,
-                 qpos_flat}),
+                mx::fast::kernel_inputs(kin_inputs(*ctx, qpos_flat)),
                 mx::fast::kernel_shapes(kin_shapes),
                 std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "KIN", 64u), 1, 1}
             );
@@ -1251,6 +1253,8 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             mx::array ten_flat = mx::zeros({1});  // forwardのten_out(implicitのtendon経由Dに使う)
             mx::array solver_qacc = mx::zeros({1});
             bool have_solver_qacc = false;
+            bool have_ovf = false;
+            mx::array ovf_coll = mx::zeros({1}), ovf_solver = mx::zeros({1});  // 上限超過で落とした接触数(env別)。GPU衝突+ソルバ経路でだけ有効
             mx::array cfrc_ext_flat = mx::zeros({1});  // 接触が無い経路でだけ下でB*nb*6のゼロ配列にする(毎substep 1.4MBのホストでのゼロ埋めは約250us)
             mx::array subtree_com_out = mx::zeros({1});
             mx::array cinert_out = mx::zeros({1});
@@ -1325,14 +1329,17 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         if (ctx->coll_has_hfield) coll_in.push_back(ctx->coll_hf_data);
                         auto coll_raw = (*ctx->collision_kernel)(
                             mx::fast::kernel_inputs(coll_in),
-                            mx::fast::kernel_shapes({{con_buf_sz}, {B}}),
+                            mx::fast::kernel_shapes({{con_buf_sz}, {B}, {B}}),
                             std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
                         );
                         // shapeはcon_buf_sz(=B*MAX_CONTACTS_PER_ENV*CONTACT_STRIDE)固定のため永続化(issue #14)。
                         MX_MARK_PERSISTENT(coll_raw[0], owner);
                         MX_MARK_PERSISTENT(coll_raw[1], owner);
+                        MX_MARK_PERSISTENT(coll_raw[2], owner);
                         coll = mx::fast::kernel_outputs(coll_raw);
                         prof_stage("collision", coll);
+                        ovf_coll = coll[2];
+                        have_ovf = true;
                     }
 
                     if (ctx->uses_gpu_solver) {
@@ -1352,7 +1359,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             if (ctx->er) solver_in.push_back(ctx->er->fric_a);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
-                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}}),
+                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
                                 std::array<uint32_t, 3>{static_cast<uint32_t>(B * nv), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(nv), 1, 1}
                             );
                             // shapeは毎step固定のため永続化(issue #14)。
@@ -1360,8 +1367,10 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             MX_MARK_PERSISTENT(solver_raw[1], owner);
                             MX_MARK_PERSISTENT(solver_raw[2], owner);
                             MX_MARK_PERSISTENT(solver_raw[3], owner);
+                            MX_MARK_PERSISTENT(solver_raw[4], owner);
                             solver = mx::fast::kernel_outputs(solver_raw);
                             solver_qacc = solver[3];
+                            ovf_solver = solver[4];
                             have_solver_qacc = true;
                         }
                         qfrc_constraint_flat = solver[0];
@@ -1449,7 +1458,8 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             std::vector<mx::array> out = {new_qpos, new_qvel, xpos_out, xquat_out,
                     subtree_com_out, cinert_out, cvel_out,
                     qfrc_actuator_out, cfrc_ext_out};
-            if constexpr (kRk4) out.push_back(euler[2]);  // この状態のqacc(AoS、B*nv)
+            if constexpr (kRk4) out.push_back(euler[2]);  // この状態のqacc(AoS、B*nv)。RK4は[9]を固定で読むので超過カウンタより前
+            if (have_ovf) { out.push_back(ovf_coll); out.push_back(ovf_solver); }
             return out;
         };
         };
@@ -1720,8 +1730,26 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 er->upload();
                 handle->sim.env_rand = er;
             }
+            if (model->mj_model && model->mj_model->nmocap > 0) {
+                const mjModel* mm = model->mj_model;
+                auto mc = std::make_shared<mjmlx::MocapBuf>();
+                mc->B = B; mc->nmocap = (int)mm->nmocap;
+                mc->body.assign(mc->nmocap, 0);
+                mc->init.assign((size_t)mc->nmocap * 7, 0.f);
+                for (int b = 0; b < mm->nbody; b++) {
+                    int k = mm->body_mocapid[b];
+                    if (k < 0) continue;
+                    mc->body[k] = b;
+                    for (int i = 0; i < 3; i++) mc->init[k * 7 + i] = (float)mm->body_pos[b * 3 + i];
+                    for (int i = 0; i < 4; i++) mc->init[k * 7 + 3 + i] = (float)mm->body_quat[b * 4 + i];
+                }
+                mc->host.resize((size_t)B * mc->nmocap * 7);
+                for (int e = 0; e < B; e++) std::copy(mc->init.begin(), mc->init.end(), mc->host.begin() + (size_t)e * mc->nmocap * 7);
+                mc->upload();
+                handle->sim.mocap = mc;
+            }
             handle->sim.compiled_step = mjmlx::make_batched_step(
-                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, config->cfrc_wrench != 0);
+                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, handle->sim.mocap, config->cfrc_wrench != 0);
             handle->mj_model = model->mj_model;
             handle->sim.sensor = mjmlx::make_sensor_ctx(model->mj_model, B);
             mjmlx::setup_activation(handle->sim, model->model);
@@ -1731,6 +1759,21 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
     } catch (const std::exception& e) {
         fprintf(stderr, "mjmlx_batched_create error: %s\n", e.what());
         return nullptr;
+    }
+}
+
+// MJMLX_WARN_OVERFLOW=1のときだけ、step毎に超過カウンタをevalして(同期あり)初回超過で1回だけstderrに警告する。既定では何もしない。
+static bool warn_overflow_on() { static const bool on = getenv("MJMLX_WARN_OVERFLOW") && atoi(getenv("MJMLX_WARN_OVERFLOW")) != 0; return on; }
+static void check_overflow_warn(const mjmlx::BatchedSim& s) {
+    static bool warned = false;
+    if (warned || s.overflow_coll.size() != s.num_envs || s.overflow_solver.size() != s.num_envs) return;
+    mx::array c = s.overflow_coll, v = s.overflow_solver;
+    mx::eval(c, v);
+    double tc = 0, tv = 0; int ne = 0;
+    for (int e = 0; e < s.num_envs; e++) { tc += c.data<float>()[e]; tv += v.data<float>()[e]; if (c.data<float>()[e] + v.data<float>()[e] > 0) ne++; }
+    if (tc + tv > 0) {
+        warned = true;
+        fprintf(stderr, "[mjmlx WARNING] contact overflow: %d env(s), %.0f contact(s) dropped by collision buffer (max %d/env), %.0f by solver rows (shallowest penetrations dropped first). Raise MJMLX_MAX_EFC or reduce contacts. See mjmlx_batched_get_contact_overflow.\n", ne, tc, mjmlx::MAX_CONTACTS_PER_ENV, tv);
     }
 }
 
@@ -1754,7 +1797,7 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
     // 同じctrlをn回使うので配列は1つだけ作る(substepごとに作るとホスト->GPU転送のたびにキューの完了待ちが入る)
     mx::array ctrl = (ctrl_flat && nu > 0)
         ? mx::reshape(mx::array(ctrl_flat, {B * nu}, mx::float32), {B, nu})
-        : mx::zeros({B, ctrl_dim});
+        : (s.ctrl_held.size() > 0 ? s.ctrl_held : mx::zeros({B, ctrl_dim}));
 
     for (int i = 0; i < n; i++) {
         if (s.sensor) mjmlx::sensor_before_step(*s.sensor, s);
@@ -1774,6 +1817,8 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
         if (results.size() > 6) s.cvel = results[6];
         if (results.size() > 7) s.qfrc_actuator = results[7];
         if (results.size() > 8) s.cfrc_ext = results[8];
+        if (results.size() > 10) { s.overflow_coll = results[9]; s.overflow_solver = results[10]; }
+        if (warn_overflow_on()) check_overflow_warn(s);
     }
 }
 
@@ -1937,6 +1982,19 @@ MJMLX_API const float* mjmlx_batched_get_qfrc_actuator(const MjmlxBatchedSim* si
     mx::eval(sim->sim.qfrc_actuator);
     if (n_out) *n_out = sim->sim.num_envs * sim->sim.model->nv;
     return (sim->sim.qfrc_actuator.size() > 0) ? sim->sim.qfrc_actuator.data<float>() : nullptr;
+}
+
+// 直近のstepで上限超過のため落とした接触数をenv別に返す。coll_out: 衝突カーネルのバッファ(128/env)あふれ、solver_out: ソルバの拘束行(72/256)あふれ(各B要素、不要ならNULL)。
+// 呼ぶとevalして同期するので毎stepは呼ばないこと。戻り値: 0=成功, -1=無効(CPUモード/GPU衝突+ソルバ経路でない)。
+MJMLX_API int mjmlx_batched_get_contact_overflow(const MjmlxBatchedSim* sim, float* coll_out, float* solver_out) {
+    if (!sim || sim->cpu_mode) return -1;
+    const auto& s = sim->sim;
+    if (s.overflow_coll.size() != s.num_envs || s.overflow_solver.size() != s.num_envs) return -1;
+    mx::array c = s.overflow_coll, v = s.overflow_solver;
+    mx::eval(c, v);
+    if (coll_out) std::copy(c.data<float>(), c.data<float>() + s.num_envs, coll_out);
+    if (solver_out) std::copy(v.data<float>(), v.data<float>() + s.num_envs, solver_out);
+    return 0;
 }
 
 MJMLX_API const float* mjmlx_batched_get_cfrc_ext(const MjmlxBatchedSim* sim, int* n_out) {
@@ -2205,6 +2263,12 @@ MJMLX_API void mjmlx_batched_reset(MjmlxBatchedSim* sim, const int* reset_mask) 
 
     s.qpos = mx::reshape(mx::array(qp.data(), {B * nq}, mx::float32), {B, nq});
     s.qvel = mx::reshape(mx::array(qv.data(), {B * nv}, mx::float32), {B, nv});
+    if (s.mocap) {  // mj_resetDataと同じく、mocapはbody_pos/body_quatに戻る
+        auto& mc = *s.mocap;
+        size_t n = (size_t)mc.nmocap * 7;
+        for (int i = 0; i < B; i++) if (reset_mask[i]) std::copy(mc.init.begin(), mc.init.end(), mc.host.begin() + i * n);
+        mc.upload();
+    }
     if (s.act_step) {
         int na = s.model->na;
         mx::eval(s.act);
@@ -2213,6 +2277,114 @@ MJMLX_API void mjmlx_batched_reset(MjmlxBatchedSim* sim, const int* reset_mask) 
             if (reset_mask[i]) std::fill(ac.begin() + i * na, ac.begin() + (i + 1) * na, 0.0f);
         s.act = mx::reshape(mx::array(ac.data(), {B * na}, mx::float32), {B, na});
     }
+}
+
+MJMLX_API int mjmlx_batched_num_mocap(const MjmlxBatchedSim* sim) {
+    if (!sim) return 0;
+    return sim->cpu_mode ? sim->cpu_model->nmocap : (sim->sim.mocap ? sim->sim.mocap->nmocap : 0);
+}
+
+// env_idx>=0: そのenvの nmocap*3 / nmocap*4。env_idx<0: 全env分(env主: [env][nmocap][3 or 4])。
+MJMLX_API int mjmlx_batched_set_mocap(MjmlxBatchedSim* sim, int env_idx, const float* pos, const float* quat) {
+    if (!sim) return -1;
+    const int nm = mjmlx_batched_num_mocap(sim), B = sim->cpu_mode ? (int)sim->cpu_datas.size() : sim->sim.num_envs;
+    if (nm == 0 || env_idx >= B) return -1;
+    const int e0 = env_idx < 0 ? 0 : env_idx, e1 = env_idx < 0 ? B : env_idx + 1;
+    for (int e = e0; e < e1; e++) {
+        const size_t o = (size_t)(e - e0);
+        if (sim->cpu_mode) {
+            mjData* d = sim->cpu_datas[e];
+            if (pos) for (int i = 0; i < nm * 3; i++) d->mocap_pos[i] = pos[o * nm * 3 + i];
+            if (quat) for (int i = 0; i < nm * 4; i++) d->mocap_quat[i] = quat[o * nm * 4 + i];
+        } else {
+            auto& h = sim->sim.mocap->host;
+            for (int k = 0; k < nm; k++) {
+                if (pos) for (int i = 0; i < 3; i++) h[((size_t)e * nm + k) * 7 + i] = pos[(o * nm + k) * 3 + i];
+                if (quat) for (int i = 0; i < 4; i++) h[((size_t)e * nm + k) * 7 + 3 + i] = quat[(o * nm + k) * 4 + i];
+            }
+        }
+    }
+    if (!sim->cpu_mode) sim->sim.mocap->upload();
+    return 0;
+}
+
+MJMLX_API int mjmlx_batched_get_mocap(const MjmlxBatchedSim* sim, int env_idx, float* pos, float* quat) {
+    if (!sim) return -1;
+    const int nm = mjmlx_batched_num_mocap(sim), B = sim->cpu_mode ? (int)sim->cpu_datas.size() : sim->sim.num_envs;
+    if (nm == 0 || env_idx >= B) return -1;
+    const int e0 = env_idx < 0 ? 0 : env_idx, e1 = env_idx < 0 ? B : env_idx + 1;
+    for (int e = e0; e < e1; e++) {
+        const size_t o = (size_t)(e - e0);
+        for (int k = 0; k < nm; k++) {
+            if (sim->cpu_mode) {
+                const mjData* d = sim->cpu_datas[e];
+                if (pos) for (int i = 0; i < 3; i++) pos[(o * nm + k) * 3 + i] = (float)d->mocap_pos[k * 3 + i];
+                if (quat) for (int i = 0; i < 4; i++) quat[(o * nm + k) * 4 + i] = (float)d->mocap_quat[k * 4 + i];
+            } else {
+                const auto& h = sim->sim.mocap->host;
+                if (pos) for (int i = 0; i < 3; i++) pos[(o * nm + k) * 3 + i] = h[((size_t)e * nm + k) * 7 + i];
+                if (quat) for (int i = 0; i < 4; i++) quat[(o * nm + k) * 4 + i] = h[((size_t)e * nm + k) * 7 + 3 + i];
+            }
+        }
+    }
+    return 0;
+}
+
+MJMLX_API int mjmlx_batched_num_keyframes(const MjmlxBatchedSim* sim) {
+    if (!sim) return 0;
+    const mjModel* m = sim->cpu_mode ? sim->cpu_model : sim->mj_model;
+    return m ? (int)m->nkey : 0;
+}
+
+// mj_resetDataKeyframeのbatched版。key_ids[env]が0以上のenvだけ、そのkeyframeのqpos/qvel/act/mocap/ctrlをコピーする(負のenvは変更しない)。
+// ctrlはstepにctrl=NULLを渡したときに使われる(stepがctrlを引数で受ける設計のため)。戻り値: 0=OK, -1=不正, -2=key idが範囲外。
+MJMLX_API int mjmlx_batched_reset_keyframe(MjmlxBatchedSim* sim, const int* key_ids) {
+    if (!sim || !key_ids) return -1;
+    const mjModel* mm = sim->cpu_mode ? sim->cpu_model : sim->mj_model;
+    if (!mm) return -1;
+    const int B = sim->cpu_mode ? (int)sim->cpu_datas.size() : sim->sim.num_envs;
+    for (int e = 0; e < B; e++) if (key_ids[e] >= mm->nkey) return -2;
+    if (sim->cpu_mode) {
+        for (int e = 0; e < B; e++) if (key_ids[e] >= 0) mj_resetDataKeyframe(mm, sim->cpu_datas[e], key_ids[e]);
+        cpu_gather_state(sim);
+        return 0;
+    }
+    auto& s = sim->sim;
+    const int nq = mm->nq, nv = mm->nv, nu = mm->nu, na = mm->na, nm = (int)mm->nmocap, ncd = std::max(nu, 1);
+    mx::eval(s.qpos, s.qvel);
+    std::vector<float> qp(s.qpos.data<float>(), s.qpos.data<float>() + (size_t)B * nq);
+    std::vector<float> qv(s.qvel.data<float>(), s.qvel.data<float>() + (size_t)B * nv);
+    std::vector<float> ac, ct;
+    const bool has_act = s.act_step && na > 0;
+    if (has_act) { mx::eval(s.act); ac.assign(s.act.data<float>(), s.act.data<float>() + (size_t)B * na); }
+    const bool has_ctrl = nu > 0;
+    if (has_ctrl) {
+        if (s.ctrl_held.size() > 0) { mx::eval(s.ctrl_held); ct.assign(s.ctrl_held.data<float>(), s.ctrl_held.data<float>() + (size_t)B * ncd); }
+        else ct.assign((size_t)B * ncd, 0.f);
+    }
+    std::vector<int> reset_one(B, 0);
+    for (int e = 0; e < B; e++) {
+        const int k = key_ids[e];
+        if (k < 0) continue;
+        reset_one[e] = 1;
+        for (int i = 0; i < nq; i++) qp[(size_t)e * nq + i] = (float)mm->key_qpos[(size_t)k * nq + i];
+        for (int i = 0; i < nv; i++) qv[(size_t)e * nv + i] = (float)mm->key_qvel[(size_t)k * nv + i];
+        if (has_act) for (int i = 0; i < na; i++) ac[(size_t)e * na + i] = (float)mm->key_act[(size_t)k * na + i];
+        if (has_ctrl) for (int i = 0; i < nu; i++) ct[(size_t)e * ncd + i] = (float)mm->key_ctrl[(size_t)k * nu + i];
+        if (s.mocap) {
+            for (int j = 0; j < nm; j++) {
+                for (int i = 0; i < 3; i++) s.mocap->host[((size_t)e * nm + j) * 7 + i] = (float)mm->key_mpos[((size_t)k * nm + j) * 3 + i];
+                for (int i = 0; i < 4; i++) s.mocap->host[((size_t)e * nm + j) * 7 + 3 + i] = (float)mm->key_mquat[((size_t)k * nm + j) * 4 + i];
+            }
+        }
+    }
+    if (s.sensor) mjmlx::sensor_mark_reset(*s.sensor, reset_one.data(), B);
+    s.qpos = mx::reshape(mx::array(qp.data(), {B * nq}, mx::float32), {B, nq});
+    s.qvel = mx::reshape(mx::array(qv.data(), {B * nv}, mx::float32), {B, nv});
+    if (has_act) s.act = mx::reshape(mx::array(ac.data(), {B * na}, mx::float32), {B, na});
+    if (has_ctrl) s.ctrl_held = mx::reshape(mx::array(ct.data(), {B * ncd}, mx::float32), {B, ncd});
+    if (s.mocap) s.mocap->upload();
+    return 0;
 }
 
 MJMLX_API int mjmlx_batched_num_act(const MjmlxBatchedSim* sim) {

@@ -280,6 +280,20 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_mocap_keyframe tests/test_mocap_keyframe.cpp)
+    target_link_libraries(test_mocap_keyframe PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_mocap_keyframe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_contact_overflow tests/test_contact_overflow.cpp)
+    target_link_libraries(test_contact_overflow PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_contact_overflow PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_fluid_gpu tests/test_fluid_gpu.cpp)
     target_link_libraries(test_fluid_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_fluid_gpu PRIVATE
@@ -479,6 +493,12 @@ if(MJMLX_BUILD_TESTS)
 
     # ball関節のlimit(range[1]=最大角のcone制約)のGPUバッチ vs MuJoCo C。limit無効のCPUとも違うこと。
     add_test(NAME ball_limit COMMAND test_ball_limit ${_M}/ball_limit.xml)
+
+    # 接触数/拘束行の上限超過(issue #53): 貫入の深い接触を残す・超過カウンタ・警告。legacyは従来方式(MJMLX_OVERFLOW_PRIORITY=0)、warnはMJMLX_WARN_OVERFLOW=1。
+    add_test(NAME contact_overflow COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml)
+    add_test(NAME contact_overflow_legacy COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml legacy)
+    add_test(NAME contact_overflow_warn COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml warn)
+    set_tests_properties(contact_overflow contact_overflow_legacy contact_overflow_warn PROPERTIES LABELS "correctness")
     set_tests_properties(ball_limit PROPERTIES LABELS "correctness")
 
     # actuatorのactivation動力学(FILTER/FILTEREXACT/INTEGRATOR+actrange)のGPUバッチ vs MuJoCo C(mj_step)。
@@ -515,6 +535,10 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME implicit_tendon_damper COMMAND test_implicit_gpu ${_M}/implicit_tendon_damper.xml)
     add_test(NAME implicit_gain2 COMMAND test_implicit_gpu ${_M}/implicit_gain2.xml)
     set_tests_properties(implicit_joint_pd implicit_tendon_actuator implicit_tendon_damper implicit_gain2 PROPERTIES LABELS "correctness")
+
+    # mocap body(weld/connectのターゲットを毎step動かす)と keyframe リセット(env別のkey)のGPUバッチ vs MuJoCo C。
+    add_test(NAME mocap_keyframe COMMAND test_mocap_keyframe ${_M}/mocap_keyframe.xml --steps 400)
+    set_tests_properties(mocap_keyframe PROPERTIES LABELS "correctness")
 
     # 流体力(density/viscosity/wind): inertia-boxモデルとellipsoidモデル(fluidshape/fluidcoef)。--min-effect: 流体無効のMuJoCo Cと十分違うこと。
     add_test(NAME fluid_inertiabox_gpu COMMAND test_fluid_gpu ${_M}/fluid_inertiabox.xml --steps 300 --min-effect 0.05)

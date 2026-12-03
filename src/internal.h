@@ -582,6 +582,16 @@ struct EnvRand {
     void upload();
 };
 
+// mocap body(nmocap>0のモデルだけ作る)。host主(env主AoS: [env][mocapid][pos3,quat4])で、upload()がGPUへ上げる配列arrを作り直す。運動学カーネルが読む。
+struct MocapBuf {
+    int B = 0, nmocap = 0;
+    std::vector<int> body;       // mocapid -> body id
+    std::vector<float> init;     // 初期値(1env分 nmocap*7: body_pos/body_quat。mj_resetDataと同じ)
+    std::vector<float> host;     // B*nmocap*7
+    mx::array arr = mx::array({});
+    void upload() { arr = mx::array(host.data(), {B * nmocap * 7}, mx::float32); mx::eval(arr); }
+};
+
 struct BatchedSim {
     const Model* model;
     int num_envs;
@@ -599,6 +609,7 @@ struct BatchedSim {
     mx::array cvel = mx::array({});          // (B, nbody, 6)
     mx::array qfrc_actuator = mx::array({}); // (B, nv)
     mx::array cfrc_ext = mx::array({});      // (B, nbody, 6)
+    mx::array overflow_coll = mx::array({}), overflow_solver = mx::array({});  // 直近stepで上限超過により落とした接触数(B)。GPU衝突+ソルバ経路のみ
 
     // Compiled+vmapped step function
     std::function<std::vector<mx::array>(const std::vector<mx::array>&)> compiled_step;
@@ -615,6 +626,11 @@ struct BatchedSim {
     // actuatorのactivation(B, na)。act_stepはna>0かつ動力学ありのactuatorがある時だけ設定され、{ctrl, act}から{forwardに渡すctrl, 次のact}を返す
     mx::array act = mx::array({});
     std::function<std::vector<mx::array>(const mx::array&, const mx::array&)> act_step;
+
+    // mocap body(nmocap>0のときだけ非null)
+    std::shared_ptr<MocapBuf> mocap;
+    // mjmlx_batched_reset_keyframeが設定するctrl(B, max(nu,1))。stepにctrl=NULLを渡したときに使う(空ならゼロ)。
+    mx::array ctrl_held = mx::array({});
 };
 
 // sensor.cpp
@@ -673,7 +689,7 @@ std::pair<mx::array, mx::array> jac(const Model& m, const Data& d,
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
                   std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr,
-                  std::shared_ptr<EnvRand> env_rand = nullptr, bool cfrc_wrench = false);
+                  std::shared_ptr<EnvRand> env_rand = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false);
 
 // ── Vmap-compatible functions (pure MLX graph, no eval/data) ──
 
