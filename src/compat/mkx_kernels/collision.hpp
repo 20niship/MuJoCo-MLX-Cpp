@@ -30,7 +30,7 @@ inline std::string hfield_float_lit(float v) {
 inline std::string make_hfield_function(int t2, int max_con, const std::string& gjk_src) {
   std::ostringstream o;
   o << "#define HFT " << t2 << "\n"
-    << "int mjmlx_hf_T" << t2 << "(uint bid, uint NBATCH, int g1, int g2, float pair_margin, float pid, int ncon, int hid) {\n"
+    << "int mjmlx_hf_T" << t2 << "(uint bid, uint NBATCH, int g1, int g2, float pair_margin, float pid, int ncon, inout int ndet, int hid) {\n"
     << "  const int MAX_CON = " << max_con << ";\n"
     << "  uint con_off = bid * uint(MAX_CON) * 8u;\n"
     << R"GLSL(
@@ -82,12 +82,8 @@ inline std::string make_hfield_function(int t2, int max_con, const std::string& 
       vec3 cl = vec3(c_pos[0], c_pos[1], c_pos[2]), nl = vec3(c_norm[0], c_norm[1], c_norm[2]);
       vec3 cw = vec3(HR[0]*cl.x+HR[1]*cl.y+HR[2]*cl.z, HR[3]*cl.x+HR[4]*cl.y+HR[5]*cl.z, HR[6]*cl.x+HR[7]*cl.y+HR[8]*cl.z) + hp;
       vec3 nw = vec3(HR[0]*nl.x+HR[1]*nl.y+HR[2]*nl.z, HR[3]*nl.x+HR[4]*nl.y+HR[5]*nl.z, HR[6]*nl.x+HR[7]*nl.y+HR[8]*nl.z);
-      int idx = int(con_off) + ncon * 8;
-      contact_data[idx+0]=cw.x; contact_data[idx+1]=cw.y; contact_data[idx+2]=cw.z;
-      contact_data[idx+3]=nw.x; contact_data[idx+4]=nw.y; contact_data[idx+5]=nw.z;
-      contact_data[idx+6]=c_dist;
-      contact_data[idx+7]=pid;
-      ncon++; nloc++;
+      mjmlx_push_contact(ncon, ndet, int(con_off), MAX_CON, cw, nw, c_dist, int(pid));
+      nloc++;
     }
   }
   return ncon;
@@ -101,6 +97,30 @@ inline mkx::fast::Kernel<> make_collision_kernel(int ng, int npairs, int max_con
                                                 int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr,
                                                 const HfieldHost* hf = nullptr) {
   const int contact_stride = 8;
+
+  // 接触バッファ(MAX_CON個)が満杯のとき、貫入が最も浅い(dist最大)既存接触より新規が深ければ入れ替える(既定on)。MJMLX_OVERFLOW_PRIORITY=0で従来(後から来た接触を捨てる)。
+  // 満杯にならない場合はどちらも同じ。入れ替えは満杯のときだけ走るので通常ケースの追加コストは検出数ndetのカウントのみ。
+  static const bool overflow_priority = !getenv("MJMLX_OVERFLOW_PRIORITY") || atoi(getenv("MJMLX_OVERFLOW_PRIORITY")) != 0;
+  std::string push_fn = R"GLSL(
+void mjmlx_push_contact(inout int ncon, inout int ndet, int con_off, int max_con, vec3 p, vec3 n, float d, int pair) {
+    ndet++;
+    int slot = ncon;
+    if (ncon >= max_con) {
+)GLSL";
+  push_fn += overflow_priority ? R"GLSL(
+        slot = -1; float wd = d;
+        for (int k = 0; k < max_con; k++) { float dk = contact_data[con_off + k*8 + 6]; if (dk > wd) { wd = dk; slot = k; } }
+        if (slot < 0) return;
+)GLSL" : "        return;\n";
+  push_fn += R"GLSL(
+    } else ncon++;
+    int idx = con_off + slot * 8;
+    contact_data[idx+0]=p.x; contact_data[idx+1]=p.y; contact_data[idx+2]=p.z;
+    contact_data[idx+3]=n.x; contact_data[idx+4]=n.y; contact_data[idx+5]=n.z;
+    contact_data[idx+6]=d;
+    contact_data[idx+7]=float(pair);
+}
+)GLSL";
 
   std::string header = R"GLSL(
 vec3 msl_cross(vec3 a, vec3 b) { return cross(a, b); }
@@ -318,7 +338,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
      << "uint gm_off = bid * NG * 9;\n"
      << "uint con_off = bid * MAX_CON * STRIDE;\n\n"
      // contact_dataの全消去はしない(1env 1024float × スレッド単位の散らばった書き込みが支配的だった)。solver/cfrcは contact_count 個しか読まない。
-     << "int ncon = 0;\n\n"
+     << "int ncon = 0, ndet = 0;\n\n"
      << "const int PAIR_STRIDE = 6;\n\n"
      // geomの位置は全ペアで繰り返し使うので、最初に1回だけ(独立なloadをまとめて発行して)ローカルへ読む
      << "vec3 GP[NG];\n"
@@ -340,7 +360,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
   if (has_plane_multi) ss << "#define MJMLX_HAS_PLANE_MULTI\n";
 
   ss << R"GLSLBODY(
-#define MJMLX_EMIT(P, N, D) if (ncon < MAX_CON) { int ei_ = int(con_off) + ncon * STRIDE; contact_data[ei_+0]=(P).x; contact_data[ei_+1]=(P).y; contact_data[ei_+2]=(P).z; contact_data[ei_+3]=(N).x; contact_data[ei_+4]=(N).y; contact_data[ei_+5]=(N).z; contact_data[ei_+6]=(D); contact_data[ei_+7]=float(p); ncon++; }
+#define MJMLX_EMIT(P, N, D) mjmlx_push_contact(ncon, ndet, int(con_off), MAX_CON, P, N, D, p);
 for (int p = 0; p < NUM_PAIRS; p++) {
     int pd = p * PAIR_STRIDE;
     PAIR_LOAD
@@ -389,18 +409,13 @@ for (int p = 0; p < NUM_PAIRS; p++) {
                     if (dist > 0.0) continue;
                     bool dup = false;
                     for (int q = 0; q < nk; q++) if (distance(x, known[q]) < 1e-9) dup = true;
-                    if (dup || nk >= 50 || ncon >= MAX_CON) continue;
+                    if (dup || nk >= 50) continue;
                     known[nk++] = x;
                     // 接触点・法線: A=B(中間面)を零等値面とする。法線はg1->g2向き
                     vec3 nl = -mjmlx_sdf_obj_grad(g2, g1, R21, p21, x, 2);
                     vec3 nw = W2 * msl_norm(nl);
                     vec3 cp = W2 * x + pos2 - nw * (dist * 0.5);
-                    int idx = int(con_off) + ncon * STRIDE;
-                    contact_data[idx+0]=cp.x; contact_data[idx+1]=cp.y; contact_data[idx+2]=cp.z;
-                    contact_data[idx+3]=nw.x; contact_data[idx+4]=nw.y; contact_data[idx+5]=nw.z;
-                    contact_data[idx+6]=dist;
-                    contact_data[idx+7]=float(p);
-                    ncon++;
+                    mjmlx_push_contact(ncon, ndet, int(con_off), MAX_CON, cp, nw, dist, p);
                 }
             }
         }
@@ -701,10 +716,12 @@ for (int p = 0; p < NUM_PAIRS; p++) {
 }
 
 contact_count[bid] = float(ncon);
+contact_overflow[bid] = float(ndet - ncon);
 )GLSLBODY";
 
   // ペア表(geom id・型・margin・半径和)はモデル定数なのでシェーダのconst配列に焼き込み、ペアごとのグローバル読み込みをなくす。
   std::string body = ss.str();
+  header += push_fn;
   std::string pair_load = "int g1 = int(pair_data[pd+0]), g2 = int(pair_data[pd+1]);\n    int t1 = int(pair_data[pd+2]), t2 = int(pair_data[pd+3]);\n    float pair_margin = pair_data[pd+4];\n    float rbound_sum = pair_data[pd+5];";
   const int gen_n = std::max(nloop, 1);  // GLSLに長さ0の配列は作れない
   if(pair_data_host && (hf || !getenv("MJMLX_COLL_GENERIC"))) {
@@ -770,11 +787,11 @@ vec3 mjmlx_hf_prism_support(vec3 PV[6], vec3 d) {
     // ペアごとの呼び出し(型・番号・margin・hfield idはリテラル)。メインループの後ろに足す。
     std::ostringstream call;
     for(const auto& hp : hf->pairs)
-      call << "ncon = mjmlx_hf_T" << hp.t2 << "(bid, NBATCH, " << hp.g1 << ", " << hp.g2 << ", " << hfield_float_lit(hp.margin) << ", " << hfield_float_lit((float)hp.pair_id) << ", ncon, " << hp.hid << ");\n";
+      call << "ncon = mjmlx_hf_T" << hp.t2 << "(bid, NBATCH, " << hp.g1 << ", " << hp.g2 << ", " << hfield_float_lit(hp.margin) << ", " << hfield_float_lit((float)hp.pair_id) << ", ncon, ndet, " << hp.hid << ");\n";
     size_t q = body.find("contact_count[bid] = float(ncon);");
     body.insert(q, call.str());
   }
-  return mkx::fast::compute_kernel("mjmlx_collision", inputs, {"contact_data", "contact_count"}, body, header);
+  return mkx::fast::compute_kernel("mjmlx_collision", inputs, {"contact_data", "contact_count", "contact_overflow"}, body, header);
 }
 
 } // namespace mjmlx::mkx_kernels

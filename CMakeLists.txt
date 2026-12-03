@@ -287,6 +287,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_contact_overflow tests/test_contact_overflow.cpp)
+    target_link_libraries(test_contact_overflow PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_contact_overflow PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_ball_limit tests/test_ball_limit.cpp)
     target_link_libraries(test_ball_limit PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_ball_limit PRIVATE
@@ -479,6 +486,12 @@ if(MJMLX_BUILD_TESTS)
 
     # ball関節のlimit(range[1]=最大角のcone制約)のGPUバッチ vs MuJoCo C。limit無効のCPUとも違うこと。
     add_test(NAME ball_limit COMMAND test_ball_limit ${_M}/ball_limit.xml)
+
+    # 接触数/拘束行の上限超過(issue #53): 貫入の深い接触を残す・超過カウンタ・警告。legacyは従来方式(MJMLX_OVERFLOW_PRIORITY=0)、warnはMJMLX_WARN_OVERFLOW=1。
+    add_test(NAME contact_overflow COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml)
+    add_test(NAME contact_overflow_legacy COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml legacy)
+    add_test(NAME contact_overflow_warn COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml warn)
+    set_tests_properties(contact_overflow contact_overflow_legacy contact_overflow_warn PROPERTIES LABELS "correctness")
     set_tests_properties(ball_limit PROPERTIES LABELS "correctness")
 
     # actuatorのactivation動力学(FILTER/FILTEREXACT/INTEGRATOR+actrange)のGPUバッチ vs MuJoCo C(mj_step)。

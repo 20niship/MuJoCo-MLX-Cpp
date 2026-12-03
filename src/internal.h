@@ -608,6 +608,7 @@ struct BatchedSim {
     mx::array cvel = mx::array({});          // (B, nbody, 6)
     mx::array qfrc_actuator = mx::array({}); // (B, nv)
     mx::array cfrc_ext = mx::array({});      // (B, nbody, 6)
+    mx::array overflow_coll = mx::array({}), overflow_solver = mx::array({});  // 直近stepで上限超過により落とした接触数(B)。GPU衝突+ソルバ経路のみ
 
     // Compiled+vmapped step function
     std::function<std::vector<mx::array>(const std::vector<mx::array>&)> compiled_step;

@@ -1223,6 +1223,8 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             mx::array ten_flat = mx::zeros({1});  // forwardのten_out(implicitのtendon経由Dに使う)
             mx::array solver_qacc = mx::zeros({1});
             bool have_solver_qacc = false;
+            bool have_ovf = false;
+            mx::array ovf_coll = mx::zeros({1}), ovf_solver = mx::zeros({1});  // 上限超過で落とした接触数(env別)。GPU衝突+ソルバ経路でだけ有効
             mx::array cfrc_ext_flat = mx::zeros({1});  // 接触が無い経路でだけ下でB*nb*6のゼロ配列にする(毎substep 1.4MBのホストでのゼロ埋めは約250us)
             mx::array subtree_com_out = mx::zeros({1});
             mx::array cinert_out = mx::zeros({1});
@@ -1297,14 +1299,17 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         if (ctx->coll_has_hfield) coll_in.push_back(ctx->coll_hf_data);
                         auto coll_raw = (*ctx->collision_kernel)(
                             mx::fast::kernel_inputs(coll_in),
-                            mx::fast::kernel_shapes({{con_buf_sz}, {B}}),
+                            mx::fast::kernel_shapes({{con_buf_sz}, {B}, {B}}),
                             std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
                         );
                         // shapeはcon_buf_sz(=B*MAX_CONTACTS_PER_ENV*CONTACT_STRIDE)固定のため永続化(issue #14)。
                         MX_MARK_PERSISTENT(coll_raw[0], owner);
                         MX_MARK_PERSISTENT(coll_raw[1], owner);
+                        MX_MARK_PERSISTENT(coll_raw[2], owner);
                         coll = mx::fast::kernel_outputs(coll_raw);
                         prof_stage("collision", coll);
+                        ovf_coll = coll[2];
+                        have_ovf = true;
                     }
 
                     if (ctx->uses_gpu_solver) {
@@ -1324,7 +1329,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             if (ctx->er) solver_in.push_back(ctx->er->fric_a);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
-                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}}),
+                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
                                 std::array<uint32_t, 3>{static_cast<uint32_t>(B * nv), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(nv), 1, 1}
                             );
                             // shapeは毎step固定のため永続化(issue #14)。
@@ -1332,8 +1337,10 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             MX_MARK_PERSISTENT(solver_raw[1], owner);
                             MX_MARK_PERSISTENT(solver_raw[2], owner);
                             MX_MARK_PERSISTENT(solver_raw[3], owner);
+                            MX_MARK_PERSISTENT(solver_raw[4], owner);
                             solver = mx::fast::kernel_outputs(solver_raw);
                             solver_qacc = solver[3];
+                            ovf_solver = solver[4];
                             have_solver_qacc = true;
                         }
                         qfrc_constraint_flat = solver[0];
@@ -1421,7 +1428,8 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             std::vector<mx::array> out = {new_qpos, new_qvel, xpos_out, xquat_out,
                     subtree_com_out, cinert_out, cvel_out,
                     qfrc_actuator_out, cfrc_ext_out};
-            if constexpr (kRk4) out.push_back(euler[2]);  // この状態のqacc(AoS、B*nv)
+            if constexpr (kRk4) out.push_back(euler[2]);  // この状態のqacc(AoS、B*nv)。RK4は[9]を固定で読むので超過カウンタより前
+            if (have_ovf) { out.push_back(ovf_coll); out.push_back(ovf_solver); }
             return out;
         };
         };
@@ -1724,6 +1732,21 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
     }
 }
 
+// MJMLX_WARN_OVERFLOW=1のときだけ、step毎に超過カウンタをevalして(同期あり)初回超過で1回だけstderrに警告する。既定では何もしない。
+static bool warn_overflow_on() { static const bool on = getenv("MJMLX_WARN_OVERFLOW") && atoi(getenv("MJMLX_WARN_OVERFLOW")) != 0; return on; }
+static void check_overflow_warn(const mjmlx::BatchedSim& s) {
+    static bool warned = false;
+    if (warned || s.overflow_coll.size() != s.num_envs || s.overflow_solver.size() != s.num_envs) return;
+    mx::array c = s.overflow_coll, v = s.overflow_solver;
+    mx::eval(c, v);
+    double tc = 0, tv = 0; int ne = 0;
+    for (int e = 0; e < s.num_envs; e++) { tc += c.data<float>()[e]; tv += v.data<float>()[e]; if (c.data<float>()[e] + v.data<float>()[e] > 0) ne++; }
+    if (tc + tv > 0) {
+        warned = true;
+        fprintf(stderr, "[mjmlx WARNING] contact overflow: %d env(s), %.0f contact(s) dropped by collision buffer (max %d/env), %.0f by solver rows (shallowest penetrations dropped first). Raise MJMLX_MAX_EFC or reduce contacts. See mjmlx_batched_get_contact_overflow.\n", ne, tc, mjmlx::MAX_CONTACTS_PER_ENV, tv);
+    }
+}
+
 MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat, int n) {
     if (!sim) return;
 
@@ -1764,6 +1787,8 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
         if (results.size() > 6) s.cvel = results[6];
         if (results.size() > 7) s.qfrc_actuator = results[7];
         if (results.size() > 8) s.cfrc_ext = results[8];
+        if (results.size() > 10) { s.overflow_coll = results[9]; s.overflow_solver = results[10]; }
+        if (warn_overflow_on()) check_overflow_warn(s);
     }
 }
 
@@ -1927,6 +1952,19 @@ MJMLX_API const float* mjmlx_batched_get_qfrc_actuator(const MjmlxBatchedSim* si
     mx::eval(sim->sim.qfrc_actuator);
     if (n_out) *n_out = sim->sim.num_envs * sim->sim.model->nv;
     return (sim->sim.qfrc_actuator.size() > 0) ? sim->sim.qfrc_actuator.data<float>() : nullptr;
+}
+
+// 直近のstepで上限超過のため落とした接触数をenv別に返す。coll_out: 衝突カーネルのバッファ(128/env)あふれ、solver_out: ソルバの拘束行(72/256)あふれ(各B要素、不要ならNULL)。
+// 呼ぶとevalして同期するので毎stepは呼ばないこと。戻り値: 0=成功, -1=無効(CPUモード/GPU衝突+ソルバ経路でない)。
+MJMLX_API int mjmlx_batched_get_contact_overflow(const MjmlxBatchedSim* sim, float* coll_out, float* solver_out) {
+    if (!sim || sim->cpu_mode) return -1;
+    const auto& s = sim->sim;
+    if (s.overflow_coll.size() != s.num_envs || s.overflow_solver.size() != s.num_envs) return -1;
+    mx::array c = s.overflow_coll, v = s.overflow_solver;
+    mx::eval(c, v);
+    if (coll_out) std::copy(c.data<float>(), c.data<float>() + s.num_envs, coll_out);
+    if (solver_out) std::copy(v.data<float>(), v.data<float>() + s.num_envs, solver_out);
+    return 0;
 }
 
 MJMLX_API const float* mjmlx_batched_get_cfrc_ext(const MjmlxBatchedSim* sim, int* n_out) {

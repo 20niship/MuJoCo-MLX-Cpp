@@ -191,6 +191,10 @@ MJMLX_API const float* mjmlx_batched_get_subtree_com(const MjmlxBatchedSim* sim,
 MJMLX_API const float* mjmlx_batched_get_cinert(const MjmlxBatchedSim* sim, int* n_out);
 MJMLX_API const float* mjmlx_batched_get_cvel(const MjmlxBatchedSim* sim, int* n_out);
 MJMLX_API const float* mjmlx_batched_get_qfrc_actuator(const MjmlxBatchedSim* sim, int* n_out);
+// 直近のstepで接触数/拘束行の上限(衝突バッファ128/env、ソルバ行72or256)を超えて落とした接触数をenv別(各num_envs要素)に取得する。
+// coll_out=衝突バッファあふれ, solver_out=ソルバ行あふれ(不要ならNULL)。落とす際は貫入の浅い接触から。呼ぶとevalして同期するので毎stepは呼ばない。
+// 戻り値: 0=成功, -1=非対応(CPUモード等)。環境変数MJMLX_WARN_OVERFLOW=1なら初回超過でstderrに[mjmlx WARNING]を1回出す(step毎に同期するので診断用)。
+MJMLX_API int mjmlx_batched_get_contact_overflow(const MjmlxBatchedSim* sim, float* coll_out, float* solver_out);
 MJMLX_API const float* mjmlx_batched_get_cfrc_ext(const MjmlxBatchedSim* sim, int* n_out);
 
 // MJCF <sensor>の値。float[num_envs * nsensordata]、各envの並びはMuJoCoのd->sensordata(sensor_adr)と同一。
