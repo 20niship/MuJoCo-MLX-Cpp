@@ -11,10 +11,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if len(sys.argv) > 1:
     sys.path.insert(0, sys.argv[1])
 sys.path[:0] = [os.path.join(HERE, "..", "scripts", "examples", "go2")]
+import mjmlx_go2_env as E  # noqa: E402
 import numpy as np
 import torch
-
-import mjmlx_go2_env as E  # noqa: E402
 from go2_terrain import CORRIDOR_WIDTH, LANE_PITCH, StairsCurriculumTerrain  # noqa: E402
 
 # --- 地形(物理不要) ---
@@ -23,14 +22,16 @@ tops = [lane.tops.max() for lane in T.lanes]
 assert all(a < b for a, b in zip(tops, tops[1:])), tops
 assert all(np.array_equal(T.lanes[0].edges, l.edges) for l in T.lanes)
 assert np.allclose(T.lane_y(np.arange(6)), np.arange(6) * LANE_PITCH)
-assert T.to_mjcf_bodies().count('<geom') == sum(l.to_mjcf_bodies().count('<geom') for l in T.lanes)
+assert T.to_mjcf_bodies().count("<geom") == sum(l.to_mjcf_bodies().count("<geom") for l in T.lanes)
 
 if not os.path.exists(os.path.abspath(E._go2_xml_path())):
     print("terrain OK; Go2 model not found: skip env tests")
     sys.exit(77)
 
 N = 32
-env = E.MjmlxGo2Env(N, 0.3, 1.0, seed=0, terrain_seed=0, flat_terrain=False, device="cpu", generated_xml_path=f"/tmp/go2_curr_{os.getpid()}.xml", terrain_curriculum=True)  # 既定4レベル(箱の総数を抑える)
+env = E.MjmlxGo2Env(
+    N, 0.3, 1.0, seed=0, terrain_seed=0, flat_terrain=False, device="cpu", generated_xml_path=f"/tmp/go2_curr_{os.getpid()}.xml", terrain_curriculum=True
+)  # 既定4レベル(箱の総数を抑える)
 L = env.terrain.total_length
 
 # --- _update_levels ---
@@ -39,7 +40,9 @@ env._level[idx] = [2, 2, 0, 3, 3, 1]
 env._origin_xy[idx] = 0.0
 env._commands[idx, 0] = torch.tensor([0.8, 0.8, 0.8, 0.8, 0.8, 0.15])
 env._commands[idx, 1] = 0.0
-xy_end = np.array([[L * 0.6, 0], [0.5, 0], [0.5, 0], [L * 0.6, 0], [0.5, 0], [L * 0.45, 0]])  # up, down, 下限0で0のまま, 最大超えで振り直し, down, 維持(指令0.15で歩ける距離の半分=1.5m以上かつ上げる距離L/2未満)
+xy_end = np.array(
+    [[L * 0.6, 0], [0.5, 0], [0.5, 0], [L * 0.6, 0], [0.5, 0], [L * 0.45, 0]]
+)  # up, down, 下限0で0のまま, 最大超えで振り直し, down, 維持(指令0.15で歩ける距離の半分=1.5m以上かつ上げる距離L/2未満)
 env._update_levels(idx, xy_end)
 lv = env._level[idx]
 assert lv[0] == 3 and lv[1] == 1 and lv[2] == 0 and 0 <= lv[3] < 4 and lv[4] == 2 and lv[5] == 1, lv

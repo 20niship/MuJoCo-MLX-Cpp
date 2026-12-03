@@ -14,7 +14,9 @@ FLAT_MARGIN = 1.5  # 地形の両端に付ける平坦部の奥行き[m]
 class StairsTerrain:
     """階段の box 形状リストと、x座標から段の天面高さを引く関数を持つ。"""
 
-    def __init__(self, seed: int | None = None, flat: bool = False, step_height_range: tuple[float, float] = STEP_HEIGHT_RANGE, y_offset: float = 0.0, num_steps: int = NUM_STEPS_UP, up_only: bool = False):
+    def __init__(
+        self, seed: int | None = None, flat: bool = False, step_height_range: tuple[float, float] = STEP_HEIGHT_RANGE, y_offset: float = 0.0, num_steps: int = NUM_STEPS_UP, up_only: bool = False
+    ):
         rng = np.random.default_rng(seed)
         self.y_offset = y_offset  # 通路の中心y(カリキュラム地形で通路を並べるときに使う。既定0)
 
@@ -103,7 +105,8 @@ class StairsCurriculumTerrain:
         self.num_levels = num_levels
         seed = int(np.random.default_rng(seed).integers(2**31))  # 全通路で同じ奥行きにする
         self.lanes = [
-            StairsTerrain(seed, step_height_range=(height_lo + k * height_step, height_lo + k * height_step + height_span), y_offset=k * LANE_PITCH, num_steps=num_steps, up_only=True) for k in range(num_levels)
+            StairsTerrain(seed, step_height_range=(height_lo + k * height_step, height_lo + k * height_step + height_span), y_offset=k * LANE_PITCH, num_steps=num_steps, up_only=True)
+            for k in range(num_levels)
         ]
         self.total_length = self.lanes[0].total_length
         self.edges = self.lanes[0].edges
