@@ -23,7 +23,7 @@ Vulkan上でMuJoCoの物理とカメラ描画をGPUバッチ実行する、数�
 - **強化学習**: Unitree Go2環境(Isaac Lab準拠の観測・報酬)を[rsl_rl](https://github.com/leggedrobotics/rsl_rl)のPPOで学習。
 - **ライブラリ**: `libmjmlx`(GPU物理、C API `mjmlx.h`)と`libmjb`(CPU=MuJoCo C / GPUエンジンを切り替えられるC API `mjb.h`)。Pythonはnanobind。
 
-テンソルバックエンドは[`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan)(MKX。Vulkan compute上のMLX風配列ライブラリ)をgit submoduleで取り込んでいる。Metalバックエンドは削除済みで、GPUバックエンドはVulkanのみ。(API中の`MJB_BACKEND_MLX`や`mlx`という名前は歴史的なもので「GPUエンジン」を指す。)
+テンソルバックエンドは[`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan)(MKX。Vulkan compute上のMLX風配列ライブラリ)をgit submoduleで取り込んでいる。Metalバックエンドは削除済みで、GPUバックエンドはVulkanのみ。(API中の`MJB_BACKEND_GPU`や`mlx`という名前は歴史的なもので「GPUエンジン」を指す。)
 
 ## 特長
 
@@ -348,7 +348,7 @@ GPUエンジンとMuJoCo Cを並べて軌道を比較する: `test_gpu_vs_cpu`(h
 ```c
 #include <mjmlx/mjb.h>
 
-MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_MLX);   // GPUエンジン。MJB_BACKEND_CPU = MuJoCo C (double, スレッド並列)
+MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_GPU);   // GPUエンジン。MJB_BACKEND_CPU = MuJoCo C (double, スレッド並列)
 MjbModel* model = mjb_load_model(gpu, "humanoid.xml");
 MjbBatchedConfig cfg = { .num_envs = 8192 };
 MjbBatchedSim* sim = mjb_batched_create(model, &cfg);
@@ -356,7 +356,7 @@ mjb_batched_step(sim, controls);
 const float* qpos = mjb_batched_get_qpos(sim, &n);
 ```
 
-`mjb.h`は両バックエンドで動く。`mjmlx.h`はGPU専用の低レベルAPI(`mjmlx_batched_*`、センサ、カメラ、まとめ読み出し`mjmlx_batched_set_pack_spec/get_pack`)。**単体env用のpipeline(`mjmlx_step`、`mjmlx_forward`など)は削除済みで例外を投げる。batched APIを使うこと**(env数1でも可)。`mjmlx_grad_step`はスタブで、微分可能物理は未実装。ヘッダは[`include/mjmlx/`](include/mjmlx/)。
+`mjb.h`は両バックエンドで動く。`mjmlx.h`はGPU専用の低レベルAPI(`mjmlx_batched_*`、センサ、カメラ、まとめ読み出し`mjmlx_batched_set_pack_spec/get_pack`)。**単体env用のpipeline(`mjmlx_step`、`mjmlx_forward`など)はヘッダから削除済み。batched APIを使うこと**(env数1でも可)。`mjmlx_batched_grad_step`はスタブで、微分可能物理は未実装。ヘッダは[`include/mjmlx/`](include/mjmlx/)。
 
 ## 対応状況
 

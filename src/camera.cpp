@@ -150,6 +150,7 @@ const char* kCommon = R"(
 layout(push_constant) uniform PC {
   uint B; uint ncam; uint nvis; uint tiles_x; uint tiles_y; uint nlights; uint nbody; uint H;
   float aspect; float znear; float zfar; float lodk;
+  uint ngeom; uint ntend; uint nslot; uint nsl; uint sm_tx; uint sm_s; uint nsvis;
 } pc;
 )";
 
@@ -233,6 +234,46 @@ void main() {
 }
 )";
 
+// シャドウマップ(平行光源のみ): 光空間の正射影でdepthだけを描く。タイル(env,影ライト)の振り分けはカメラと同じくgl_ClipDistanceで行う。
+// instance = tile * nsvis + vis(実geomのみ。tendonは影を落とさない)。z-bufferの値([0,1], 光の向きに沿った距離)が影の深度になる。
+const char* kShadowVert = R"(
+#version 450
+layout(location = 0) in vec3 in_pos;
+layout(location = 1) in vec3 in_nrm;
+layout(location = 2) in vec2 in_uv;
+layout(std430, binding = 0) readonly buffer GX { float geom_xpos[]; };
+layout(std430, binding = 1) readonly buffer GM { float geom_xmat[]; };
+struct G { vec4 rgba; vec4 ms; uvec4 ids; vec4 tx; };
+layout(std430, binding = 3) readonly buffer GT { G gt[]; };
+struct SC { vec4 ax; vec4 ay; vec4 az; vec4 c; };
+layout(std430, binding = 15) readonly buffer SCB { SC sc[]; };
+)" "$COMMON" R"(
+out float gl_ClipDistance[4];
+void main() {
+  uint idx = uint(gl_InstanceIndex);
+  uint vis = idx % pc.nsvis, t = idx / pc.nsvis;
+  uint e = t / pc.nsl, sl = t % pc.nsl;
+  uint g = gt[vis].ids.x;
+  vec3 gp = vec3(geom_xpos[(g * 3u + 0u) * pc.B + e], geom_xpos[(g * 3u + 1u) * pc.B + e], geom_xpos[(g * 3u + 2u) * pc.B + e]);
+  mat3 R;
+  for (uint i = 0u; i < 3u; i++) for (uint j = 0u; j < 3u; j++) R[j][i] = geom_xmat[(g * 9u + 3u * i + j) * pc.B + e];
+  vec3 world = gp + R * in_pos;
+  SC s = sc[pc.nlights + sl];  // 影ライト専用の表(スロット順)は末尾に並べてある
+  vec3 d = world - s.c.xyz;
+  float u = dot(s.ax.xyz, d) / s.c.w, v = dot(s.ay.xyz, d) / s.c.w;
+  float z = (dot(s.az.xyz, d) + s.az.w) / (2.0 * s.az.w);
+  float tx = float(t % pc.sm_tx), ty = float(t / pc.sm_tx);
+  float nx = float(pc.sm_tx), ny = float((pc.B * pc.nsl + pc.sm_tx - 1u) / pc.sm_tx);
+  float X = (u + 1.0 + 2.0 * tx - nx) / nx;
+  float Y = (v + 1.0 + 2.0 * ty - ny) / ny;
+  gl_Position = vec4(X, Y, z, 1.0);
+  gl_ClipDistance[0] = X - (2.0 * tx - nx) / nx;
+  gl_ClipDistance[1] = (2.0 * tx + 2.0 - nx) / nx - X;
+  gl_ClipDistance[2] = Y - (2.0 * ty - ny) / ny;
+  gl_ClipDistance[3] = (2.0 * ty + 2.0 - ny) / ny - Y;
+}
+)";
+
 // 1ドローで複数タイルを描くため、タイル境界はviewportでなくgl_ClipDistanceでクリップする。
 const char* kVert = R"(
 #version 450
@@ -300,7 +341,33 @@ layout(std430, binding = 3) readonly buffer GT { G gt[]; };
 struct L { vec4 pos; vec4 dir; vec4 diffuse; vec4 ambient; vec4 specular; };
 layout(std430, binding = 4) readonly buffer LT { L lights[]; };
 layout(std430, binding = 8) readonly buffer TX { uint texels[]; };
+#ifdef SHADOWS
+// ライト毎(lights[]と同じ添字)のシャドウ定数: ax/ay/az=光空間の軸(xyz)、c.xyz=中心、c.w=半幅R、ax.w=影を落とす重み(0/1)、ay.w=スロット、az.w=奥行き半幅Dn。
+struct SC { vec4 ax; vec4 ay; vec4 az; vec4 c; };
+layout(std430, binding = 15) readonly buffer SCB { SC sc[]; };
+layout(std430, binding = 16) readonly buffer SMB { float smap[]; };
+#endif
 )" "$COMMON" R"(
+#ifdef SHADOWS
+// 3x3 PCF。影を落とさないライトは重み0でmixして1(=照らされる)に戻す(分岐しない)。
+float shadow_factor(uint li, vec3 p, vec3 N, uint e) {
+  SC s = sc[li];
+  float S = float(pc.sm_s);
+  vec3 d = p + N * (1.5 * 2.0 * s.c.w / S) - s.c.xyz;
+  float u = dot(s.ax.xyz, d) / s.c.w, v = dot(s.ay.xyz, d) / s.c.w;
+  float z = (dot(s.az.xyz, d) + s.az.w) / (2.0 * s.az.w) - 0.01 / (2.0 * s.az.w);
+  uint t = e * pc.nsl + uint(s.ay.w);
+  float W = float(pc.sm_tx) * S;
+  float px = ((u + 1.0) * 0.5 + float(t % pc.sm_tx)) * S, py = ((v + 1.0) * 0.5 + float(t / pc.sm_tx)) * S;
+  float x0 = float(t % pc.sm_tx) * S, y0 = float(t / pc.sm_tx) * S;
+  float lit = 0.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    float x = clamp(floor(px) + float(i), x0, x0 + S - 1.0), y = clamp(floor(py) + float(j), y0, y0 + S - 1.0);
+    lit += z <= smap[uint(y) * uint(W) + uint(x)] ? 1.0 : 0.0;
+  }
+  return mix(1.0, lit / 9.0, s.ax.w);
+}
+#endif
 void main() {
   G g = gt[v_vis];
   vec3 V = normalize(cam[v_cam * 4u].xyz - v_world);
@@ -321,7 +388,12 @@ void main() {
     vec3 Ld = type == 2 ? cam[v_cam * 4u + 3u].xyz : (type == 1 ? -normalize(l.dir.xyz) : normalize(l.pos.xyz - v_world));
     float nd = max(dot(N, Ld), 0.0);
     float sp = nd > 0.0 ? pow(max(dot(N, normalize(Ld + V)), 0.0), shin) : 0.0;
-    col += l.ambient.xyz * base + l.diffuse.xyz * nd * base + l.specular.xyz * sp * g.ms.x;
+#ifdef SHADOWS
+    float sh = shadow_factor(i, v_world, N, v_cam / pc.ncam);
+#else
+    const float sh = 1.0;
+#endif
+    col += l.ambient.xyz * base + sh * (l.diffuse.xyz * nd * base + l.specular.xyz * sp * g.ms.x);
   }
   o_color = vec4(clamp(col, 0.0, 1.0), 1.0);
   o_depth = v_depth;
@@ -332,9 +404,17 @@ const char* kCommonT = R"(
 layout(push_constant) uniform PC {
   uint B; uint ncam; uint nvis; uint tiles_x; uint tiles_y; uint nlights; uint nbody; uint H;
   float aspect; float znear; float zfar; float lodk;
-  uint ngeom; uint ntend; uint nslot;
+  uint ngeom; uint ntend; uint nslot; uint nsl; uint sm_tx; uint sm_s; uint nsvis;
 } pc;
 )";
+
+// モデル由来の定数(影の有無など)はシェーダ生成時の#defineで切り替える(GLSL内でifにしない)。
+std::string with_defs(const std::string& src, const std::string& defs) {
+    if (defs.empty()) return src;
+    const std::string v = "#version 450\n";
+    size_t p = src.find(v);
+    return src.substr(0, p + v.size()) + defs + src.substr(p + v.size());
+}
 
 std::string with_common(const std::string& src, bool tendon = false) {
     std::string s = src;
@@ -706,9 +786,10 @@ struct GpuBuf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HAND
 
 // std430のvec4/uvec4配列と合わせるための構造体(CPU側)。
 struct GeomRec { float rgba[4]; float ms[4]; uint32_t ids[4]; float tx[4]; };
+struct ShadowC { float ax[4], ay[4], az[4], c[4]; };
 struct LightRec { float pos[4], dir[4], diffuse[4], ambient[4], specular[4]; };
 struct CamConst { float a[4], b[4], rl[3][4], rw[3][4]; int32_t ids[4]; };
-struct PushC { uint32_t B, ncam, nvis, tiles_x, tiles_y, nlights, nbody, H; float aspect, znear, zfar, lodk; uint32_t ngeom, ntend, nslot; };
+struct PushC { uint32_t B, ncam, nvis, tiles_x, tiles_y, nlights, nbody, H; float aspect, znear, zfar, lodk; uint32_t ngeom, ntend, nslot, nsl, sm_tx, sm_s, nsvis; };
 struct WrapRec { int32_t a[4]; float b[4]; int32_t c[4]; float d[4]; };
 struct TendRec { int32_t a[4]; float col[4]; };
 struct LodRec { float sphere[4]; uint32_t lod[4][4]; };
@@ -727,6 +808,12 @@ struct MjmlxCameraRenderer {
     std::vector<float> clear_rgb = {0.2f, 0.3f, 0.4f};
 
     GpuBuf vbo, ibo, indirect, gtab, lights, camc, campose, texbuf, lodbuf;
+    // 平行光源の影(castshadow): 光空間の正射影depthを(env, 影ライト)タイルのアトラスへ描き、バッファへコピーして本描画でPCF比較する。影ライトが無いモデルは作らない。
+    GpuBuf shc, smbuf, smcmd;
+    uint32_t nsl = 0, sm_tx = 0, sm_ty = 0, sm_s = 0, nsvis = 0;
+    VkImage sm_img = VK_NULL_HANDLE; VkDeviceMemory sm_mem = VK_NULL_HANDLE; VkImageView sm_view = VK_NULL_HANDLE;
+    VkRenderPass sm_rp = VK_NULL_HANDLE; VkFramebuffer sm_fb = VK_NULL_HANDLE;
+    VkPipeline sm_pipe = VK_NULL_HANDLE; VkShaderModule m_sm = VK_NULL_HANDLE;
     // tendon描画(空間tendonがあるモデルのみ): 線分ごとの円柱の姿勢(仮想geom)と、経路の表。
     GpuBuf tpos, tmat, wtab, ttab;
     uint32_t ntend = 0, nslot = 0;
@@ -840,9 +927,9 @@ struct MjmlxCameraRenderer {
         return dst;
     }
 
-    void make_image(VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
+    void make_image(VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImage& img, VkDeviceMemory& mem, VkImageView& view, uint32_t w = 0, uint32_t hh = 0) {
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = fmt; ii.extent = {img_w, img_h, 1};
+        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = fmt; ii.extent = {w ? w : img_w, hh ? hh : img_h, 1};
         ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = usage; ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         vk_check(vkCreateImage(h.device, &ii, nullptr, &img), "vkCreateImage (画像サイズかVRAMが上限を超えている可能性)");
@@ -875,7 +962,7 @@ struct MjmlxCameraRenderer {
         vkDeviceWaitIdle(h.device);
         if (qpool) vkDestroyQueryPool(h.device, qpool, nullptr);
         if (h.command_pool) vkDestroyCommandPool(h.device, h.command_pool, nullptr);
-        for (auto* b : {&vbo, &ibo, &indirect, &gtab, &lights, &camc, &campose, &texbuf, &lodbuf, &tpos, &tmat, &wtab, &ttab, &rb_color, &rb_depth, &xb_color, &xb_depth}) destroy(*b);
+        for (auto* b : {&vbo, &ibo, &indirect, &gtab, &lights, &camc, &campose, &texbuf, &lodbuf, &shc, &smbuf, &smcmd, &tpos, &tmat, &wtab, &ttab, &rb_color, &rb_depth, &xb_color, &xb_depth}) destroy(*b);
         if (dpool) vkDestroyDescriptorPool(h.device, dpool, nullptr);
         if (pk_pool) vkDestroyDescriptorPool(h.device, pk_pool, nullptr);
         if (pk_pipe) vkDestroyPipeline(h.device, pk_pipe, nullptr);
@@ -886,9 +973,15 @@ struct MjmlxCameraRenderer {
         if (comp) vkDestroyPipeline(h.device, comp, nullptr);
         if (cull) vkDestroyPipeline(h.device, cull, nullptr);
         if (tend) vkDestroyPipeline(h.device, tend, nullptr);
+        if (sm_pipe) vkDestroyPipeline(h.device, sm_pipe, nullptr);
+        if (sm_fb) vkDestroyFramebuffer(h.device, sm_fb, nullptr);
+        if (sm_rp) vkDestroyRenderPass(h.device, sm_rp, nullptr);
+        if (sm_view) vkDestroyImageView(h.device, sm_view, nullptr);
+        if (sm_img) vkDestroyImage(h.device, sm_img, nullptr);
+        if (sm_mem) vkFreeMemory(h.device, sm_mem, nullptr);
         if (pipe_layout) vkDestroyPipelineLayout(h.device, pipe_layout, nullptr);
         if (set_layout) vkDestroyDescriptorSetLayout(h.device, set_layout, nullptr);
-        for (auto sm : {m_vert, m_frag, m_comp, m_cull, m_tend}) if (sm) vkDestroyShaderModule(h.device, sm, nullptr);
+        for (auto sm : {m_vert, m_frag, m_comp, m_cull, m_tend, m_sm}) if (sm) vkDestroyShaderModule(h.device, sm, nullptr);
         if (fb) vkDestroyFramebuffer(h.device, fb, nullptr);
         if (render_pass) vkDestroyRenderPass(h.device, render_pass, nullptr);
         for (auto v : {view_color, view_depth, view_zbuf}) if (v) vkDestroyImageView(h.device, v, nullptr);
@@ -1108,6 +1201,37 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     }
     nlights = (uint32_t)lrecs.size();
     if (lrecs.empty()) lrecs.push_back({});
+    // 影: castshadowな平行光源だけ(spot/pointは未対応)。タイルは(env, 影ライト)。光空間の正射影は model->stat の中心/extent*shadowclip を覆う。
+    std::vector<ShadowC> scs(std::max<size_t>(nlights, 1));
+    std::vector<ShadowC> slot_sc;
+    {
+        const bool off = std::getenv("MJMLX_CAM_SHADOWS") && std::atoi(std::getenv("MJMLX_CAM_SHADOWS")) == 0;
+        uint32_t li = m->vis.headlight.active ? 1 : 0;
+        for (int i = 0; i < m->nlight && !off; i++) {
+            if (!m->light_active[i]) continue;
+            if (m->light_castshadow[i] && m->light_type[i] == mjLIGHT_DIRECTIONAL) {
+                double dv[3] = {d->light_xdir[3 * i], d->light_xdir[3 * i + 1], d->light_xdir[3 * i + 2]};
+                double n = std::sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]);
+                if (n > 1e-9) {
+                    for (double& x : dv) x /= n;
+                    // 光の向きdに直交する基底(ax, ay)。
+                    double up[3] = {std::fabs(dv[2]) < 0.9 ? 0.0 : 1.0, std::fabs(dv[2]) < 0.9 ? 0.0 : 0.0, std::fabs(dv[2]) < 0.9 ? 1.0 : 0.0};
+                    double ax[3] = {dv[1] * up[2] - dv[2] * up[1], dv[2] * up[0] - dv[0] * up[2], dv[0] * up[1] - dv[1] * up[0]};
+                    double an = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+                    for (double& x : ax) x /= an;
+                    double ay[3] = {dv[1] * ax[2] - dv[2] * ax[1], dv[2] * ax[0] - dv[0] * ax[2], dv[0] * ax[1] - dv[1] * ax[0]};
+                    const double R = std::max(1e-3, (double)m->stat.extent * m->vis.map.shadowclip);
+                    ShadowC sc{};
+                    for (int k = 0; k < 3; k++) { sc.ax[k] = (float)ax[k]; sc.ay[k] = (float)ay[k]; sc.az[k] = (float)dv[k]; sc.c[k] = (float)m->stat.center[k]; }
+                    sc.c[3] = (float)R; sc.ax[3] = 1.0f; sc.ay[3] = (float)slot_sc.size(); sc.az[3] = (float)(2.0 * R);
+                    scs[li] = sc;
+                    slot_sc.push_back(sc);
+                }
+            }
+            li++;
+        }
+        nsl = (uint32_t)slot_sc.size();
+    }
 
     // カメラ定数: body局所の相対姿勢(fixed/target)とqpos0での世界姿勢(track)。
     std::vector<CamConst> ccs(ncam);
@@ -1145,6 +1269,43 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     gtab = make_device_buf(grecs.data(), grecs.size() * sizeof(GeomRec), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     lights = make_device_buf(lrecs.data(), lrecs.size() * sizeof(LightRec), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     camc = make_device_buf(ccs.data(), ccs.size() * sizeof(CamConst), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    // シャドウマップのアトラス(env x 影ライト個のタイル)。タイル辺はshadowsizeを上限に、デバイス上限とメモリ予算(image+コピー先で約512MB)に収まるまで2の冪で縮める。
+    if (nsl > 0) {
+        const uint32_t tiles = (uint32_t)B * nsl;
+        uint32_t S = 1;
+        while (S * 2 <= (uint32_t)std::max(m->vis.quality.shadowsize, 128) && S < 1024) S *= 2;  // 上限1024: 影ありの固定コスト(clear+copy)を抑える
+        auto dims = [&](uint32_t S_) { sm_tx = (uint32_t)std::ceil(std::sqrt((double)tiles)); sm_ty = (tiles + sm_tx - 1) / sm_tx; return std::make_pair(sm_tx * S_, sm_ty * S_); };
+        while (S > 128) {
+            auto wh = dims(S);
+            if (wh.first <= props.limits.maxImageDimension2D && wh.second <= props.limits.maxImageDimension2D && wh.first <= props.limits.maxFramebufferWidth && wh.second <= props.limits.maxFramebufferHeight
+                && (uint64_t)wh.first * wh.second * 8 <= (512ull << 20)) break;
+            S /= 2;
+        }
+        auto wh = dims(S);
+        if ((uint64_t)wh.first * wh.second * 8 > (512ull << 20) || wh.first > props.limits.maxImageDimension2D || wh.second > props.limits.maxImageDimension2D || nvis_geom == 0 || tiles * nvis_geom > props.limits.maxDrawIndirectCount) {
+            fprintf(stderr, "mjmlx_camera: %u shadow tiles do not fit the memory/device limits; shadows disabled (set MJMLX_CAM_SHADOWS=0 to silence)\n", tiles);
+            nsl = 0;
+        } else {
+            sm_s = S; nsvis = nvis_geom;
+            std::vector<ShadowC> sctab = scs;
+            sctab.resize(std::max<size_t>(nlights, 1));
+            sctab.insert(sctab.end(), slot_sc.begin(), slot_sc.end());
+            shc = make_device_buf(sctab.data(), sctab.size() * sizeof(ShadowC), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            smbuf = make_buf((size_t)wh.first * wh.second * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            // 影ライトタイルごとの全実geomのLOD0を描く静的なindirectコマンド。
+            std::vector<VkDrawIndexedIndirectCommand> cmds((size_t)tiles * nvis_geom);
+            for (uint32_t t = 0; t < tiles; t++)
+                for (uint32_t v = 0; v < nvis_geom; v++)
+                    cmds[(size_t)t * nvis_geom + v] = {lods[v].lod[0][1], 1, lods[v].lod[0][0], (int32_t)lods[v].lod[0][2], t * nvis_geom + v};
+            smcmd = make_device_buf(cmds.data(), cmds.size() * sizeof(cmds[0]), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+            make_image(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, sm_img, sm_mem, sm_view, wh.first, wh.second);
+        }
+    }
+    if (nsl == 0) {  // 影なし: バインド用のダミー
+        ShadowC z{};
+        shc = make_device_buf(&z, sizeof(z), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        smbuf = make_buf(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
     campose = make_buf((size_t)ntiles * 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     // tendon用(無いモデルでも束縛は必要なのでダミーを置く)。
     if (wrecs.empty()) wrecs.push_back({});
@@ -1202,16 +1363,16 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     vk_check(vkCreateFramebuffer(h.device, &fbi, nullptr, &fb), "vkCreateFramebuffer");
 
     // ディスクリプタ: 0 geom_xpos, 1 geom_xmat, 2 campose, 3 geom表, 4 光源, 5 body_xpos, 6 body_xmat, 7 カメラ定数。
-    VkDescriptorSetLayoutBinding lb[15];
-    for (uint32_t i = 0; i < 15; i++) lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutBinding lb[17];
+    for (uint32_t i = 0; i < 17; i++) lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sli.bindingCount = 15; sli.pBindings = lb;
+    sli.bindingCount = 17; sli.pBindings = lb;
     vk_check(vkCreateDescriptorSetLayout(h.device, &sli, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
     VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushC)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1; pli.pSetLayouts = &set_layout; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pr;
     vk_check(vkCreatePipelineLayout(h.device, &pli, nullptr, &pipe_layout), "vkCreatePipelineLayout");
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 15};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 17};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
     vk_check(vkCreateDescriptorPool(h.device, &dpi, nullptr, &dpool), "vkCreateDescriptorPool");
@@ -1223,14 +1384,15 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     VkDescriptorBufferInfo bt{texbuf.buf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo bl{lodbuf.buf, 0, VK_WHOLE_SIZE}, bic{indirect.buf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo btp{tpos.buf, 0, VK_WHOLE_SIZE}, btm{tmat.buf, 0, VK_WHOLE_SIZE}, bwt{wtab.buf, 0, VK_WHOLE_SIZE}, btt{ttab.buf, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w[11]{};
-    uint32_t bind[11] = {2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14};
-    const VkDescriptorBufferInfo* infos[11] = {&bi[0], &bi[1], &bi[2], &bc, &bt, &bl, &bic, &btp, &btm, &bwt, &btt};
-    for (int i = 0; i < 11; i++) {
+    VkDescriptorBufferInfo bsc{shc.buf, 0, VK_WHOLE_SIZE}, bsm{smbuf.buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w[13]{};
+    uint32_t bind[13] = {2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const VkDescriptorBufferInfo* infos[13] = {&bi[0], &bi[1], &bi[2], &bc, &bt, &bl, &bic, &btp, &btm, &bwt, &btt, &bsc, &bsm};
+    for (int i = 0; i < 13; i++) {
         w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[i].dstSet = dset; w[i].dstBinding = bind[i]; w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = infos[i];
     }
-    vkUpdateDescriptorSets(h.device, 11, w, 0, nullptr);
+    vkUpdateDescriptorSets(h.device, 13, w, 0, nullptr);
 
     // パイプライン。
     const bool has_tend = nslot > 0;
@@ -1248,7 +1410,7 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
         vk_check(vkCreateComputePipelines(h.device, VK_NULL_HANDLE, 1, &cpt, nullptr, &tend), "vkCreateComputePipelines(tendon)");
     }
     m_vert = make_module(compile_glsl(with_common(has_tend ? tendon_variant(kVert, false) : std::string(kVert), has_tend), "vert"));
-    m_frag = make_module(compile_glsl(with_common(kFrag), "frag"));
+    m_frag = make_module(compile_glsl(with_defs(with_common(kFrag), nsl > 0 ? "#define SHADOWS\n" : ""), "frag"));
     VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m_comp, "main", nullptr};
     cpi.layout = pipe_layout;
@@ -1283,6 +1445,40 @@ void MjmlxCameraRenderer::build(const mjModel* m) {
     gpi.pRasterizationState = &rs; gpi.pMultisampleState = &ms; gpi.pDepthStencilState = &ds; gpi.pColorBlendState = &cb;
     gpi.layout = pipe_layout; gpi.renderPass = render_pass; gpi.subpass = 0;
     vk_check(vkCreateGraphicsPipelines(h.device, VK_NULL_HANDLE, 1, &gpi, nullptr, &gfx), "vkCreateGraphicsPipelines");
+    if (nsl > 0) {  // シャドウパス: depthのみ(アトラス)。両面描画(planeも影を落とす)で、acneはシェーダ側のバイアスで抑える。
+        const uint32_t aw = sm_tx * sm_s, ah = sm_ty * sm_s;
+        VkAttachmentDescription da{};
+        da.format = VK_FORMAT_D32_SFLOAT; da.samples = VK_SAMPLE_COUNT_1_BIT; da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; da.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; da.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkAttachmentReference dr{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sp{};
+        sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.pDepthStencilAttachment = &dr;
+        VkSubpassDependency sd[2]{};
+        sd[0].srcSubpass = VK_SUBPASS_EXTERNAL; sd[0].dstSubpass = 0;
+        sd[0].srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT; sd[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+        sd[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT; sd[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        sd[1].srcSubpass = 0; sd[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        sd[1].srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT; sd[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        sd[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; sd[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        VkRenderPassCreateInfo sri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        sri.attachmentCount = 1; sri.pAttachments = &da; sri.subpassCount = 1; sri.pSubpasses = &sp; sri.dependencyCount = 2; sri.pDependencies = sd;
+        vk_check(vkCreateRenderPass(h.device, &sri, nullptr, &sm_rp), "vkCreateRenderPass(shadow)");
+        VkFramebufferCreateInfo sfi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        sfi.renderPass = sm_rp; sfi.attachmentCount = 1; sfi.pAttachments = &sm_view; sfi.width = aw; sfi.height = ah; sfi.layers = 1;
+        vk_check(vkCreateFramebuffer(h.device, &sfi, nullptr, &sm_fb), "vkCreateFramebuffer(shadow)");
+        m_sm = make_module(compile_glsl(with_common(kShadowVert), "vert"));
+        VkPipelineShaderStageCreateInfo sst{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, m_sm, "main", nullptr};
+        VkViewport svp{0, 0, (float)aw, (float)ah, 0, 1};
+        VkRect2D ssc{{0, 0}, {aw, ah}};
+        VkPipelineViewportStateCreateInfo svs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        svs.viewportCount = 1; svs.pViewports = &svp; svs.scissorCount = 1; svs.pScissors = &ssc;
+        VkPipelineRasterizationStateCreateInfo srs = rs;
+        srs.cullMode = VK_CULL_MODE_NONE;
+        VkPipelineColorBlendStateCreateInfo scb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        VkGraphicsPipelineCreateInfo spi = gpi;
+        spi.stageCount = 1; spi.pStages = &sst; spi.pViewportState = &svs; spi.pRasterizationState = &srs; spi.pColorBlendState = &scb; spi.renderPass = sm_rp;
+        vk_check(vkCreateGraphicsPipelines(h.device, VK_NULL_HANDLE, 1, &spi, nullptr, &sm_pipe), "vkCreateGraphicsPipelines(shadow)");
+    }
 }
 
 // マップしたGPU可視メモリの読み出しは単一スレッドだと約1GB/sしか出ないので、複数スレッドで分担する。
@@ -1353,7 +1549,7 @@ MJMLX_API int mjmlx_camera_render(MjmlxCameraRenderer* r) {
         }
         vkUpdateDescriptorSets(r->h.device, 4, w, 0, nullptr);
 
-        PushC pc{(uint32_t)r->B, (uint32_t)r->ncam, r->nvis, r->tiles_x, r->tiles_y, r->nlights, (uint32_t)r->nbody, (uint32_t)r->H, (float)r->W / (float)r->H, r->znear, r->zfar, r->lodk, (uint32_t)r->ngeom, r->ntend, r->nslot};
+        PushC pc{(uint32_t)r->B, (uint32_t)r->ncam, r->nvis, r->tiles_x, r->tiles_y, r->nlights, (uint32_t)r->nbody, (uint32_t)r->H, (float)r->W / (float)r->H, r->znear, r->zfar, r->lodk, (uint32_t)r->ngeom, r->ntend, r->nslot, r->nsl, r->sm_tx, r->sm_s, r->nsvis};
         r->draw_calls = 0;
         const bool prof = std::getenv("MJMLX_CAM_PROF") != nullptr;
         if (prof && !r->qpool) {
@@ -1382,6 +1578,27 @@ MJMLX_API int mjmlx_camera_render(MjmlxCameraRenderer* r) {
             mb2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb2.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
             vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb2, 0, nullptr, 0, nullptr);
             if (prof) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->qpool, 1);
+            if (r->nsl > 0) {  // 影: アトラスへ光空間のdepthを描き、バッファへコピーして本描画のfragmentから読む。
+                VkClearValue scv{};
+                scv.depthStencil = {1.0f, 0};
+                VkRenderPassBeginInfo sb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                sb.renderPass = r->sm_rp; sb.framebuffer = r->sm_fb; sb.renderArea = {{0, 0}, {r->sm_tx * r->sm_s, r->sm_ty * r->sm_s}}; sb.clearValueCount = 1; sb.pClearValues = &scv;
+                vkCmdBeginRenderPass(c, &sb, VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, r->sm_pipe);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipe_layout, 0, 1, &r->dset, 0, nullptr);
+                VkDeviceSize soff = 0;
+                vkCmdBindVertexBuffers(c, 0, 1, &r->vbo.buf, &soff);
+                vkCmdBindIndexBuffer(c, r->ibo.buf, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexedIndirect(c, r->smcmd.buf, 0, (uint32_t)r->B * r->nsl * r->nsvis, sizeof(VkDrawIndexedIndirectCommand));
+                vkCmdEndRenderPass(c);
+                VkBufferImageCopy bic{};
+                bic.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+                bic.imageExtent = {r->sm_tx * r->sm_s, r->sm_ty * r->sm_s, 1};
+                vkCmdCopyImageToBuffer(c, r->sm_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r->smbuf.buf, 1, &bic);
+                VkMemoryBarrier smb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                smb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; smb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &smb, 0, nullptr, 0, nullptr);
+            }
             VkClearValue cv[3]{};
             for (int k = 0; k < 3; k++) cv[0].color.float32[k] = r->clear_rgb[k];
             cv[0].color.float32[3] = 1.0f;

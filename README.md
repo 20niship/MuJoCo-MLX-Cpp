@@ -23,7 +23,7 @@ GPU-batched MuJoCo physics and camera rendering on Vulkan, for reinforcement lea
 - **RL**: Unitree Go2 environment with Isaac Lab-style observations/rewards, trained with [rsl_rl](https://github.com/leggedrobotics/rsl_rl) PPO.
 - **Libraries**: `libmjmlx` (GPU physics, C API `mjmlx.h`) and `libmjb` (dual-backend C API `mjb.h`: MuJoCo C on CPU or the GPU engine). Python via nanobind.
 
-The tensor backend is [`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan) (MKX, an MLX-style array library on Vulkan compute), vendored as a git submodule. The Metal backend was removed; Vulkan is the only GPU backend. (The `MJB_BACKEND_MLX` enum and `mlx` names in the API are historical and mean "the GPU engine".)
+The tensor backend is [`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan) (MKX, an MLX-style array library on Vulkan compute), vendored as a git submodule. The Metal backend was removed; Vulkan is the only GPU backend. (The `MJB_BACKEND_GPU` enum and `mlx` names in the API are historical and mean "the GPU engine".)
 
 ## Why this library
 
@@ -236,7 +236,7 @@ Tests run the GPU engine and MuJoCo C side by side and compare trajectories: `te
 ```c
 #include <mjmlx/mjb.h>
 
-MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_MLX);   // the GPU engine; MJB_BACKEND_CPU = MuJoCo C (double, threads)
+MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_GPU);   // the GPU engine; MJB_BACKEND_CPU = MuJoCo C (double, threads)
 MjbModel* model = mjb_load_model(gpu, "humanoid.xml");
 MjbBatchedConfig cfg = { .num_envs = 8192 };
 MjbBatchedSim* sim = mjb_batched_create(model, &cfg);
@@ -244,7 +244,7 @@ mjb_batched_step(sim, controls);
 const float* qpos = mjb_batched_get_qpos(sim, &n);
 ```
 
-`mjb.h` works with either backend; `mjmlx.h` is the lower-level GPU-only API (`mjmlx_batched_*`, sensors, camera, packed read-back `mjmlx_batched_set_pack_spec/get_pack`). **The single-env pipeline (`mjmlx_step`, `mjmlx_forward`, ...) was removed and throws; use the batched API** (a batch of 1 is fine). `mjmlx_grad_step` is a stub; differentiable physics is not implemented. See the headers in [`include/mjmlx/`](include/mjmlx/).
+`mjb.h` works with either backend; `mjmlx.h` is the lower-level GPU-only API (`mjmlx_batched_*`, sensors, camera, packed read-back `mjmlx_batched_set_pack_spec/get_pack`). **The single-env pipeline (`mjmlx_step`, `mjmlx_forward`, ...) was removed from the header; use the batched API** (a batch of 1 is fine). `mjmlx_batched_grad_step` is a stub; differentiable physics is not implemented. See the headers in [`include/mjmlx/`](include/mjmlx/).
 
 ## What is supported
 
