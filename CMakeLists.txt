@@ -780,8 +780,12 @@ if(MJMLX_BUILD_PYTHON)
     if(MJMLX_BUILD_TESTS)
         add_test(NAME camera_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_mujoco.py ${CMAKE_BINARY_DIR})
         set_tests_properties(camera_vs_mujoco PROPERTIES LABELS "mujoco_render")
+        add_test(NAME camera_light_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_light.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(camera_light_vs_mujoco PROPERTIES LABELS "mujoco_render")
         add_test(NAME camera_shadow_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_shadow.py ${CMAKE_BINARY_DIR})
         set_tests_properties(camera_shadow_vs_mujoco PROPERTIES LABELS "mujoco_render")
+        add_test(NAME camera_translucent_vs_mujoco COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_camera_translucent.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(camera_translucent_vs_mujoco PROPERTIES LABELS "mujoco_render")
         # Vulkan->CUDA interopのテンソルがCPU読み出しとビット一致するか。torch+cudaやinteropが無ければskip(77)。
         # 自由関節ボールの二乗空気抵抗(set_free_drag)がMuJoCo(xfrc_applied)と一致するか。
         add_test(NAME free_drag COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_free_drag.py ${CMAKE_BINARY_DIR})
@@ -790,6 +794,10 @@ if(MJMLX_BUILD_PYTHON)
         # レイキャスト(sim.raycast)がmj_rayと一致するか。
         add_test(NAME raycast COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_raycast.py ${CMAKE_BINARY_DIR})
         set_tests_properties(raycast PROPERTIES LABELS "correctness")
+        # RayCaster(height scan/LiDAR, scripts/mjmlx_sensors.py)がmj_rayと一致するか
+        add_test(NAME ray_caster COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ray_caster.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(ray_caster PROPERTIES LABELS "correctness")
+
         # アクチュエータモデル(scripts/mjmlx_actuators.py)の単体テストとGo2 envの actuator_model スモーク(Go2モデルが無ければskip)。
         add_test(NAME actuator_models COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_actuator_models.py)
         set_tests_properties(actuator_models PROPERTIES LABELS "correctness")
