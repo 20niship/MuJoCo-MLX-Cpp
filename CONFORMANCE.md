@@ -31,7 +31,8 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | plane vs sphere / ellipsoid / mesh | Yes | generic support function の1ペア1接触 (mesh は最深頂点のみ。MuJoCo C は複数点) |
 | sphere/capsule vs box | Yes | analytic closest point |
 | sphere-sphere, sphere-capsule, capsule-capsule | Yes | analytic (MuJoCo `mjc_SphereSphere` 等相当)。`test_contact_compare` で接触数・法線(geom1→geom2)・dist を MuJoCo C と比較。平行カプセルは重なり区間の両端の最大2点 (MuJoCo C は部分重なりで端点を斜めに結ぶ癖があり位置が異なる) |
-| convex pairs (box, cylinder, ellipsoid, mesh) | Partial | GJK/EPA の1ペア1接触 (MuJoCo C の `mjc_BoxBox` 等は複数点)。分離側(margin内)の法線は geom1→geom2 |
+| box vs box / capsule vs box | Yes | MuJoCo `mjc_BoxBox`(面クリップ・辺-辺、最大16点で打ち切り、ドライバ側の外側/重複接触除去込み)と `mjc_CapsuleBox`(最近接点+低角度時の2点目、最大2点)の移植。`test_contact_compare` のシナリオとランダム姿勢fuzzで接触数・位置・法線・dist がCと一致 |
+| convex pairs (cylinder, ellipsoid, mesh, sphere-cylinder等) | Partial | GJK/EPA の1ペア1接触。MuJoCo C も multiccd off(既定)では `mjc_Convex` が1点なので接触数は一致。接触位置はEPAの実装差でCと数cmずれうる(法線・distは一致)。分離側(margin内)の法線は geom1→geom2 |
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
 | Heightfield contacts | No | ignored by the batched collision kernel (warns at load); cameras do render hfields |
 | Contacts per env | Partial | solver rows are capped (72 for `nv <= 32`, else 256); surplus contacts are dropped |

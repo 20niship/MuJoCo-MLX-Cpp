@@ -33,6 +33,7 @@ std::vector<Scn> scenarios() {
         {"capsule_capsule_nested", two(fb("0 0 1", "0 90 0", CAP), fb("0.02 0.08 1", "0 90 0", "<geom type='capsule' size='0.05 0.05'/>"))},
         {"capsule_capsule_nested_rev", two(fb("0 0 1", "0 90 0", "<geom type='capsule' size='0.05 0.05'/>"), fb("0.02 0.08 1", "0 90 0", CAP))},
         {"capsule_capsule_antiparallel", two(fb("0 0 1", "0 90 0", CAP), fb("0.05 0.08 1", "0 -90 0", CAP))},
+        {"mesh_mesh", "比較ハーネスがメッシュ頂点バッファを渡さない。Cは1点(multiccd off)であることの記録のみ"},
         {"capsule_capsule_endtoend", two(fb("0 0 1", "0 90 0", CAP), fb("0.3 0.01 1", "0 90 0", CAP))},
         {"sphere_capsule", two(fb("0 0 1", "0 0 0", SPH), fb("0.1 0.02 1.05", "0 90 0", CAP))},
         {"plane_sphere", world(fb("0.2 0 0.09", "0 0 0", SPH))},
@@ -65,6 +66,8 @@ std::vector<Scn> scenarios() {
         {"box_capsule_upright", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.19", "0 0 0", CAP))},
         {"box_capsule_inside", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.03", "0 70 0", CAP))},
         {"box_cylinder", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.15", "0 0 0", CYL))},
+        {"mesh_mesh", "<mujoco><option gravity='0 0 0'/><asset><mesh name='c' vertex='-.1 -.1 -.1  .1 -.1 -.1  -.1 .1 -.1  .1 .1 -.1  -.1 -.1 .1  .1 -.1 .1  -.1 .1 .1  .1 .1 .1'/></asset><worldbody>"
+            "<body><freejoint/><geom type='mesh' mesh='c'/></body><body pos='0.03 0.02 0.19' euler='0 0 20'><freejoint/><geom type='mesh' mesh='c'/></body></worldbody></mujoco>"},
         {"cylinder_cylinder", two(fb("0 0 0", "0 0 0", CYL), fb("0.03 0 0.19", "0 0 0", CYL))},
         {"sphere_box", two(fb("0 0 0", "0 0 0", BOX), fb("0.03 0 0.15", "0 0 0", SPH))},
         {"ellipsoid_box", two(fb("0 0 0", "0 0 0", BOX), fb("0.03 0 0.1", "0 0 0", ELL))},
