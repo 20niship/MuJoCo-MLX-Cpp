@@ -243,6 +243,7 @@ typedef struct {
     const float* gravity;
     const float* contact_solref;
     const float* contact_solimp;
+    const float* geom_size;  // [n*ngeom*3] MJMLX_DR_GEOM_SIZE。sphere r / capsule (r,半長) / box 半幅。他の型と未使用成分は名目値のままにすること
 } MjmlxEnvParamsEx;
 MJMLX_API int mjmlx_batched_set_env_params_ex(MjmlxBatchedSim* sim, const int* env_idx, int n, const MjmlxEnvParamsEx* p);
 

@@ -1033,7 +1033,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         ctx->collision_kernel = mkx_kernels::make_collision_kernel(
             m.ngeom, (int)m.cache.collision_pairs.size(), MAX_CONTACTS_PER_ENV,
             m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>(),
-            ctx->coll_has_hfield ? &hf_host : nullptr);
+            ctx->coll_has_hfield ? &hf_host : nullptr, er ? er->flags : 0);
         ctx->uses_gpu_collision = true;
     }
 
@@ -1398,6 +1398,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                              ctx->coll_geom_dataid, ctx->coll_geom_size,
                              ctx->coll_sdf_info, ctx->coll_sdf_grid};
                         if (ctx->coll_has_hfield) coll_in.push_back(ctx->coll_hf_data);
+                        if (ctx->er && (ctx->er->flags & mkx_kernels::DR_GEOM_SIZE)) coll_in.push_back(ctx->er->gsize_a);
                         auto coll_raw = (*ctx->collision_kernel)(
                             mx::fast::kernel_inputs(coll_in),
                             mx::fast::kernel_shapes({{con_buf_sz}, {B}, {B}}),
@@ -1690,6 +1691,7 @@ void EnvRand::upload() {
     if (flags & mkx_kernels::DR_ARMATURE) { ascale_a = soa(ascale, nv); ev.push_back(ascale_a); }
     if (flags & mkx_kernels::DR_STIFFNESS) { kscale_a = soa(kscale, nv); ev.push_back(kscale_a); }
     if (flags & mkx_kernels::DR_GRAVITY) { grav_a = soa(grav, 3); ev.push_back(grav_a); }
+    if (flags & mkx_kernels::DR_GEOM_SIZE) { gsize_a = soa(gsize, ng * 3); ev.push_back(gsize_a); }
     if (flags & mkx_kernels::DR_CONTACT) { csr_a = mx::array(csr.data(), {(int)csr.size()}, mx::float32); ev.push_back(csr_a); }
     for (auto& a : ev) mx::eval(a);
 }
@@ -1816,7 +1818,7 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
             if (config->domain_rand) {
                 namespace dr = mjmlx::mkx_kernels;
                 static_assert(MJMLX_DR_BASE == dr::DR_BASE && MJMLX_DR_DAMPING == dr::DR_DAMPING && MJMLX_DR_ARMATURE == dr::DR_ARMATURE && MJMLX_DR_STIFFNESS == dr::DR_STIFFNESS &&
-                              MJMLX_DR_GRAVITY == dr::DR_GRAVITY && MJMLX_DR_CONTACT == dr::DR_CONTACT && MJMLX_DR_INVWEIGHT == dr::DR_INVWEIGHT, "MJMLX_DR_*とカーネル側のビットがずれている");
+                              MJMLX_DR_GRAVITY == dr::DR_GRAVITY && MJMLX_DR_CONTACT == dr::DR_CONTACT && MJMLX_DR_GEOM_SIZE == dr::DR_GEOM_SIZE && MJMLX_DR_INVWEIGHT == dr::DR_INVWEIGHT, "MJMLX_DR_*とカーネル側のビットがずれている");
                 const int flags = config->domain_rand;
                 if ((flags & dr::DR_INVWEIGHT) && !(flags & dr::DR_BASE)) {
                     fprintf(stderr, "mjmlx_batched_create error: MJMLX_DR_INVWEIGHT needs MJMLX_DR_BASE (mass scale)\n");
@@ -1825,7 +1827,7 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 }
                 auto er = std::make_shared<mjmlx::EnvRand>();
                 er->flags = flags;
-                er->B = B; er->nb = model->model.nbody; er->nu = model->model.nu; er->nv = nv;
+                er->B = B; er->ng = model->model.ngeom; er->nb = model->model.nbody; er->nu = model->model.nu; er->nv = nv;
                 er->mass.assign((size_t)B * er->nb, 1.0f);
                 er->com.assign((size_t)B * er->nb * 3, 0.0f);
                 er->fric.assign((size_t)B, 1.0f);
@@ -1848,6 +1850,11 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                     const auto& cp = model->model.cache.collision_pairs[0];
                     c0[0] = cp.solref[0]; c0[1] = cp.solref[1];
                     for (int k = 0; k < 5; k++) c0[2 + k] = cp.solimp[k];
+                }
+                if (flags & dr::DR_GEOM_SIZE) {
+                    if (!model->mj_model) { fprintf(stderr, "mjmlx_batched_create error: DR_GEOM_SIZE needs the mjModel\n"); delete handle; return nullptr; }
+                    er->gsize.resize((size_t)B * er->ng * 3);
+                    for (int e = 0; e < B; e++) for (int k = 0; k < er->ng * 3; k++) er->gsize[(size_t)e * er->ng * 3 + k] = (float)model->mj_model->geom_size[k];
                 }
                 er->csr.resize((size_t)B * 7);
                 for (int e = 0; e < B; e++) std::copy(c0, c0 + 7, er->csr.begin() + e * 7);
@@ -1983,7 +1990,7 @@ MJMLX_API int mjmlx_batched_set_env_params_ex(MjmlxBatchedSim* sim, const int* e
     if (!env_idx && n != er.B) return -1;
     for (int i = 0; i < n; i++) if (env_idx && (env_idx[i] < 0 || env_idx[i] >= er.B)) return -2;
     if ((p->dof_damping_scale && !(er.flags & dr::DR_DAMPING)) || (p->dof_armature_scale && !(er.flags & dr::DR_ARMATURE)) || (p->dof_stiffness_scale && !(er.flags & dr::DR_STIFFNESS)) ||
-        (p->gravity && !(er.flags & dr::DR_GRAVITY)) || ((p->contact_solref || p->contact_solimp) && !(er.flags & dr::DR_CONTACT))) return -1;
+        (p->gravity && !(er.flags & dr::DR_GRAVITY)) || (p->geom_size && !(er.flags & dr::DR_GEOM_SIZE)) || ((p->contact_solref || p->contact_solimp) && !(er.flags & dr::DR_CONTACT))) return -1;
     for (int i = 0; i < n; i++) {
         size_t e = env_idx ? (size_t)env_idx[i] : (size_t)i;
         auto cp = [&](const float* src, int per, std::vector<float>& dst) { if (src) std::copy(src + (size_t)i * per, src + (size_t)(i + 1) * per, dst.begin() + e * per); };
@@ -1991,6 +1998,7 @@ MJMLX_API int mjmlx_batched_set_env_params_ex(MjmlxBatchedSim* sim, const int* e
         cp(p->dof_armature_scale, er.nv, er.ascale);
         cp(p->dof_stiffness_scale, er.nv, er.kscale);
         cp(p->gravity, 3, er.grav);
+        cp(p->geom_size, er.ng * 3, er.gsize);
         if (p->contact_solref) std::copy(p->contact_solref + (size_t)i * 2, p->contact_solref + (size_t)(i + 1) * 2, er.csr.begin() + e * 7);
         if (p->contact_solimp) std::copy(p->contact_solimp + (size_t)i * 5, p->contact_solimp + (size_t)(i + 1) * 5, er.csr.begin() + e * 7 + 2);
     }
