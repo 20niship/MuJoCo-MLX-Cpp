@@ -1,0 +1,14 @@
+<mujoco model="env rand extended">
+  <option gravity="0 0 -9.81" timestep="0.002" integrator="Euler" solver="Newton" iterations="50"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <!-- 接触(solref/solimp/invweight)の確認用に落とす箱 -->
+    <body name="box" pos="0 0 0.3"><freejoint/>
+      <geom type="box" size="0.1 0.1 0.1" mass="2"/></body>
+    <!-- 接触のない2リンクアーム(damping/armature/stiffness/重力の確認用) -->
+    <body name="a1" pos="1.5 0 2"><joint name="h1" type="hinge" axis="0 1 0" damping="0.2" armature="0.05" stiffness="3"/>
+      <geom type="capsule" fromto="0 0 0 0.4 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/>
+      <body name="a2" pos="0.4 0 0"><joint name="h2" type="hinge" axis="0 1 0" damping="0.1" armature="0.02" stiffness="1"/>
+        <geom type="capsule" fromto="0 0 0 0.4 0 0" size="0.03" mass="0.7" contype="0" conaffinity="0"/></body></body>
+  </worldbody>
+</mujoco>
