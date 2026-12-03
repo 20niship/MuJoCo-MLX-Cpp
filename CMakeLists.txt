@@ -399,6 +399,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_actuator_muscle tests/test_actuator_muscle.cpp)
+    target_link_libraries(test_actuator_muscle PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_actuator_muscle PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_env_rand_ext tests/test_env_rand_ext.cpp)
     target_link_libraries(test_env_rand_ext PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_env_rand_ext PRIVATE
@@ -547,6 +554,10 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME actuator_actearly COMMAND test_actuator_actearly ${_M}/actuator_actearly.xml)
     set_tests_properties(actuator_actearly PROPERTIES LABELS "correctness")
 
+    # MUSCLE(gain/bias/dyntype)のGPUバッチ vs MuJoCo C(mj_step)。tendon駆動のarm26 + joint駆動 + tausmooth。
+    add_test(NAME actuator_muscle COMMAND test_actuator_muscle ${_M}/tendon_arm26_muscle.xml)
+    set_tests_properties(actuator_muscle PROPERTIES LABELS "correctness")
+
     # tendon(固定/空間)のGPUバッチ vs MuJoCo C。arm26はcylinder wrap+sidesite+2geom、sphereは球wrap+sidesite+spring、pulleyは滑車+limit+frictionloss+tendon駆動actuator。
     # MJCF <equality>(joint / tendon)のGPUソルバ vs MuJoCo C。
     add_test(NAME gpu_vs_cpu_equality_joint COMMAND test_gpu_vs_cpu ${_M}/equality_joint.xml --seconds 2 --ctrl sin --tol-joint 1e-2)
@@ -577,6 +588,15 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME fluid_inertiabox_gpu COMMAND test_fluid_gpu ${_M}/fluid_inertiabox.xml --steps 300 --min-effect 0.05)
     add_test(NAME fluid_ellipsoid_gpu COMMAND test_fluid_gpu ${_M}/fluid_ellipsoid.xml --steps 300 --min-effect 0.05)
     set_tests_properties(fluid_inertiabox_gpu fluid_ellipsoid_gpu PROPERTIES LABELS "correctness")
+
+    # eq_activeの実行時切替(env別に別タイミング)をMuJoCo Cのd->eq_activeと比較。
+    add_test(NAME equality_toggle_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --toggle 1 --tol-v 0.5 --min-effect 0.05)
+    add_test(NAME equality_toggle_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --toggle 1 --tol-v 0.5 --min-effect 0.05)
+    add_test(NAME equality_toggle_joint_gpu COMMAND test_equality_gpu ${_M}/equality_joint.xml --steps 400 --toggle 1 --perturb 0.02 --ctrl 0.1 --tol-q 1e-3 --tol-v 1e-3 --min-effect 0.005)
+    add_test(NAME equality_toggle_tendon_gpu COMMAND test_equality_gpu ${_M}/equality_tendon.xml --steps 400 --toggle 1 --perturb 0.5 --ctrl 0.5 --tol-q 1e-3 --tol-v 1e-3 --min-effect 0.1)
+    add_test(NAME equality_toggle_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400 --toggle 1)
+    set_tests_properties(equality_toggle_connect_gpu equality_toggle_weld_gpu equality_toggle_joint_gpu equality_toggle_tendon_gpu equality_toggle_inactive_gpu PROPERTIES LABELS "correctness")
+
     add_test(NAME gpu_vs_cpu_tendon_arm26 COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml --seconds 2 --ctrl sin --tol-joint 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_arm26_step COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml 1e-4 1e-4 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_sphere COMMAND test_gpu_vs_cpu ${_M}/tendon_sphere.xml 1e-4 1e-4 1e-2)
@@ -634,7 +654,10 @@ if(MJMLX_BUILD_TESTS)
     # MJCF <sensor>のGPU値 vs MuJoCo C(同一状態でmj_forward)。accelerometerは1step差分なので空中のp95のみ緩い閾値で比較する。
     add_test(NAME sensors_air COMMAND test_sensors ${_M}/sensors.xml 60 1e-4 2.0)
     add_test(NAME sensors_contact COMMAND test_sensors ${_M}/sensors_contact.xml 300 1e-4)
-    set_tests_properties(sensors_air sensors_contact PROPERTIES LABELS "correctness")
+    # touch/rangefinder/camprojection。接触力(touch)はsolverの収束に依存するのでsolver_iters=50で比べる(既定はNewton 3回で数%ずれる)
+    add_test(NAME sensors_extra_air COMMAND test_sensors ${_M}/sensors_extra.xml 40 1e-3 0 0.02 0.3 0 0.2 50 0.05)
+    add_test(NAME sensors_extra_contact COMMAND test_sensors ${_M}/sensors_extra.xml 40 1e-3 0 0.02 0.3 -0.195 0.2 50 0.05)
+    set_tests_properties(sensors_air sensors_contact sensors_extra_air sensors_extra_contact PROPERTIES LABELS "correctness")
 
     # mesh付き実ロボットMJCFの軌道比較(関節角・body位置/姿勢のCPU-GPU差)。モデルは `just fetch-models` で benchmarks/models/external/ に取得(git管理外)。
     # 未取得なら登録しない。LABELS=modelsなのでCIの `just check-ci` には含まれず、`just check-models` で実行する。
