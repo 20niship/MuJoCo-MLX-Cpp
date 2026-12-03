@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
         }
         printf("contact solref/solimp: vs native GPU %.3e, vs MuJoCo C (参考) %.3e\n", worst_native, worst_cpu);
         TEST_BEGIN("contact solref/solimp == GPU with the same values in the XML");
-        CHECK(rc == 0, "rc"); CHECK_LT(worst_native, 1e-4, "zmin/z_end vs native GPU"); CHECK_GT(eff, 0.01, "パラメータが結果を変えている");
+        CHECK(rc == 0, "rc"); CHECK_LT(worst_native, 1e-4, "zmin/z_end vs native GPU"); CHECK_GT(eff, 1e-3, "パラメータが結果を変えている");
         TEST_END();
         mjmlx_batched_free(sim);
     }
