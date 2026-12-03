@@ -8,8 +8,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-pip python3-venv \
         vulkan-tools mesa-vulkan-drivers libvulkan-dev glslang-tools \
     && rm -rf /var/lib/apt/lists/*
-RUN curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh | bash -s -- --to /usr/local/bin
-RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install mujoco==3.5.0 cmake
+# justはjust.systemsのinstall.shがCIで403を返して不安定なので、PyPIのrust-just(同じバイナリ)から入れる
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install mujoco==3.5.0 cmake rust-just
 ENV PATH=/opt/venv/bin:$PATH
 ENV MUJOCO_ROOT=/opt/venv/lib/python3.11/site-packages/mujoco
 WORKDIR /work
