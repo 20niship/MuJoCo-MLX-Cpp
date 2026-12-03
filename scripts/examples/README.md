@@ -42,6 +42,8 @@ tensorboard --logdir runs/
 
 Useful flags: `--reward-preset {relaxed,isaac_flat}`, `--device cuda`, `--no-self-collision --max-condim 3` (fast mode), `--use-sensors` (observations via the batched IMU / contact sensors), `--cpu` (MuJoCo C instead of the GPU engine). `MJMLX_GO2_INTEGRATOR=implicitfast` integrates PD actuators implicitly.
 
+Actuator models (`scripts/mjmlx_actuators.py`, numpy/torch): `IdealPDActuator`, `DCMotor` (linear torque-speed saturation: stall torque, no-load speed), `DelayedPDActuator` (randomised command delay) and `ActuatorNetMLP` (learned torque from a position-error/velocity history), equivalents of Isaac Lab's `ActuatorBase` family. `MjmlxGo2Env(actuator_model="ideal"|"dc"|"net", actuator_net=...)` / `train_go2_ppo.py --actuator-model {ideal,dc,net} [--actuator-net net.pt]`: the default `ideal` keeps the XML position actuators (identical results to before); `dc`/`net` turn the XML actuators into direct torque inputs and compute the torque from `qpos/qvel` on every physics step (so `decimation` separate `step(ctrl, 1)` calls, slower than `ideal`). `dc` uses kp 50 / kd 0.5 with Isaac's Go2 saturation 23.5 Nm and no-load speed 30 rad/s. No trained actuator net is shipped; pass your own torchscript module.
+
 Simplifications versus Isaac Lab: no height scanner (blind policy), per-env domain randomization only via `--domain-rand` (sampled once at start), no terrain curriculum, `cmd_vel` sampled directly in a norm range instead of heading-command mode.
 
 Trained policy rollout (Go2, flat ground, `isaac_flat` preset, 500 iterations, commands forward/back/left/right at 0.5 m/s; the policy tracks back/left/right but stays still for forward, so this is a work in progress):
