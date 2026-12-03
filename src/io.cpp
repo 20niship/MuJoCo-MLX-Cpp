@@ -281,6 +281,7 @@ static Model convert_model(mjModel* m) {
     model.opt.solver = static_cast<SolverType>(m->opt.solver);
     model.opt.disableflags = m->opt.disableflags;
     model.opt.impratio = static_cast<float>(m->opt.impratio);
+    model.opt.cone = (m->opt.cone == mjCONE_ELLIPTIC) ? ConeType::ELLIPTIC : ConeType::PYRAMIDAL;
     model.opt.wind = to_mx_f(m->opt.wind, 3);
     model.opt.viscosity = static_cast<float>(m->opt.viscosity);
     model.opt.density = static_cast<float>(m->opt.density);
@@ -557,9 +558,14 @@ static void validate_model(const mjModel* m) {
     // integratorはEuler/implicit/implicitfastのみ(RK4はスカラー経路のみ。batchedではEulerとして積分される)。
     if (m->opt.integrator == mjINT_RK4)
         fprintf(stderr, "[mjmlx WARNING] integrator=RK4 -- the batched GPU path integrates with Euler instead (RK4 only in the scalar path).\n");
-    // elliptic coneはbatched GPUソルバが法線行のみ(摩擦行なし)で解くため、摩擦が効かない。
-    if (m->opt.cone == mjCONE_ELLIPTIC)
-        fprintf(stderr, "[mjmlx WARNING] cone=elliptic -- the batched GPU solver builds only normal rows (no friction rows), so contact friction is ignored; use cone=pyramidal.\n");
+    // elliptic coneはbatched GPUソルバがcondim 1/3(法線+接線2)のペアだけ対応する。condim 2/4/6を含むモデルは全体をピラミッド錐で解く(batched.cpp solver_use_elliptic)。スカラー/vmapパスは常にピラミッド錐。
+    if (m->opt.cone == mjCONE_ELLIPTIC) {
+        bool other_condim = false;
+        for (int g = 0; g < m->ngeom; g++) other_condim |= (m->geom_condim[g] != 1 && m->geom_condim[g] != 3);
+        for (int p = 0; p < m->npair; p++) other_condim |= (m->pair_dim[p] != 1 && m->pair_dim[p] != 3);
+        if (other_condim)
+            fprintf(stderr, "[mjmlx WARNING] cone=elliptic with condim other than 1/3 -- the batched GPU solver supports elliptic cones only for condim 1/3, so the whole model is solved with pyramidal cones instead.\n");
+    }
     if (has_hfield)
         fprintf(stderr, "[mjmlx WARNING] Model has hfield geoms -- the batched GPU collision kernel ignores them (no contacts; cameras still render them).\n");
     if (m->opt.density != 0 || m->opt.viscosity != 0 || m->opt.wind[0] != 0 || m->opt.wind[1] != 0 || m->opt.wind[2] != 0)
