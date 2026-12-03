@@ -99,6 +99,35 @@ struct ForwardHostConsts {
     int jnt_dofadr0 = 0;
 };
 
+// 流体力(opt.density/viscosity)のモデル定数。density,viscosityが共に0ならon=false(forwardカーネルは従来と同じ)。
+static mkx_kernels::FluidHost build_fluid_host(const Model& m) {
+    mkx_kernels::FluidHost fh;
+    if (m.opt.density == 0.0f && m.opt.viscosity == 0.0f) return fh;
+    fh.on = true;
+    fh.density = m.opt.density;
+    fh.viscosity = m.opt.viscosity;
+    mx::eval(m.opt.wind, m.body_ipos);
+    for (int k = 0; k < 3; k++) fh.wind[k] = m.opt.wind.data<float>()[k];
+    auto ip = m.body_ipos.data<float>();
+    fh.body_ipos.resize(m.nbody);
+    for (int b = 0; b < m.nbody; b++) for (int k = 0; k < 3; k++) fh.body_ipos[b][k] = ip[b * 3 + k];
+    if (m.ngeom > 0 && m.geom_fluid.size() > 0) {
+        mx::eval(m.geom_bodyid, m.geom_type, m.geom_size, m.geom_pos, m.geom_quat, m.geom_fluid);
+        auto gb = m.geom_bodyid.data<int>(); auto gt = m.geom_type.data<int>();
+        auto gs = m.geom_size.data<float>(); auto gp = m.geom_pos.data<float>();
+        auto gq = m.geom_quat.data<float>(); auto gf = m.geom_fluid.data<float>();
+        fh.geoms.resize(m.ngeom);
+        for (int g = 0; g < m.ngeom; g++) {
+            auto& o = fh.geoms[g];
+            o.body = gb[g]; o.type = gt[g];
+            for (int k = 0; k < 3; k++) { o.size[k] = gs[g * 3 + k]; o.pos[k] = gp[g * 3 + k]; }
+            for (int k = 0; k < 4; k++) o.quat[k] = gq[g * 4 + k];
+            for (int k = 0; k < 12; k++) o.fluid[k] = gf[g * 12 + k];
+        }
+    }
+    return fh;
+}
+
 // tendon(固定/空間)のGPU計算に要るモデル定数。tendonが無ければnten=0。
 static mkx_kernels::TendonHost build_tendon_host(const Model& m) {
     mkx_kernels::TendonHost th;
@@ -835,6 +864,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
 
         ForwardHostConsts fc = extract_forward_host_consts(m);
         ctx->ten = build_tendon_host(m);
+        const mkx_kernels::FluidHost fluid_host = build_fluid_host(m);
         ctx->forward_kernel = mkx_kernels::make_forward_kernel(
             m.nbody, m.nv, m.nq, m.nu, m.njnt, m.opt.timestep, fc.gravity,
             fc.body_parentid, fc.body_rootid, fc.body_mass, fc.body_inertia,
@@ -842,7 +872,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
             fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.body_dofs, fc.jnt_dofadr0,
             fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
-            fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er != nullptr, er ? er->free_dof : std::vector<int>{}, &fc.act_lim);
+            fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er != nullptr, er ? er->free_dof : std::vector<int>{}, &fc.act_lim, fluid_host.on ? &fluid_host : nullptr);
         ctx->uses_gpu_forward = true;
     }
 

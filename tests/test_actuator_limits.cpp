@@ -68,7 +68,7 @@ std::string load_stderr(const char* xml) {
 
 const char* WARN_XML = R"(
 <mujoco>
-  <option integrator="RK4" cone="elliptic" density="1.2" viscosity="0.001" wind="1 0 0"/>
+  <option integrator="RK4" cone="elliptic"/>
   <asset><hfield name="h" nrow="3" ncol="3" size="1 1 0.5 0.1"/></asset>
   <worldbody>
     <geom type="hfield" hfield="h"/>
@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
 
     TEST_BEGIN("validate_model warns about ignored features");
     std::string w = load_stderr(WARN_XML);
-    for (const char* key : {"integrator=RK4", "cone=elliptic", "hfield", "wind/density/viscosity"})
+    for (const char* key : {"integrator=RK4", "cone=elliptic", "hfield"})
         CHECK(w.find(key) != std::string::npos, key);
     TEST_END();
 
