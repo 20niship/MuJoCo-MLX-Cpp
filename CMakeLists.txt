@@ -328,6 +328,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_env_rand_ext tests/test_env_rand_ext.cpp)
+    target_link_libraries(test_env_rand_ext PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_env_rand_ext PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_env_rand tests/test_env_rand.cpp)
     target_link_libraries(test_env_rand PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_env_rand PRIVATE
@@ -408,6 +415,8 @@ if(MJMLX_BUILD_TESTS)
     # GPU(MKX) vs CPU(MuJoCo C)のバッチ比較(旧test_metal_synthの代替)。引数は[tol_1step tol_10step tol_100step](qvelは10倍)。
     # humanoidは厳密に一致する。high_dof_tree/contact_stressはGPU-CPU間に既知の乖離があり、現状値を少し超える閾値でのリグレッション検知用(乖離を直したら締める)。
     set(_M "${CMAKE_CURRENT_SOURCE_DIR}/tests/models")
+    # env別ランダム化の拡張(damping/armature/stiffness/重力/接触solref,solimp/invweight近似)。dof系と重力はmjModelを同じ編集にしたMuJoCo Cと、接触系は同じ値をXMLに書いたGPUと比較
+    add_test(NAME env_rand_ext COMMAND test_env_rand_ext ${_M}/env_rand_ext.xml)
     add_test(NAME gpu_vs_cpu_humanoid COMMAND test_gpu_vs_cpu ${_M}/humanoid.xml 1e-4 1e-3 1.0)
     add_test(NAME gpu_vs_cpu_high_dof COMMAND test_gpu_vs_cpu ${_M}/high_dof_tree.xml 0.5 0.5 3.0)
     add_test(NAME gpu_vs_cpu_contact_stress COMMAND test_gpu_vs_cpu ${_M}/contact_stress.xml 1e-2 5e-2 0.5)
