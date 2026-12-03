@@ -798,6 +798,12 @@ if(MJMLX_BUILD_PYTHON)
         add_test(NAME ray_caster COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ray_caster.py ${CMAKE_BINARY_DIR})
         set_tests_properties(ray_caster PROPERTIES LABELS "correctness")
 
+        # アクチュエータモデル(scripts/mjmlx_actuators.py)の単体テストとGo2 envの actuator_model スモーク(Go2モデルが無ければskip)。
+        add_test(NAME actuator_models COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_actuator_models.py)
+        set_tests_properties(actuator_models PROPERTIES LABELS "correctness")
+        add_test(NAME go2_actuator_env COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_go2_actuator_env.py ${CMAKE_BINARY_DIR})
+        set_tests_properties(go2_actuator_env PROPERTIES SKIP_RETURN_CODE 77 LABELS "correctness")
+
         # H1の速度追従env(scripts/examples/h1)のスモーク。menagerieのunitree_h1が無ければskip。
         add_test(NAME h1_env COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h1_env.py ${CMAKE_BINARY_DIR})
         set_tests_properties(h1_env PROPERTIES SKIP_RETURN_CODE 77 LABELS "correctness")
