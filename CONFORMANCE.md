@@ -12,6 +12,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Kinematics, CRB mass matrix, COM velocity, RNE, passive forces | Yes | `test_gpu_vs_cpu` (humanoid, high-DOF tree nv=67-class, real robots) |
 | Joint damping, stiffness, armature | Yes | |
 | Gravity compensation (`body_gravcomp`) | Yes | |
+| Fluid forces (`opt.density`/`viscosity`/`wind`) | Yes | inertia-box model and per-geom ellipsoid model (`fluidshape="ellipsoid"`, `fluidcoef`, added mass), added to the passive force like `mj_fluid`. Emitted into the forward kernel at generation time only when `density` or `viscosity` is non-zero, so other models generate the same GLSL as before. `fluid_inertiabox_gpu`, `fluid_ellipsoid_gpu` (GPU vs MuJoCo C `mj_step`, and differs from the no-fluid run). Not applied with per-env mass/COM randomization (uses the nominal inertia) |
 | Euler integrator | Yes | fused with solver output (`qacc`) |
 | implicit / implicitfast | Partial | M - h*D を解く(D = 関節damping + JOINT/TENDON transmissionのactuator速度微分(bias_vel, gain2*ctrl) + tendon damper。tendon経由は密なD)。implicitはCoriolis微分(mjd_rne_vel)を省略しimplicitfastと同じ近似。SITE transmission/muscle/fluid/forcerange飽和時の微分は未対応 |
 | RK4 | Partial | `mj_RungeKutta` equivalent (4 stages, full forward incl. collision/solver per stage; ball/free quaternions via `mj_integratePos`), ~3-4x the step cost. Actuator activation (`na>0`) is still advanced once per step (Euler), not per stage (warns at load) |
@@ -83,4 +84,4 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 
 ## Silent-failure checks
 
-`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4` with activation states (`na>0`), `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms that can collide with ellipsoid/cylinder/mesh, limited non-zero `opt.wind/density/viscosity`). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
+`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4` with activation states (`na>0`), `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms that can collide with ellipsoid/cylinder/mesh). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
