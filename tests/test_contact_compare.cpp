@@ -1,6 +1,7 @@
 // batched 衝突カーネルの接触(数・位置・法線(1->2)・dist)を MuJoCo C と比較する。issue #53。
 #include "test_utils.h"
 #include "contact_compare.h"
+#include <chrono>
 #include <map>
 #include <string>
 
@@ -42,6 +43,11 @@ std::vector<Scn> scenarios() {
         {"plane_box_edge", world(fb("0 0 0.09", "0 40 0", BOX))},
         {"plane_cylinder_flat", world(fb("0 0 0.099", "0 0 0", CYL))},
         {"plane_cylinder_side", world(fb("0 0 0.079", "0 90 0", CYL))},
+        {"plane_cylinder_flat_yaw", world(fb("0 0 0.099", "0 0 40", CYL))},
+        {"plane_cylinder_tilt0p1", world(fb("0 0 0.0996", "0 0.1 0", CYL))},
+        {"plane_cylinder_tilt1", world(fb("0 0 0.0984", "0 1 0", CYL))},
+        {"plane_cylinder_tilt5", world(fb("0 0 0.1036", "0 5 0", CYL))},
+        {"plane_cylinder_tilt30_yaw", world(fb("0 0 0.12", "20 30 40", CYL))},
         {"plane_cylinder_tilt", world(fb("0 0 0.12", "0 30 0", CYL))},
         {"plane_ellipsoid", world(fb("0 0 0.045", "0 0 0", ELL))},
         {"box_box_flat", two(fb("0 0 0", "0 0 0", BOX), fb("0.03 0.02 0.115", "0 0 25", BOX))},
@@ -60,8 +66,8 @@ const char* known_diff(const std::string& n) {
         {"capsule_capsule_parallel", "MuJoCo Cは部分重なりで端点を斜めに結ぶ癖があり、GPUは重なり区間の両端で最大2点"},
         {"capsule_capsule_antiparallel", "同上"},
         {"capsule_capsule_endtoend", "MuJoCo Cは同一接触を2個出す"},
-        {"plane_capsule_flat", "plane-X 多点化(別PR)"}, {"plane_box_flat", "plane-X 多点化(別PR)"}, {"plane_box_edge", "plane-X 多点化(別PR)"},
-        {"plane_cylinder_flat", "plane-X 多点化(別PR)"}, {"plane_cylinder_side", "plane-X 多点化(別PR)"},
+        
+        
         {"box_box_flat", "凸-凸 多点化(別PR)"}, {"box_box_tilt", "凸-凸 多点化(別PR)"}, {"box_capsule", "凸-凸 多点化(別PR)"},
     };
     auto it = k.find(n);
@@ -103,6 +109,45 @@ int main(int argc, char** argv) {
         }
         TEST_END();
         mj_deleteData(d); mj_deleteModel(m); mj_deleteSpec(spec);
+    }
+
+    // 静止接触: 1接触だと角に力が集中して回るため、多点化の効果をqposのMuJoCo C差で見る(重力あり、400step)。
+    struct Rest { const char* name; const char* geom; const char* euler; const char* pos; };
+    const Rest rests[] = {
+        {"rest_box", "<geom type='box' size='0.1 0.08 0.06' mass='1'/>", "8 5 0", "0 0 0.12"},
+        {"rest_capsule", "<geom type='capsule' size='0.05 0.15' mass='1'/>", "0 90 0", "0 0 0.09"},
+        {"rest_cylinder", "<geom type='cylinder' size='0.08 0.1' mass='1'/>", "6 0 0", "0 0 0.12"},
+    };
+    for (auto& r : rests) {
+        std::string xml = "<mujoco><option timestep='0.005'/><worldbody><geom type='plane' size='5 5 0.1'/><body pos='" + std::string(r.pos) + "' euler='" + r.euler + "'><freejoint/>" + r.geom + "</body></worldbody></mujoco>";
+        printf("[%s]\n", r.name);
+        MjScope mj(xml.c_str());
+        auto path = write_temp_xml(xml.c_str());
+        auto* model = mjmlx_load_model(path.c_str());
+        unlink(path.c_str());
+        MjmlxBatchedConfig cfg = {}; cfg.num_envs = 1; cfg.use_gpu = 1; cfg.integrator = MJMLX_INTEGRATOR_EULER;
+        auto* sim = mjmlx_batched_create(model, &cfg);
+        for (int i = 0; i < 400; i++) { mj_step(mj.m, mj.d); mjmlx_batched_step(sim, nullptr); }
+        if (getenv("CC_BENCH")) { // CC_BENCH=<env数>: 同じ静止接触シーンをバッチで回した時間(ms/step)
+            MjmlxBatchedConfig bc = cfg; bc.num_envs = atoi(getenv("CC_BENCH"));
+            auto* bs = mjmlx_batched_create(model, &bc);
+            for (int i = 0; i < 20; i++) mjmlx_batched_step(bs, nullptr);
+            int bn; mjmlx_batched_get_qpos(bs, &bn);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 200; i++) mjmlx_batched_step(bs, nullptr);
+            mjmlx_batched_get_qpos(bs, &bn);
+            printf("  bench: %.3f ms/step (%d envs)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 200, bc.num_envs);
+            mjmlx_batched_free(bs);
+        }
+        int n; const float* q = mjmlx_batched_get_qpos(sim, &n);
+        double dq = 0; for (int i = 0; i < 3; i++) dq = std::max(dq, std::abs((double)q[i] - mj.d->qpos[i]));
+        double qd = 0; for (int i = 0; i < 4; i++) qd += (double)q[3 + i] * mj.d->qpos[3 + i];
+        printf("  pos_diff=%.2e quat_dot=%.6f\n", dq, std::abs(qd));
+        TEST_BEGIN(r.name);
+        CHECK(dq < 5e-3, "resting position matches MuJoCo C");
+        CHECK(std::abs(qd) > 0.9995, "resting orientation matches MuJoCo C");
+        TEST_END();
+        mjmlx_batched_free(sim); mjmlx_free_model(model);
     }
     TEST_EXIT();
 }
