@@ -1090,6 +1090,7 @@ if (tid == 0u) {
     std::string body = ss.str();
     // cfrc_wrench: 接触ごとの法線力ではなく、ワールド座標の接触力(法線+摩擦)とトルク(ねじり/転がり)[F(3),T(3)]を書く。cfrc_ext(MuJoCo mj_rnePostConstraint)用で、無効なら従来のGLSLのまま。
     if(cfrc_wrench) {
+      if(elliptic) throw std::logic_error("mjmlx: cfrc_wrench(接触wrench)は楕円錐に未対応(cone=pyramidalを使うこと)");
       auto sub = [&](const std::string& from, const std::string& to) {
         size_t q = body.find(from);
         if(q == std::string::npos) throw std::logic_error("mjmlx: cfrc_wrench置換元が見つからない");
@@ -1098,7 +1099,7 @@ if (tid == 0u) {
       sub("if (tid == 0u) for (int ci = 0; ci < MAX_CON; ci++) contact_fn_out[bid * uint(MAX_CON) + uint(ci)] = 0.0f;",
           "if (tid == 0u) for (int ci = 0; ci < int(contact_count_in[bid]) && ci < MAX_CON; ci++) for (int k = 0; k < 6; k++) contact_fn_out[(bid * uint(MAX_CON) + uint(ci)) * 6u + uint(k)] = 0.0f;");
       sub(R"GLSL(        float fn = 0.0f;
-        if (ci < tg_ncp) for (int r2 = tg_crow0[ci]; r2 < tg_crow0[ci+1]; r2++) fn += efc_force(r2);
+        if (ci < tg_ncp) ELL_FN
         contact_fn_out[bid * uint(MAX_CON) + uint(ci)] = fn;)GLSL",
           R"GLSL(        vec3 wf = vec3(0.0), wt = vec3(0.0);
         if (ci < tg_ncp) {
