@@ -9,6 +9,7 @@
 
 #include <mkx/ops/fast_kernel.hpp>
 
+#include "fluid.hpp"
 #include "tendon.hpp"
 
 // MuJoCo-MLX-Cpp
@@ -45,12 +46,19 @@ inline std::string float_array_literal(const std::vector<float>& v) {
 
 } // namespace detail_forward
 
+// actuatorのctrlrange/forcerangeクランプ。いずれもモデル読込後に不変なので、カーネル生成時に#defineで有無を切り替える(リミット無しなら追加コスト0)。
+// 配列は全actuator分で、非limitedは+-1e30(分岐なしでクランプが恒等になる)。
+struct ActLimits {
+  bool ctrl = false, force = false;
+  std::vector<float> ctrl_lo, ctrl_hi, force_lo, force_hi;
+};
+
 inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, int njnt, float dt, std::array<float, 3> gravity, const std::vector<int>& body_parentid, const std::vector<int>& body_rootid, const std::vector<float>& body_mass, const std::vector<float>& body_inertia,
                                              const std::vector<int>& dof_bodyid, const std::vector<int>& dof_parentid, const std::vector<float>& dof_damping, const std::vector<float>& dof_armature, const std::vector<float>& dof_stiffness, const std::vector<int>& dof_qposadr,
                                              const std::vector<float>& qpos_spring, const std::vector<float>& act_gain0, const std::vector<float>& act_bias0, const std::vector<int>& dof_jtype, const std::vector<int>& dof_rotaxis, const std::vector<int>& dof_jid,
                                              const std::vector<std::vector<int>>& body_dofs, int jnt_dofadr0,
                                              const std::vector<float>& act_gain1, const std::vector<float>& act_gain2, const std::vector<float>& act_bias1, const std::vector<float>& act_bias2,
-                                             const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, const TendonHost* th = nullptr, bool rand = false, const std::vector<int>& free_dofs = {}) {
+                                             const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, const TendonHost* th = nullptr, bool rand = false, const std::vector<int>& free_dofs = {}, const ActLimits* lim = nullptr, const FluidHost* fluid = nullptr) {
   using namespace detail_forward;
   const bool has_ten = th && th->nten > 0;
 
@@ -133,6 +141,16 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
     ss << "const float act_gear[" << nu << "] = " << float_array_literal(act_gear) << ";\n";
     ss << "const int act_qa[" << nu << "] = " << int_array_literal(act_qposadr) << ";\n";
     ss << "const int act_da[" << nu << "] = " << int_array_literal(act_dofadr) << ";\n";
+    if(lim && lim->ctrl) {
+      ss << "#define MJ_CTRL_LIMITED\n";
+      ss << "const float act_clo[" << nu << "] = " << float_array_literal(lim->ctrl_lo) << ";\n";
+      ss << "const float act_chi[" << nu << "] = " << float_array_literal(lim->ctrl_hi) << ";\n";
+    }
+    if(lim && lim->force) {
+      ss << "#define MJ_FORCE_LIMITED\n";
+      ss << "const float act_flo[" << nu << "] = " << float_array_literal(lim->force_lo) << ";\n";
+      ss << "const float act_fhi[" << nu << "] = " << float_array_literal(lim->force_hi) << ";\n";
+    }
     if(has_ten && th->has_tendon_actuator) ss << "const int act_ten[" << nu << "] = " << int_array_literal(th->act_tendon) << ";\n";
   }
 
@@ -424,7 +442,14 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
     ss
        << "      float gain = act_g0[ai] + act_g1[ai]*len + act_g2[ai]*vel;\n"
        << "      float bias = act_b0[ai] + act_b1[ai]*len + act_b2[ai]*vel;\n"
-       << "      float force = (gain * ctrl[u_off+ai] + bias) * GSC(ai);\n"
+       << "      float u = ctrl[u_off+ai];\n"
+       << "#ifdef MJ_CTRL_LIMITED\n"
+       << "      u = clamp(u, act_clo[ai], act_chi[ai]);\n"
+       << "#endif\n"
+       << "      float force = (gain * u + bias) * GSC(ai);\n"
+       << "#ifdef MJ_FORCE_LIMITED\n"
+       << "      force = clamp(force, act_flo[ai], act_fhi[ai]);\n"
+       << "#endif\n"
        << "      fa += mom * force;\n"
        << "    }\n"
        << "  }\n"
@@ -464,6 +489,8 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
     }
   }
 
+  if(fluid && fluid->on) emit_fluid(ss, *fluid, nb, body_parentid, body_rootid, body_dofs, body_mass, body_inertia);
+
   ss << "for (int di=0;di<NV;di++) {\n"
      << "  qfrc_smooth_out[uint(di)*NBATCH+bid] = scratch[SCR_IDX(S_PASS+di)] - scratch[SCR_IDX(S_BIAS+di)] + qfrc_actuator_out[uint(di)*NBATCH+bid] + qfrc_gc[di];\n"
      << "}\n";
@@ -495,6 +522,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
       header = tendon_glsl_header(*th);
     }
   }
+  header += fluid_glsl_header(fluid);
   if(rand) for(const char* n : {"mass_scale", "com_delta", "gain_scale"}) in_names.push_back(n);
   if(rand && !free_dofs.empty()) in_names.push_back("drag_k");
   return mkx::fast::compute_kernel("mjmlx_forward", in_names, out_names, src, header);

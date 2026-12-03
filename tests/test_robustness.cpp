@@ -6,7 +6,7 @@
 //  - MuJoCo C比: 数step後のqposが緩い閾値内。
 // 構成: free(拘束なし) / limit(関節limit) / contact(振り子の先端が床に当たる) / tendon(固定tendonのlimit) / floss(関節frictionloss)。
 // nvは8や32の倍数でない値(ワークグループの端数スレッド)を含める。solverの実装切替(MJMLX_SOLVER_SHARED/CG)やlavapipeのスレッド数はctestの環境変数で振る。
-// Usage: test_robustness [--nv 1,7,8,...] [--cfg free,limit,contact,tendon,floss] [--case cfg:nv,nv ...] [--steps N]
+// Usage: test_robustness [--nv 1,7,8,...] [--cfg free,limit,contact,tendon,floss] [--case cfg:nv,nv ...] [--steps N] [--iters N]
 //   --caseは構成ごとにnvを指定する(複数回可)。--cfg/--nvは直積。
 #include "test_utils.h"
 #include <random>
@@ -15,6 +15,7 @@
 
 static const int B = 8;  // 前半と後半は同一状態(決定性の確認用)
 static int g_steps = 10;
+static int g_iters = 0;  // 0 = 既定(ROBUST_ITERS環境変数があればそれ)。GPUソルバの既定はNewton 3回で頭打ち(batched.cpp)。
 
 static std::vector<int> parse_ints(const char* s) {
     std::vector<int> v;
@@ -76,7 +77,8 @@ static Run run_sim(MjmlxModel* model, int nenv, bool gpu, const std::vector<floa
     auto info = mjmlx_model_info(model);
     MjmlxBatchedConfig cfg = {};
     cfg.num_envs = nenv; cfg.use_gpu = gpu ? 1 : 0; cfg.integrator = MJMLX_INTEGRATOR_EULER;
-    if (getenv("ROBUST_ITERS")) cfg.solver_iterations = atoi(getenv("ROBUST_ITERS"));
+    if (g_iters > 0) cfg.solver_iterations = g_iters;
+    else if (getenv("ROBUST_ITERS")) cfg.solver_iterations = atoi(getenv("ROBUST_ITERS"));
     auto* sim = mjmlx_batched_create(model, &cfg);
     Run r;
     r.q.resize((size_t)nenv * info.nq); r.v.resize((size_t)nenv * info.nv);
@@ -172,6 +174,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--nv") && i + 1 < argc) nvs = parse_ints(argv[++i]);
         else if (!strcmp(argv[i], "--cfg") && i + 1 < argc) cfgs = parse_strs(argv[++i]);
         else if (!strcmp(argv[i], "--steps") && i + 1 < argc) g_steps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--iters") && i + 1 < argc) g_iters = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--case") && i + 1 < argc) {
             std::string c = argv[++i];
             size_t k = c.find(':');
