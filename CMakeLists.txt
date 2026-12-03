@@ -252,6 +252,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_hfield_contact tests/test_hfield_contact.cpp)
+    target_link_libraries(test_hfield_contact PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_hfield_contact PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_equality_gpu tests/test_equality_gpu.cpp)
     target_link_libraries(test_equality_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_equality_gpu PRIVATE
@@ -408,6 +415,10 @@ if(MJMLX_BUILD_TESTS)
     # GPU(MKX) vs CPU(MuJoCo C)のバッチ比較(旧test_metal_synthの代替)。引数は[tol_1step tol_10step tol_100step](qvelは10倍)。
     # humanoidは厳密に一致する。high_dof_tree/contact_stressはGPU-CPU間に既知の乖離があり、現状値を少し超える閾値でのリグレッション検知用(乖離を直したら締める)。
     set(_M "${CMAKE_CURRENT_SOURCE_DIR}/tests/models")
+    foreach(_shape sphere capsule box)
+        add_test(NAME hfield_contact_${_shape} COMMAND test_hfield_contact ${_M}/hfield_${_shape}.xml)
+        set_tests_properties(hfield_contact_${_shape} PROPERTIES LABELS "correctness")
+    endforeach()
     add_test(NAME gpu_vs_cpu_humanoid COMMAND test_gpu_vs_cpu ${_M}/humanoid.xml 1e-4 1e-3 1.0)
     add_test(NAME gpu_vs_cpu_high_dof COMMAND test_gpu_vs_cpu ${_M}/high_dof_tree.xml 0.5 0.5 3.0)
     add_test(NAME gpu_vs_cpu_contact_stress COMMAND test_gpu_vs_cpu ${_M}/contact_stress.xml 1e-2 5e-2 0.5)
