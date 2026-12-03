@@ -184,6 +184,7 @@ struct Model {
     mx::array actuator_forcerange = mx::array({});
     mx::array actuator_actadr = mx::array({});      // (nu,) int: first activation address (-1 = stateless)
     mx::array actuator_actnum = mx::array({});      // (nu,) int: number of activation variables
+    mx::array actuator_actearly = mx::array({});    // (nu,) byte: force uses the next activation (actearly)
     mx::array actuator_actlimited = mx::array({});  // (nu,) byte: has activation limits
     mx::array actuator_actrange = mx::array({});    // (nu, 2) float: activation limits
 
