@@ -251,7 +251,13 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
   bool has_boxbox = pair_data_host == nullptr;
   for (int p = 0; pair_data_host && p < npairs; p++)
     if (int(pair_data_host[p * 6 + 2]) == 6 && int(pair_data_host[p * 6 + 3]) == 6) has_boxbox = true;
-  if (has_boxbox) { header += boxbox_glsl(); ss << "#define MJMLX_HAS_BOXBOX\n"; }
+  // capsule-box(MuJoCo mjc_CapsuleBox相当、最大2点)。関数はbox-boxのヘルパ(bb_*)を使う。
+  bool has_capsulebox = pair_data_host == nullptr;
+  for (int p = 0; pair_data_host && p < npairs; p++)
+    if (int(pair_data_host[p * 6 + 2]) == 3 && int(pair_data_host[p * 6 + 3]) == 6) has_capsulebox = true;
+  if (has_boxbox || has_capsulebox) { header += boxbox_glsl(); }
+  if (has_boxbox) ss << "#define MJMLX_HAS_BOXBOX\n";
+  if (has_capsulebox) { header += capsulebox_glsl(); ss << "#define MJMLX_HAS_CAPSULEBOX\n"; }
 
   ss << R"GLSLBODY(
 #define MJMLX_EMIT(P, N, D) if (ncon < MAX_CON) { int ei_ = int(con_off) + ncon * STRIDE; contact_data[ei_+0]=(P).x; contact_data[ei_+1]=(P).y; contact_data[ei_+2]=(P).z; contact_data[ei_+3]=(N).x; contact_data[ei_+4]=(N).y; contact_data[ei_+5]=(N).z; contact_data[ei_+6]=(D); contact_data[ei_+7]=float(p); ncon++; }
@@ -458,6 +464,13 @@ for (int p = 0; p < NUM_PAIRS; p++) {
                     MJMLX_EMIT(cp, nn, sd);
                 }
             }
+        } else
+#endif
+#ifdef MJMLX_HAS_CAPSULEBOX
+        if (t1 == 3 && t2 == 6) {
+            vec3 cp2[2]; vec3 cn2[2]; float cd2[2];
+            int nb = mjmlx_capsulebox(pos1, R1, size1, pos2, R2, size2, pair_margin, cp2, cn2, cd2);
+            for (int bk = 0; bk < nb; bk++) MJMLX_EMIT(cp2[bk], cn2[bk], cd2[bk]);
         } else
 #endif
 #ifdef MJMLX_HAS_BOXBOX

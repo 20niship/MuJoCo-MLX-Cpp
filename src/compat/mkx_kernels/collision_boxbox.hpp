@@ -354,4 +354,199 @@ int mjmlx_boxbox(vec3 pos1, float bm1[9], vec3 size1, vec3 pos2, float bm2[9], v
 )GLSL";
 }
 
+// MuJoCo mjc_CapsuleBox(mjraw_CapsuleBox + mjraw_SphereBox)のGLSL移植。最近接点と、カプセルが箱に低い角度で寄るときの2点目を球-箱で返す(最大2点)。
+inline const char* capsulebox_glsl() {
+  return R"GLSL(
+int mjmlx_spherebox_raw(vec3 spos, float rad, float margin, vec3 pos2, float R2[9], vec3 size2, out vec3 opos, out vec3 onrm, out float odist) {
+    const float MINVAL = 1e-15;
+    vec3 center = bb_mtv(R2, spos - pos2);
+    vec3 clamped = center;
+    for (int i = 0; i < 3; i++) if (size2[i] > 0.0) clamped[i] = clamp(clamped[i], -size2[i], size2[i]);
+    vec3 deepest = center;
+    vec3 tmp = clamped - center;
+    float dist = length(tmp);
+    if (dist > 0.0) tmp /= dist;
+    if (dist - rad > margin) return 0;
+    vec3 pos;
+    if (dist <= MINVAL) {
+        float closest = (size2.x + size2.y + size2.z) * 2.0;
+        int k = 0;
+        for (int i = 0; i < 6; i++) {
+            float v = abs((((i % 2) != 0) ? 1.0 : -1.0) * size2[i / 2] - center[i / 2]);
+            if (closest > v) { closest = v; k = i; }
+        }
+        vec3 nearest = vec3(0.0);
+        nearest[k / 2] = ((k % 2) != 0) ? -1.0 : 1.0;
+        pos = center + nearest * ((rad - closest) / 2.0);
+        onrm = bb_mv(R2, nearest);
+        dist = -closest;
+    } else {
+        deepest += tmp * rad;
+        pos = clamped * 0.5 + deepest * 0.5;
+        onrm = bb_mv(R2, tmp);
+    }
+    opos = bb_mv(R2, pos) + pos2;
+    odist = dist - rad;
+    return 1;
+}
+
+int mjmlx_capsulebox(vec3 pos1, float R1[9], vec3 size1, vec3 pos2, float R2[9], vec3 size2, float margin, out vec3 opos[2], out vec3 onrm[2], out float odist[2]) {
+    const float MINVAL = 1e-15;
+    float halflength = size1.y;
+    float secondpos = -4.0;
+    vec3 pos = bb_mtv(R2, pos1 - pos2);
+    vec3 axis = bb_mtv(R2, vec3(R1[2], R1[5], R1[8]));
+    vec3 halfaxis = axis * halflength;
+    int axisdir = 0;
+    if (halfaxis[0] > 0.0) axisdir += 1;
+    if (halfaxis[1] > 0.0) axisdir += 2;
+    if (halfaxis[2] > 0.0) axisdir += 4;
+    float bestdistmax = margin + 2.0 * (size1.x + halflength + size2.x + size2.y + size2.z);
+    float bestdist = bestdistmax, bestsegmentpos = 0.0, bestboxpos = 0.0;
+    int cltype = -4, clface = 0, clcorner = 0, cledge = 0;
+
+    for (int i = -1; i <= 1; i += 2) {
+        vec3 t1 = pos + halfaxis * float(i);
+        vec3 t2 = t1;
+        int c1 = 0, c2 = -1;
+        for (int j = 0; j < 3; j++) {
+            if (t1[j] < -size2[j]) { c1++; c2 = j; t1[j] = -size2[j]; }
+            else if (t1[j] > size2[j]) { c1++; c2 = j; t1[j] = size2[j]; }
+        }
+        if (c1 > 1) continue;
+        t1 -= t2;
+        float dist = dot(t1, t1);
+        if (dist < bestdist) { bestdist = dist; bestsegmentpos = float(i); cltype = -2 + i; clface = c2; }
+    }
+
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 8; i++) {
+            if ((i & (1 << j)) == 0) {
+                vec3 t3 = vec3(((i & 1) != 0) ? size2.x : -size2.x, ((i & 2) != 0) ? size2.y : -size2.y, ((i & 4) != 0) ? size2.z : -size2.z);
+                t3[j] = 0.0;
+                vec3 dif = t3 - pos;
+                float ma = size2[j] * size2[j];
+                float mb = -size2[j] * halfaxis[j];
+                float mc = size1.y * size1.y;
+                float u = -size2[j] * dif[j];
+                float v = dot(halfaxis, dif);
+                float det = ma * mc - mb * mb;
+                if (abs(det) < MINVAL) continue;
+                float idet = 1.0 / det;
+                float x1 = (mc * u - mb * v) * idet;
+                float x2 = (ma * v - mb * u) * idet;
+                int s1 = 1, s2 = 1;
+                if (x1 > 1.0) { x1 = 1.0; s1 = 2; x2 = (v - mb) * (1.0 / mc); }
+                else if (x1 < -1.0) { x1 = -1.0; s1 = 0; x2 = (v + mb) * (1.0 / mc); }
+                if (x2 > 1.0) {
+                    x2 = 1.0; s2 = 2; x1 = (u - mb) * (1.0 / ma);
+                    if (x1 > 1.0) { x1 = 1.0; s1 = 2; } else if (x1 < -1.0) { x1 = -1.0; s1 = 0; }
+                } else if (x2 < -1.0) {
+                    x2 = -1.0; s2 = 0; x1 = (u + mb) * (1.0 / ma);
+                    if (x1 > 1.0) { x1 = 1.0; s1 = 2; } else if (x1 < -1.0) { x1 = -1.0; s1 = 0; }
+                }
+                dif = t3 - pos;
+                dif -= halfaxis * x2;
+                dif[j] += size2[j] * x1;
+                float dd = dot(dif, dif);
+                int c1 = s1 * 3 + s2;
+                if (dd < bestdist - MINVAL) {
+                    bestdist = dd; bestsegmentpos = x2; bestboxpos = x1;
+                    clcorner = i + (1 << j) * (c1 / 6);
+                    cledge = j; cltype = c1;
+                }
+            }
+        }
+    }
+
+    if (cltype == -4) return 0;
+
+    bool skip = false;
+    if (cltype >= 0 && cltype / 3 != 1) {
+        int c1 = axisdir ^ clcorner;
+        if (c1 == 0 || c1 == 7) skip = true;
+        else {
+            float mul = 1.0, de = 0.0, dp = 0.0;
+            if (c1 == 1 || c1 == 2 || c1 == 4) { mul = 1.0; de = 1.0 - bestsegmentpos; dp = 1.0 + bestsegmentpos; }
+            if (c1 == 3 || c1 == 5 || c1 == 6) { mul = -1.0; c1 = 7 - c1; dp = 1.0 - bestsegmentpos; de = 1.0 + bestsegmentpos; }
+            int ax = 0, ax1 = 0, ax2 = 0;
+            if (c1 == 1) { ax = 0; ax1 = 1; ax2 = 2; }
+            if (c1 == 2) { ax = 1; ax1 = 2; ax2 = 0; }
+            if (c1 == 4) { ax = 2; ax1 = 0; ax2 = 1; }
+            if (axis[ax] * axis[ax] > 0.5) {
+                secondpos = de;
+                float e1 = 2.0 * size2[ax] / abs(halfaxis[ax]);
+                if (e1 < secondpos) secondpos = e1;
+                secondpos *= mul;
+            } else {
+                secondpos = dp;
+                float e1 = 2.0 * size2[ax1] / abs(halfaxis[ax1]);
+                if (e1 < secondpos) secondpos = e1;
+                e1 = 2.0 * size2[ax2] / abs(halfaxis[ax2]);
+                if (e1 < secondpos) secondpos = e1;
+                secondpos *= -mul;
+            }
+        }
+    } else if (cltype >= 0 && cltype / 3 == 1) {
+        int c1 = axisdir ^ clcorner;
+        c1 &= 7 - (1 << cledge);
+        if (c1 != 1 && c1 != 2 && c1 != 4) skip = true;
+        else {
+            int ax1 = 0, ax2 = 0;
+            if (cledge == 0) { ax1 = 1; ax2 = 2; }
+            if (cledge == 1) { ax1 = 2; ax2 = 0; }
+            if (cledge == 2) { ax1 = 0; ax2 = 1; }
+            int ax = cledge;
+            if (abs(axis[ax1]) > abs(axis[ax2])) ax1 = ax2;
+            ax2 = 3 - ax - ax1;
+            float mul;
+            if ((c1 & (1 << ax2)) != 0) { mul = 1.0; secondpos = 1.0 - bestsegmentpos; }
+            else { mul = -1.0; secondpos = 1.0 + bestsegmentpos; }
+            float e1 = 2.0 * size2[ax2] / abs(halfaxis[ax2]);
+            if (e1 < secondpos) secondpos = e1;
+            float e2;
+            if (((axisdir & (1 << ax)) != 0) == ((c1 & (1 << ax2)) != 0)) e2 = 1.0 - bestboxpos;
+            else e2 = 1.0 + bestboxpos;
+            e1 = size2[ax] * e2 / abs(halfaxis[ax]);
+            if (e1 < secondpos) secondpos = e1;
+            secondpos *= mul;
+        }
+    } else if (cltype < 0) {
+        if (clface == -1) skip = true;
+        else {
+            float mul = (cltype == -3) ? 1.0 : -1.0;
+            secondpos = 2.0;
+            vec3 t1 = pos - halfaxis * mul;
+            for (int i = 0; i < 3; i++) {
+                if (i != clface) {
+                    float e1 = (size2[i] - t1[i]) / halfaxis[i] * mul;
+                    if (e1 > 0.0) if (e1 < secondpos) secondpos = e1;
+                    e1 = (-size2[i] - t1[i]) / halfaxis[i] * mul;
+                    if (e1 > 0.0) if (e1 < secondpos) secondpos = e1;
+                }
+            }
+            secondpos *= mul;
+        }
+    }
+    if (skip) secondpos = -4.0;
+    // clfaceは最初の面の探索で全成分がbox内(c2=-1)のとき-1になる
+
+    vec3 sp = bb_mv(R2, pos + halfaxis * bestsegmentpos) + pos2;
+    vec3 cp, cn; float cdd;
+    int n = mjmlx_spherebox_raw(sp, size1.x, margin, pos2, R2, size2, cp, cn, cdd);
+    if (n > 0) { opos[0] = cp; onrm[0] = cn; odist[0] = cdd; }
+    if (secondpos > -3.0) {
+        sp = bb_mv(R2, pos + halfaxis * (secondpos + bestsegmentpos)) + pos2;
+        int n2 = mjmlx_spherebox_raw(sp, size1.x, margin, pos2, R2, size2, cp, cn, cdd);
+        if (n2 > 0) {
+            // 1点目が無い場合は先頭に詰める
+            opos[n] = cp; onrm[n] = cn; odist[n] = cdd;
+            n += 1;
+        }
+    }
+    return n;
+}
+)GLSL";
+}
+
 } // namespace mjmlx::mkx_kernels
