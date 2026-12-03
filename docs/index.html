@@ -233,7 +233,7 @@ cam.render(); rgba, depth = g.read()                   # CUDA tensors</code></pr
 
   <h3>5 · C / C++ (or anything with FFI)</h3>
 <pre><code>#include &lt;mjmlx/mjb.h&gt;
-MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_MLX);   // GPU engine; MJB_BACKEND_CPU = MuJoCo C
+MjbBackend* gpu = mjb_create_backend(MJB_BACKEND_GPU);   // GPU engine; MJB_BACKEND_CPU = MuJoCo C
 MjbModel* m = mjb_load_model(gpu, "humanoid.xml");
 MjbBatchedConfig cfg = { .num_envs = 8192 };
 MjbBatchedSim* sim = mjb_batched_create(m, &amp;cfg);
