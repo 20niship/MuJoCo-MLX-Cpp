@@ -14,10 +14,10 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Gravity compensation (`body_gravcomp`) | Yes | |
 | Fluid forces (`opt.density`/`viscosity`/`wind`) | Yes | inertia-box model and per-geom ellipsoid model (`fluidshape="ellipsoid"`, `fluidcoef`, added mass), added to the passive force like `mj_fluid`. Emitted into the forward kernel at generation time only when `density` or `viscosity` is non-zero, so other models generate the same GLSL as before. `fluid_inertiabox_gpu`, `fluid_ellipsoid_gpu` (GPU vs MuJoCo C `mj_step`, and differs from the no-fluid run). Not applied with per-env mass/COM randomization (uses the nominal inertia) |
 | Euler integrator | Yes | fused with solver output (`qacc`) |
-| implicit / implicitfast | Partial | damping folded into the explicit kernel the way MuJoCo's actuator velocity derivative does; no full dense implicit solve |
-| RK4 | No | the batched path integrates with Euler instead (warns at load); RK4 exists only in the scalar path |
+| implicit / implicitfast | Partial | M - h*D を解く(D = 関節damping + JOINT/TENDON transmissionのactuator速度微分(bias_vel, gain2*ctrl) + tendon damper。tendon経由は密なD)。implicitはCoriolis微分(mjd_rne_vel)を省略しimplicitfastと同じ近似。SITE transmission/muscle/fluid/forcerange飽和時の微分は未対応 |
+| RK4 | Partial | `mj_RungeKutta` equivalent (4 stages, full forward incl. collision/solver per stage; ball/free quaternions via `mj_integratePos`), ~3-4x the step cost. Actuator activation (`na>0`) is still advanced once per step (Euler), not per stage (warns at load) |
 | Actuators: position/velocity/motor (stateless), gear, ctrl/force limits | Yes | `ctrlrange` (honours `clampctrl` disable) and `forcerange` clamps are compile-time `#define`s in the forward kernel (zero cost without limits); `test_actuator_limits`. `actrange` is handled by the activation kernel |
-| Actuator activation dynamics (FILTER/FILTEREXACT/INTEGRATOR), actrange | Yes (batched GPU) | `act` is integrated per substep by a generated kernel (per-actuator dyntype expanded at kernel build time; zero cost when `na==0`); `mjmlx_batched_get_act/set_act/num_act`, reset zeroes it; validated vs `mj_step` in `test_actuator_activation`. Not supported: `actearly`, MUSCLE/USER dyntype, `actnum>1` (a warning is printed for `actearly`/MUSCLE) |
+| Actuator activation dynamics (FILTER/FILTEREXACT/INTEGRATOR), actrange, actearly | Yes (batched GPU) | `act` is integrated per substep by a generated kernel (per-actuator dyntype expanded at kernel build time; zero cost when `na==0`); `mjmlx_batched_get_act/set_act/num_act`, reset zeroes it; validated vs `mj_step` in `test_actuator_activation`. `actearly=true` passes the next activation (`mj_nextActivation`, actrange-clamped) to the force, validated in `test_actuator_actearly`. Not supported: MUSCLE/USER dyntype, `actnum>1` (a warning is printed for MUSCLE) |
 | MUSCLE | No | warns at load |
 | Transmission: JOINT, TENDON, SITE | Yes | `gpu_vs_cpu_tendon_*` |
 
@@ -28,13 +28,15 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Pyramidal friction, condim 3 / 4 / 6 | Yes | torsion and rolling rows |
 | margin / gap, solref/solimp, impratio, refsafe | Yes | |
 | contype/conaffinity, exclude, parent-child filtering | Yes | |
-| plane vs sphere / capsule / box / cylinder / ellipsoid / mesh | Yes | generic GJK/EPA support functions |
+| plane vs capsule / box / cylinder | Yes | analytic multi-point (MuJoCo `mjc_PlaneCapsule` 等相当: capsule 最大2 / box 最大4 / cylinder 最大3+端)。`test_contact_compare` で接触数・位置・法線・dist がCと一致 |
+| plane vs sphere / ellipsoid / mesh | Yes | generic support function の1ペア1接触 (mesh は最深頂点のみ。MuJoCo C は複数点) |
 | sphere/capsule vs box | Yes | analytic closest point |
-| convex pairs (box, cylinder, ellipsoid, mesh) | Yes | GJK/EPA |
+| sphere-sphere, sphere-capsule, capsule-capsule | Yes | analytic (MuJoCo `mjc_SphereSphere` 等相当)。`test_contact_compare` で接触数・法線(geom1→geom2)・dist を MuJoCo C と比較。平行カプセルは重なり区間の両端の最大2点 (MuJoCo C は部分重なりで端点を斜めに結ぶ癖があり位置が異なる) |
+| convex pairs (box, cylinder, ellipsoid, mesh) | Partial | GJK/EPA の1ペア1接触 (MuJoCo C の `mjc_BoxBox` 等は複数点)。分離側(margin内)の法線は geom1→geom2 |
 | SDF-SDF, SDF-mesh | Yes | `test_sdf_gear`, `test_sdf_mesh`; SDF vs non-SDF is ignored |
-| Heightfield contacts | No | ignored by the batched collision kernel (warns at load); cameras do render hfields |
+| Heightfield contacts | Partial | hfield vs sphere / capsule / box (`test_hfield_contact`, per-triangle-prism GJK, up to 50 contacts per pair like MuJoCo). hfield vs ellipsoid / cylinder / mesh gives no contacts (warns at load); cameras render hfields |
 | Contacts per env | Partial | solver rows are capped (72 for `nv <= 32`, else 256); surplus contacts are dropped |
-| External contact force `cfrc_ext` | Partial | normal force aggregated per body, torque 0 |
+| External contact force `cfrc_ext` | Yes (opt-in) | by default only the normal force is aggregated per body (torque 0, cheapest). With `MjmlxBatchedConfig.cfrc_wrench=1` the solver writes each contact's world-frame force (normal + friction) and torque (torsion/rolling friction), aggregated like `mj_rnePostConstraint` as `[torque(3), force(3)]` about `subtree_com[rootid]` (body1 negative, body2 positive; equality-constraint forces are not included). Generated GLSL is unchanged when the flag is off. `cfrc_ext_wrench_gpu` (GPU vs MuJoCo C, relative error about 1e-3 on sliding/rolling/spinning spheres, ramp, stacked bodies). Torsion/rolling torque needs the shared-memory solver (`nv <= 32`); the comparison test uses sphere contacts: in testing, box/capsule/cylinder-vs-plane showed fewer contacts than MuJoCo C (the existing GJK path), so their per-body totals differ regardless of this flag |
 
 ## Constraints
 
@@ -65,8 +67,8 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 
 | Feature | Status |
 |---|---|
-| Camera rendering (RGB + depth), compared against MuJoCo's renderer | Yes (`camera_vs_mujoco`; shadows/translucency/moving lights unsupported) |
-| Differentiable physics (`grad(step)`) | No (`mjmlx_grad_step` is a stub) |
+| Camera rendering (RGB + depth), compared against MuJoCo's renderer | Yes (`camera_vs_mujoco`; directional-light shadows (`castshadow`, shadow map + 3x3 PCF) supported, `camera_shadow_vs_mujoco`; spot/point shadows, translucency and moving lights unsupported) |
+| Differentiable physics (`grad(step)`) | No (`mjmlx_batched_grad_step` is a stub) |
 | Inverse dynamics, `mj_forward`-style single-env API | No (removed) |
 | Per-env models | Partial | `domain_rand=True` + `set_env_params`: per-env body mass/inertia scale, COM offset, friction scale, actuator output scale; validated against MuJoCo C with the same `mjModel` edits (`test_env_rand`). Not randomised: damping/armature/stiffness, geom size, solref/solimp, gravity; `invweight0` is not recomputed |
 
@@ -75,8 +77,9 @@ IMU (gyro/accelerometer/velocimeter/magnetometer), frame pos/quat/vel/acc, joint
 - Go2, one control step from the same contact state, joint angles: mean 3.6e-5 rad, p95 8e-7 rad. With `max_condim=3` applied to both sides: mean 1.4e-5 rad, p95 5e-7 rad (`scripts/examples/go2/compare_cpu_gpu_go2.py`).
 - Long trajectories with contact diverge chaotically; tests bound them per model rather than expecting bitwise agreement. Arms (piper, openarm) match over the whole video; go2/g1 diverge after landing.
 - Camera vs MuJoCo's renderer (third person, 16 envs, 128 px): robot silhouette IoU 0.965, depth error 14.9 mm mean / 37.9 mm p95 at the default LOD.
+- Known issue (`ctest -L known_issue`): pendulum chain pressed into a plane (`test_robustness --cfg contact`, 10 steps, 8 envs) deviates from MuJoCo C when the Newton solver runs only its default 3 iterations (the cap in `batched.cpp`; the XML says 50). Max qpos error (merged with the plane multi-contact change): nv=7 7.8e-3, nv=16 8.3e-3, nv=32 7.7e-2, nv=33 6.7e-2 rad (limit 5e-3); with `MJMLX_SOLVER_SHARED=0` also nv=8/17 (6.2e-3 / 1.1e-2). Not divergence or nondeterminism: all finite, `dup=0`, B=1 == batched. Passes with `--iters 8` (`robust_full_contact_iters8`; all 4e-4..1.7e-3), so it is solver convergence, not a kernel bug. Repro: `ROBUST_VERBOSE=1 test_robustness --cfg contact --nv 7,16,32,33` vs `... --iters 8`. The older limit / frictionloss / tendon (nv up to 33) known issues no longer reproduce and moved to `robust_full_*`.
 - `ctest -L correctness` (sensors, SDF, tendons, humanoid/high-DOF/contact stress), `-L robust` / `robust_full` (nv x constraint sweep), `-L models` (real robots, local only), `-L known_issue` (tracked failures).
 
 ## Silent-failure checks
 
-`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4`, `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
+`validate_model()` prints `[mjmlx WARNING]` for loaded features that the batched path does not honour (MUSCLE actuators, SITE transmission without sites, SDF geoms against non-SDF, `integrator=RK4` with activation states (`na>0`), `cone=elliptic` (the GPU solver builds normal rows only, so friction is dropped), hfield geoms that can collide with ellipsoid/cylinder/mesh). Treat any such warning as "results are not MuJoCo-equivalent for this feature".
