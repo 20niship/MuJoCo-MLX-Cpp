@@ -131,7 +131,7 @@ inline int solver_h_floats(int nv) { return std::max(nv * nv, 3 * nv); }
 // elliptic=true(楕円錐)は錐のHessian(3*max_efc)と錐パラメータ(3*max_efc)の領域を末尾に足す。
 inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false) { return solver_h_floats(nv) + max_efc * nv + 7 * max_efc + 5 * nv + 3 * nv * nv + (elliptic ? 6 * max_efc : 0); }
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool elliptic = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, bool rand = false, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false) {
   using namespace detail_solver;
   const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : 1e-6f;
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : 1e-10f;  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効
@@ -1088,6 +1088,43 @@ if (tid == 0u) {
   {
     static const int sabl = getenv("MJMLX_SABL") ? atoi(getenv("MJMLX_SABL")) : 0;  // 計測用: 1=拘束構築直後、2=初期勾配直後でqfrc_constraint=0を書いて終了
     std::string body = ss.str();
+    // cfrc_wrench: 接触ごとの法線力ではなく、ワールド座標の接触力(法線+摩擦)とトルク(ねじり/転がり)[F(3),T(3)]を書く。cfrc_ext(MuJoCo mj_rnePostConstraint)用で、無効なら従来のGLSLのまま。
+    if(cfrc_wrench) {
+      auto sub = [&](const std::string& from, const std::string& to) {
+        size_t q = body.find(from);
+        if(q == std::string::npos) throw std::logic_error("mjmlx: cfrc_wrench置換元が見つからない");
+        body.replace(q, from.size(), to);
+      };
+      sub("if (tid == 0u) for (int ci = 0; ci < MAX_CON; ci++) contact_fn_out[bid * uint(MAX_CON) + uint(ci)] = 0.0f;",
+          "if (tid == 0u) for (int ci = 0; ci < int(contact_count_in[bid]) && ci < MAX_CON; ci++) for (int k = 0; k < 6; k++) contact_fn_out[(bid * uint(MAX_CON) + uint(ci)) * 6u + uint(k)] = 0.0f;");
+      sub(R"GLSL(        float fn = 0.0f;
+        if (ci < tg_ncp) for (int r2 = tg_crow0[ci]; r2 < tg_crow0[ci+1]; r2++) fn += efc_force(r2);
+        contact_fn_out[bid * uint(MAX_CON) + uint(ci)] = fn;)GLSL",
+          R"GLSL(        vec3 wf = vec3(0.0), wt = vec3(0.0);
+        if (ci < tg_ncp) {
+            int r0 = tg_crow0[ci], nr = tg_crow0[ci+1] - r0;
+            int cio = int(con_off) + ci * CON_STRIDE;
+            vec3 nn = vec3(contact_data_in[cio+3], contact_data_in[cio+4], contact_data_in[cio+5]);
+            int pp = int(contact_data_in[cio+7]) * 18;
+            vec3 tt1;
+            if (abs(nn.z) < 0.999f) tt1 = msl_cross(nn, vec3(0,0,1));
+            else tt1 = msl_cross(nn, vec3(0,1,0));
+            tt1 = msl_norm(tt1);
+            vec3 tt2 = msl_cross(nn, tt1);
+            float fn = 0.0f;
+            for (int r2 = r0; r2 < r0 + nr; r2++) fn += efc_force(r2);
+            wf = nn * fn;
+            // ピラミッド錐: 方向tkの2行(+,-)の力差*mu。tk=0,1は接線並進、2はねじり(法線まわり)、3,4は転がり(接線1,2まわり)(mju_decodePyramid)。
+            for (int tk = 0; 2*tk + 1 < nr; tk++) {
+                float ft = (efc_force(r0 + 2*tk) - efc_force(r0 + 2*tk + 1)) * pair_props[pp+4+tk] * FSC;
+                vec3 dir = (tk == 0 || tk == 3) ? tt1 : ((tk == 1 || tk == 4) ? tt2 : nn);
+                if (tk < 2) wf += dir * ft; else wt += dir * ft;
+            }
+        }
+        uint wo = (bid * uint(MAX_CON) + uint(ci)) * 6u;
+        contact_fn_out[wo] = wf.x; contact_fn_out[wo+1u] = wf.y; contact_fn_out[wo+2u] = wf.z;
+        contact_fn_out[wo+3u] = wt.x; contact_fn_out[wo+4u] = wt.y; contact_fn_out[wo+5u] = wt.z;)GLSL");
+    }
     // tendonの拘束行があるモデルは早期打ち切り(break)を出さない。早期打ち切りがワークグループの一部のスレッドだけ抜けるとlavapipeで発散する(原因未特定、全反復を回せば厳密解と一致する)。tendonが無いモデルのGLSLは従来どおり。
     {
       const std::string tgb = "TG_BREAK";
@@ -1194,6 +1231,41 @@ for (int ci = 0; ci < ncon; ci++) {
 }
 )GLSL";
   return mkx::fast::compute_kernel("mjmlx_cfrc_ext", {"contact_data_in", "contact_count_in", "contact_fn_in", "pair_props"}, {"cfrc_out"}, ss.str(), "");
+}
+
+// cfrc_wrench版: solverが書いたワールド座標の接触力F・トルクT(接触点まわり)を、MuJoCo mj_rnePostConstraintと同じく各bodyの subtree_com[rootid] まわりの[torque(3),force(3)]に集約する(body1は負、body2は正、world(body 0)は除く)。
+inline mkx::fast::Kernel<> make_cfrc_ext_wrench_kernel(int nb, int contact_stride, int max_contacts_per_env) {
+  std::ostringstream ss;
+  ss << "uint bid = gl_GlobalInvocationID.x;\n"
+     << "const int NB = " << nb << ";\n"
+     << "const int CON_STRIDE = " << contact_stride << ";\n"
+     << "const int MAX_CON = " << max_contacts_per_env << ";\n"
+     << R"GLSL(
+uint out_off = bid * uint(NB) * 6u;
+for (int i = 0; i < NB * 6; i++) cfrc_out[out_off + uint(i)] = 0.0f;
+int ncon = int(contact_count_in[bid]);
+for (int ci = 0; ci < ncon; ci++) {
+    uint ci_off = bid * uint(MAX_CON) * uint(CON_STRIDE) + uint(ci * CON_STRIDE);
+    vec3 pos = vec3(contact_data_in[ci_off+0], contact_data_in[ci_off+1], contact_data_in[ci_off+2]);
+    int pp = int(contact_data_in[ci_off+7]) * 18;
+    uint wo = (bid * uint(MAX_CON) + uint(ci)) * 6u;
+    vec3 f = vec3(contact_wrench_in[wo], contact_wrench_in[wo+1u], contact_wrench_in[wo+2u]);
+    vec3 t = vec3(contact_wrench_in[wo+3u], contact_wrench_in[wo+4u], contact_wrench_in[wo+5u]);
+    for (int side = 0; side < 2; side++) {
+        int b = int(pair_props[pp + side]);
+        if (b == 0) continue;
+        int rid = int(body_rootid_buf[b]);
+        vec3 com = vec3(subtree_com_in[bid * uint(NB) * 3u + uint(rid * 3)], subtree_com_in[bid * uint(NB) * 3u + uint(rid * 3 + 1)], subtree_com_in[bid * uint(NB) * 3u + uint(rid * 3 + 2)]);
+        vec3 tq = t + cross(pos - com, f);
+        float sg = (side == 0) ? -1.0f : 1.0f;
+        for (int k = 0; k < 3; k++) {
+            cfrc_out[out_off + uint(b * 6 + k)] += sg * tq[k];
+            cfrc_out[out_off + uint(b * 6 + 3 + k)] += sg * f[k];
+        }
+    }
+}
+)GLSL";
+  return mkx::fast::compute_kernel("mjmlx_cfrc_ext_wrench", {"contact_data_in", "contact_count_in", "contact_wrench_in", "pair_props", "subtree_com_in", "body_rootid_buf"}, {"cfrc_out"}, ss.str(), "");
 }
 
 } // namespace mjmlx::mkx_kernels

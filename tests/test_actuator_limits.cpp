@@ -73,6 +73,7 @@ const char* WARN_XML = R"(
   <worldbody>
     <geom type="hfield" hfield="h"/>
     <geom type="sphere" size="0.1" condim="4"/>
+    <body pos="0 0 1"><freejoint/><geom type="ellipsoid" size="0.1 0.1 0.05"/></body>
   </worldbody>
 </mujoco>)";
 

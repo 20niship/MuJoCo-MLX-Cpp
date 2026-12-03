@@ -5,7 +5,7 @@ Design notes for MuJoCo-MLX-Cpp: how the batched GPU simulation is structured an
 ## Scope
 
 - **GPU backend: Vulkan only.** Tensors and kernels run on [`extern/mlx_vulkan`](https://github.com/20niship/mlx_vulkan) (MKX, an MLX-style API on Vulkan compute; GLSL kernels via `mkx::fast`). The earlier Metal/MLX backend was removed (#30).
-- **Batched only.** The single-env pipeline (`mjmlx_step`, `mjmlx_forward`, scalar RK4/implicit, ...) was removed; those entry points throw ("Single-env MLX pipeline removed"). Everything runs through `mjmlx_batched_*` / `mjb_batched_*`. A batch of 1 is valid.
+- **Batched only.** The single-env pipeline (`mjmlx_step`, `mjmlx_forward`, scalar RK4/implicit, ...) was removed, and the `mjmlx_step/forward/step1/step2/kinematics/rne_post_constraint/grad_step` declarations are gone from `mjmlx.h`. `mjb_step` etc. on an MLX-backend `MjbData` only print an error to stderr. Everything runs through `mjmlx_batched_*` / `mjb_batched_*`. A batch of 1 is valid.
 - **float32 on the GPU**, compared against MuJoCo C (float64) in tests.
 - `src/smooth.cpp`, `solver.cpp`, `constraint.cpp`, `collision.cpp`, `passive.cpp`, `scan.cpp` are leftovers of the removed single-env pipeline and are **not built** (see `MJMLX_SOURCES` in `CMakeLists.txt`).
 
@@ -13,7 +13,7 @@ Design notes for MuJoCo-MLX-Cpp: how the batched GPU simulation is structured an
 
 ```
 libmjb  (src/mjb.cpp)      unified C API: MJB_BACKEND_CPU -> MuJoCo C with a thread pool over mjData*
-   |                                      MJB_BACKEND_MLX -> libmjmlx (the GPU engine; name is historical)
+   |                                      MJB_BACKEND_GPU -> libmjmlx (the GPU engine; the library name is historical; MJB_BACKEND_MLX is a deprecated alias)
 libmjmlx
    io.cpp                  MJCF (via MuJoCo C mjModel) -> internal Model + ModelCache, load-time options
    batched.cpp             builds the step: kernels, buffers, per-step dispatch order, packed read-back
@@ -49,7 +49,7 @@ qpos', qvel'  (+ pack kernel: gathers what the env reads into one buffer, one tr
 - **Kinematics / forward**: one thread per env; scratch outputs are SoA (`array[k * NBATCH + env]`) so neighbouring threads touch neighbouring addresses. This alone was a 6-10x win. Thread-group widths are tuned per kernel (`MJMLX_TG_KIN/FWD/COLL`).
 - **Collision**: the geom-pair table (after `contype/conaffinity/exclude/parent-child` filtering) is baked into the shader source. Pair types: analytic plane contacts, analytic sphere/capsule-box, generic GJK/EPA over a per-type support function (sphere, capsule, ellipsoid, cylinder, box, mesh), SDF-SDF/SDF-mesh via a voxel grid and gradient descent. Heightfield contacts are not implemented in the batched kernel.
 - **Solver** (`solver.hpp`, ~60-75% of GPU time): one workgroup per env (18 threads for small models). Contact rows are built in parallel (thread = contact) into pyramidal friction rows (condim 3/4/6), or for `cone="elliptic"` (condim 1/3 only; otherwise pyramidal fallback) into 3 rows per contact (normal + 2 tangents) with a per-contact cone cost / force / 3x3 Hessian (`cone_fh`, generated only for elliptic models via `make_solver_kernel(..., elliptic)` so pyramidal models keep the same GLSL; the Hessian blocks are added to the Cholesky / CG product and the line search adds the cone cost and derivative); then Newton with an exact line search. The Newton direction is a Cholesky solve in shared memory (`MJMLX_SOLVER_CG=1` restores the old CG). Rows: equalities are not supported; DOF friction loss, joint limits, tendon limits/friction loss, contacts. Early exits: gradient tolerance (`MJMLX_GTOL`), Newton decrease (`MJMLX_NTOL`), line-search derivative tolerance (`MJMLX_LSTOL`).
-- **Euler**: integrates directly from the solver's `qacc` (`MJMLX_EULER_EXACT=1` re-solves the mass matrix as before). Implicit/implicitfast damping is folded into the same mechanism as joint damping; there is no RK4.
+- **Euler**: integrates directly from the solver's `qacc` (`MJMLX_EULER_EXACT=1` re-solves the mass matrix as before). Implicit/implicitfast damping is folded into the same mechanism as joint damping; **RK4** (`integrator="RK4"`, `make_rk4_step` in `batched.cpp`) runs the kin->forward->collision->solver kernel sequence four times on intermediate states (each stage returns `qacc`), then advances `qpos`/`qvel` with the `A`/`B` weights in one `rk4_advance` kernel (quaternions via `mj_integratePos`); it is chosen when the step function is built, so other integrators are unchanged. Activation (`na>0`) is still advanced once per step.
 - **Camera**: separate Vulkan graphics pipeline, built only on `create_camera`.
 
 ### Shared memory and its limits
@@ -81,6 +81,7 @@ Subtle pitfall: per-thread early-exit decisions must be uniform across the workg
 - Physics and rendering share one `VkQueue` and both are GPU-bound, so an async pipeline would only hide the render share (2 of 11 ms for front 64 px) at the cost of observation lag; not implemented. Re-running kinematics before rendering costs 0.2-0.3 ms at 4096 envs, so reusing physics outputs was also dropped.
 - The camera Vulkan device is injected into mkx at model load (`MJMLX_CAMERA_DEVICE=0` disables). `MJMLX_BUILD_CAMERA=OFF` swaps in `camera_stub.cpp`.
 - Spatial tendons are drawn as cylinders from per-(env, tendon) paths computed on the GPU.
+- Shadows: only for active directional lights with `castshadow` (spot/point lights are lit but cast no shadow). Only such models build the extra pieces (`SHADOWS` define, shadow pipeline, atlas): a depth-only pass renders every real geom (LOD0, tendons excluded) per (env, shadow light) tile of an atlas, in an orthographic frame covering `stat.center` +/- `stat.extent * shadowclip`; the atlas is copied to a storage buffer and the main fragment shader does 3x3 PCF with a world-space bias and a normal offset, only on diffuse/specular. The tile edge is `shadowsize` capped at 1024 and shrunk to fit a ~512 MB budget / device limits (shadows are disabled with a message if even 128 px does not fit). The light direction is the one at qpos0. `MJMLX_CAM_SHADOWS=0` turns shadows off. Fixed cost is about 2 ms (16 envs) to 7 ms (256 envs) per render, models without shadow lights pay nothing.
 
 ## Sensors
 
@@ -96,7 +97,7 @@ The GPU engine is checked against MuJoCo C by running both on the same model and
 
 ## Known issues and future work
 
-- Not in the batched path: equality constraints, actuator activation dynamics (FILTER/INTEGRATOR/MUSCLE), RK4, heightfield contacts, inverse dynamics, islands/noslip/sleep, differentiable physics (`mjmlx_grad_step` is a stub).
+- Not in the batched path: equality constraints, actuator activation dynamics (FILTER/INTEGRATOR/MUSCLE), heightfield contacts, inverse dynamics, islands/noslip/sleep, differentiable physics (`mjmlx_batched_grad_step` is a stub).
 - Constraint rows capped at 72/env on the shared-memory solver path.
 - `robust_known_issue_*` tests track configurations that still disagree with MuJoCo C.
 - Performance headroom (see [README](README.md#detailed-performance-log)): solver shared-memory instruction count (32 threads/env instead of 18, sparse unit rows for friction loss/limits), host graph build, third-person camera vertex stage (meshlet culling, back-face culling, Hi-Z).

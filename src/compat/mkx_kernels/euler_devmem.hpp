@@ -9,6 +9,8 @@
 
 #include <mkx/ops/fast_kernel.hpp>
 
+#include "euler.hpp"  // ImplicitDense / emit_implicit_dense
+
 // make_euler_devmem_source(nv>80版)の逐語GLSL移植。euler.hppとロジックは同一、質量行列/コレスキー結果だけthread-local配列でなく`L_scratch`(SSBO)にin-place書き込みする点のみ違う(rhs/y/qaccはO(n)なのでthread-localのまま)。
 
 namespace mjmlx::mkx_kernels {
@@ -22,7 +24,7 @@ inline std::string euler_devmem_fmt_float(float x) {
   return s;
 }
 
-inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals) {
+inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals, const ImplicitDense* dd = nullptr) {
   int n              = nv;
   std::string dt_str = euler_devmem_fmt_float(dt);
   std::ostringstream ss;
@@ -41,6 +43,7 @@ inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, co
       ss << "L_scratch[moff + " << i * n + i << "] += " << dt_str << "f * " << euler_devmem_fmt_float(dof_damping_vals[static_cast<size_t>(i)]) << "f;\n";
     }
   }
+  if(dd && !dd->empty()) emit_implicit_dense(ss, *dd, n, dt, [&](const std::string& i, const std::string& j) { return "L_scratch[moff + (" + i + ")*" + std::to_string(n) + "u+(" + j + ")]"; });
   for(int i = 0; i < n; i++) ss << "L_scratch[moff + " << i * n + i << "] += 1e-6f;\n";
 
   ss << "float rhs[" << n << "];\n"
@@ -154,7 +157,10 @@ inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, co
      << "for (uint i = 0u; i < n; i++) qvel_out[voff+i] = new_qvel[i];\n"
      << "for (uint i = 0u; i < n; i++) qacc_out[voff+i] = qacc[i];\n";
 
-  return mkx::fast::compute_kernel("mjmlx_euler_devmem", {"qM", "qfrc_smooth", "qfrc_constraint", "qvel_in", "qpos_in"}, {"qpos_out", "qvel_out", "qacc_out", "L_scratch"}, ss.str(), "");
+  std::vector<std::string> in_names = {"qM", "qfrc_smooth", "qfrc_constraint", "qvel_in", "qpos_in"};
+  if(dd && dd->uses_ten()) in_names.push_back("ten_in");
+  if(dd && dd->uses_ctrl()) in_names.push_back("ctrl_in");
+  return mkx::fast::compute_kernel("mjmlx_euler_devmem", in_names, {"qpos_out", "qvel_out", "qacc_out", "L_scratch"}, ss.str(), "");
 }
 
 } // namespace mjmlx::mkx_kernels
