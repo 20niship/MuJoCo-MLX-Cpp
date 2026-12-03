@@ -667,13 +667,6 @@ mx::array xfrc_accumulate(const Model& m, const Data& d);
 std::pair<mx::array, mx::array> jac(const Model& m, const Data& d,
                                      const mx::array& point, int body_id);
 
-// forward.cpp
-Data forward(const Model& m, Data d);
-Data step(const Model& m, Data d);
-Data step1(const Model& m, Data d);
-Data step2(const Model& m, Data d);
-Data rne_post_constraint(const Model& m, Data d);
-
 // batched.cpp
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
