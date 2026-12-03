@@ -252,6 +252,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_implicit_gpu tests/test_implicit_gpu.cpp)
+    target_link_libraries(test_implicit_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_implicit_gpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_equality_gpu tests/test_equality_gpu.cpp)
     target_link_libraries(test_equality_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_equality_gpu PRIVATE
@@ -434,6 +441,12 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME equality_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400)
     set_tests_properties(equality_connect_gpu equality_weld_gpu equality_inactive_gpu PROPERTIES LABELS "correctness")
+    # implicitfastの陰的D(M - h*D): 関節PD / tendon駆動actuator(固定+空間) / tendon damper / gain2(ctrl依存)のGPUバッチ vs MuJoCo C(mj_step)。Euler CPUとも違うこと。
+    add_test(NAME implicit_joint_pd COMMAND test_implicit_gpu ${_M}/implicit_joint_pd.xml)
+    add_test(NAME implicit_tendon_actuator COMMAND test_implicit_gpu ${_M}/implicit_tendon_actuator.xml)
+    add_test(NAME implicit_tendon_damper COMMAND test_implicit_gpu ${_M}/implicit_tendon_damper.xml)
+    add_test(NAME implicit_gain2 COMMAND test_implicit_gpu ${_M}/implicit_gain2.xml)
+    set_tests_properties(implicit_joint_pd implicit_tendon_actuator implicit_tendon_damper implicit_gain2 PROPERTIES LABELS "correctness")
     add_test(NAME gpu_vs_cpu_tendon_arm26 COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml --seconds 2 --ctrl sin --tol-joint 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_arm26_step COMMAND test_gpu_vs_cpu ${_M}/tendon_arm26.xml 1e-4 1e-4 1e-3)
     add_test(NAME gpu_vs_cpu_tendon_sphere COMMAND test_gpu_vs_cpu ${_M}/tendon_sphere.xml 1e-4 1e-4 1e-2)

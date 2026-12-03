@@ -13,7 +13,7 @@ Legend: **Yes** supported and tested against MuJoCo C. **Partial** see note. **N
 | Joint damping, stiffness, armature | Yes | |
 | Gravity compensation (`body_gravcomp`) | Yes | |
 | Euler integrator | Yes | fused with solver output (`qacc`) |
-| implicit / implicitfast | Partial | damping folded into the explicit kernel the way MuJoCo's actuator velocity derivative does; no full dense implicit solve |
+| implicit / implicitfast | Partial | M - h*D を解く(D = 関節damping + JOINT/TENDON transmissionのactuator速度微分(bias_vel, gain2*ctrl) + tendon damper。tendon経由は密なD)。implicitはCoriolis微分(mjd_rne_vel)を省略しimplicitfastと同じ近似。SITE transmission/muscle/fluid/forcerange飽和時の微分は未対応 |
 | RK4 | No | the batched path integrates with Euler instead (warns at load); RK4 exists only in the scalar path |
 | Actuators: position/velocity/motor (stateless), gear, ctrl/force limits | Yes | `ctrlrange` (honours `clampctrl` disable) and `forcerange` clamps are compile-time `#define`s in the forward kernel (zero cost without limits); `test_actuator_limits`. `actrange` is handled by the activation kernel |
 | Actuator activation dynamics (FILTER/FILTEREXACT/INTEGRATOR), actrange | Yes (batched GPU) | `act` is integrated per substep by a generated kernel (per-actuator dyntype expanded at kernel build time; zero cost when `na==0`); `mjmlx_batched_get_act/set_act/num_act`, reset zeroes it; validated vs `mj_step` in `test_actuator_activation`. Not supported: `actearly`, MUSCLE/USER dyntype, `actnum>1` (a warning is printed for `actearly`/MUSCLE) |
