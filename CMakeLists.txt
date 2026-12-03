@@ -280,6 +280,14 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    # GPU Newton反復数と精度/速度の計測ツール(ctest対象外)。tests/bench_solver_iters.cpp
+    add_executable(bench_solver_iters tests/bench_solver_iters.cpp)
+    target_link_libraries(bench_solver_iters PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(bench_solver_iters PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_sdf_mesh tests/test_sdf_mesh.cpp)
     target_link_libraries(test_sdf_mesh PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_sdf_mesh PRIVATE
