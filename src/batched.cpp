@@ -677,6 +677,8 @@ struct BatchedStepContext {
     std::optional<KernelFn> collision_kernel;
     bool uses_gpu_collision = false;
     mx::array coll_pair_data = mx::zeros({1});
+    mx::array coll_hf_data = mx::zeros({1});  // hfield標高(hfieldがあるモデルだけ衝突カーネルに渡す)
+    bool coll_has_hfield = false;
     mx::array coll_mesh_verts = mx::zeros({1});
     mx::array coll_sdf_info = mx::zeros({1});
     mx::array coll_sdf_grid = mx::zeros({1});
@@ -867,10 +869,30 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         mx::eval(ctx->coll_mesh_verts, ctx->coll_mesh_vertadr,
                  ctx->coll_mesh_vertnum, ctx->coll_geom_dataid, ctx->coll_geom_size);
 
+        // hfieldを含むペアのうち sphere/capsule/box のものだけ専用経路で処理する(他は接触なし。validate_modelが警告)。hfieldが無ければnullptrのまま。
+        mkx_kernels::HfieldHost hf_host;
+        for (const auto& cp : m.cache.collision_pairs) if (cp.type1 == 1 || cp.type2 == 1) ctx->coll_has_hfield = true;
+        if (ctx->coll_has_hfield) {
+            mx::eval(m.hfield_nrow, m.hfield_ncol, m.hfield_adr, m.hfield_size, m.hfield_data, m.geom_dataid);
+            const int* hn = m.hfield_nrow.data<int>(); const int* hc = m.hfield_ncol.data<int>(); const int* ha = m.hfield_adr.data<int>();
+            const float* hs = m.hfield_size.data<float>();
+            hf_host.nrow.assign(hn, hn + m.nhfield); hf_host.ncol.assign(hc, hc + m.nhfield); hf_host.adr.assign(ha, ha + m.nhfield);
+            hf_host.size.assign(hs, hs + 4 * m.nhfield);
+            const int* gdi = m.geom_dataid.data<int>();
+            for (int p = 0; p < (int)m.cache.collision_pairs.size(); p++) {
+                const auto& cp = m.cache.collision_pairs[p];
+                if (cp.type1 == 1 && (cp.type2 == 2 || cp.type2 == 3 || cp.type2 == 6))
+                    hf_host.pairs.push_back({cp.g1, cp.g2, cp.type2, p, gdi[cp.g1], cp.margin});
+            }
+            ctx->coll_hf_data = mx::astype(mx::flatten(m.hfield_data), mx::float32);
+            mx::eval(ctx->coll_hf_data);
+        }
+
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] collision: ngeom=%d pairs=%d\n", m.ngeom, (int)m.cache.collision_pairs.size());
         ctx->collision_kernel = mkx_kernels::make_collision_kernel(
             m.ngeom, (int)m.cache.collision_pairs.size(), MAX_CONTACTS_PER_ENV,
-            m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>());
+            m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>(),
+            ctx->coll_has_hfield ? &hf_host : nullptr);
         ctx->uses_gpu_collision = true;
     }
 
@@ -1167,12 +1189,14 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                     int con_buf_sz = B * MAX_CONTACTS_PER_ENV * CONTACT_STRIDE;
                     std::vector<mx::array> coll;
                     {
-                        auto coll_raw = (*ctx->collision_kernel)(
-                            mx::fast::kernel_inputs({geom_xpos_flat, geom_xmat_flat,
+                        std::vector<mx::array> coll_in = {geom_xpos_flat, geom_xmat_flat,
                              ctx->coll_mesh_verts, ctx->coll_pair_data,
                              ctx->coll_mesh_vertadr, ctx->coll_mesh_vertnum,
                              ctx->coll_geom_dataid, ctx->coll_geom_size,
-                             ctx->coll_sdf_info, ctx->coll_sdf_grid}),
+                             ctx->coll_sdf_info, ctx->coll_sdf_grid};
+                        if (ctx->coll_has_hfield) coll_in.push_back(ctx->coll_hf_data);
+                        auto coll_raw = (*ctx->collision_kernel)(
+                            mx::fast::kernel_inputs(coll_in),
                             mx::fast::kernel_shapes({{con_buf_sz}, {B}}),
                             std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
                         );
