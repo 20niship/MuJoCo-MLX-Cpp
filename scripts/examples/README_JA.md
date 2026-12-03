@@ -43,9 +43,11 @@ tensorboard --logdir runs/
 
 主なオプション: `--reward-preset {relaxed,isaac_flat}`、`--device cuda`、`--no-self-collision --max-condim 3`(高速モード)、`--use-sensors`(batchedのIMU/接触センサ経由の観測)、`--cpu`(GPUエンジンの代わりにMuJoCo C)。`MJMLX_GO2_INTEGRATOR=implicitfast`でPDアクチュエータを陰的に積分する。
 
+地形カリキュラム(`MjmlxGo2Env(terrain_curriculum=True, num_levels=4)` / `train_go2_ppo.py --terrain-curriculum`、既定オフ): Isaac Labの`TerrainImporter` + `terrain_levels_vel`相当。MuJoCoモデルは全envで共有なので、`StairsCurriculumTerrain`が段差の高さの違う上り階段の通路を`num_levels`本y方向に並べ(通路k: 段差 U(0.02 + 0.035k, +0.02)m、6段、段の奥行きは全通路共通)、各envは自分のレベルの通路の入口の平坦部にスポーンする(初期レベルは`0..num_levels//2`の一様乱数)。エピソード終了時にIsaacと同じ基準でレベルを更新する: スポーンからの移動距離が通路長の半分を超えたら+1、`||cmd_xy|| x 20秒 x 0.5`に満たなければ(上がった場合を除き)-1、最大を超えたらランダムなレベルに振り直し、最小は0。平均レベルは`Curriculum/terrain_level`にログされる。箱geomの総数は小さく保つこと: 64 envsで1ステップあたり既定の階段(22箱)で8ms、4通路(32箱)で9ms、40箱で64ms、60箱で240msと急に遅くなるので、`num_levels`は4を超えると遅い。バッチエンジンは高さ場(hfield)の接触に未対応(貫通する)なので通路は箱で作る。スモークテストのみ(256 envs x 40 iterationで有限、レベルが更新される)で、長時間学習は未実施。
+
 アクチュエータモデル(`scripts/mjmlx_actuators.py`、numpy/torch対応): Isaac Labの`ActuatorBase`系に相当する`IdealPDActuator`、`DCMotor`(速度-トルクの直線飽和: スタールトルクと無負荷速度)、`DelayedPDActuator`(指令遅延のランダム化)、`ActuatorNetMLP`(位置誤差・速度の履歴から学習済みMLPでトルクを推定)。`MjmlxGo2Env(actuator_model="ideal"|"dc"|"net", actuator_net=...)`、学習は`train_go2_ppo.py --actuator-model {ideal,dc,net} [--actuator-net net.pt]`。既定の`ideal`はXMLのpositionアクチュエータのまま(従来と同一結果)。`dc`/`net`はXMLのアクチュエータをトルク直接入力にし、物理stepごとに`qpos/qvel`からトルクを計算する(`step(ctrl, 1)`をdecimation回呼ぶので`ideal`より遅い)。`dc`はkp 50 / kd 0.5、Isaac LabのGo2の飽和トルク23.5Nm・無負荷速度30rad/sを使う。学習済みactuator netは同梱しない(自作のtorchscriptを渡す)。
 
-Isaac Lab版からの簡略化: height_scannerなし(盲目方策)、env別ドメインランダマイズは`--domain-rand`のみ(起動時に1回サンプル)、地形カリキュラムなし、`cmd_vel`はheading方式でなく`||cmd_vel||`範囲の直接サンプリング。
+Isaac Lab版からの簡略化: height_scannerなし(盲目方策)、env別ドメインランダマイズは`--domain-rand`のみ(起動時に1回サンプル)、地形カリキュラムは`--terrain-curriculum`のときのみ(既定は固定難度)、`cmd_vel`はheading方式でなく`||cmd_vel||`範囲の直接サンプリング。
 
 学習済み方策の再生(Go2、平地、`isaac_flat`、500 iteration、前後左右に0.5 m/sで指令。後退・左・右は追従するが前進だけ静止するので途中経過):
 
