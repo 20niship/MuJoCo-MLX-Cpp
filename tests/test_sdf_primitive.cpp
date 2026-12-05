@@ -16,6 +16,7 @@ int main(int argc, char** argv) {
     // 管中心(半径0.15)と管半径0.05から求めた静止高さ。sphere: sqrt(0.55^2-0.15^2)、ellipsoid(0.6,0.6,0.3): 楕円と管中心の距離=0.05を数値で解いた値
     const char* names[6] = {"plane", "box", "cylinder", "sphere", "capsule", "ellipsoid"};
     const double expected[6] = {0.05, 0.35, 0.35, 0.529150, 0.35, 0.340871};
+    const double z0[6] = {0.12, 0.42, 0.42, 0.6, 0.42, 0.42};  // XMLのbody初期高さ
 
     const int B = 2, T = 400;
     MjmlxBatchedConfig cg = {};
@@ -32,12 +33,12 @@ int main(int argc, char** argv) {
     for (int i = 0; i < B * nq; i++) CHECK(std::isfinite(q[i]), "NaN/Inf in GPU state");
     TEST_END();
     for (int k = 0; k < 6; k++) {
-        const float* qk = &q[7 * k];
-        printf("%-9s z=%.4f (expected %.4f)  xy=(%.4f, %.4f)\n", names[k], qk[2], expected[k], qk[0] - 2.0 * k, qk[1]);
+        // 各torusはz方向のスライド1自由度(qpos=初期位置からの変位)
+        const double z = q[k] + z0[k];
+        printf("%-9s z=%.4f (expected %.4f)\n", names[k], z, expected[k]);
         const std::string tname = std::string("sdf_primitive_height_") + names[k];
         TEST_BEGIN(tname.c_str());
-        CHECK_LT(std::fabs(qk[2] - expected[k]), tol, "静止高さの解析値との差");
-        CHECK_LT(std::fabs(qk[0] - 2.0 * k) + std::fabs(qk[1]), 0.05, "水平方向に流れている");
+        CHECK_LT(std::fabs(z - expected[k]), tol, "静止高さの解析値との差");
         TEST_END();
     }
     mjmlx_batched_free(gpu);
