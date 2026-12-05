@@ -676,8 +676,8 @@ if(MJMLX_BUILD_TESTS)
         add_test(NAME gpu_vs_cpu_sdf_mesh COMMAND test_sdf_mesh "${MJMLX_SDF_PLUGIN}" ${_M}/sdf_mesh.xml 0.003 0.35)
         set_tests_properties(gpu_vs_cpu_sdf_meshsdf gpu_vs_cpu_sdf_mesh PROPERTIES LABELS "correctness")
         # SDF vs 非SDF形状(plane/box/cylinder/sphere/capsule/ellipsoid)。静止高さを解析値と比べる
-        add_test(NAME gpu_sdf_primitive COMMAND test_sdf_primitive "${MJMLX_SDF_PLUGIN}" ${_M}/sdf_primitive.xml 0.003)
-        set_tests_properties(gpu_sdf_primitive PROPERTIES LABELS "correctness")
+        add_test(NAME gpu_vs_cpu_sdf_primitive COMMAND test_sdf_primitive "${MJMLX_SDF_PLUGIN}" ${_M}/sdf_primitive.xml 0.003)
+        set_tests_properties(gpu_vs_cpu_sdf_primitive PROPERTIES LABELS "correctness")
     endif()
 
 

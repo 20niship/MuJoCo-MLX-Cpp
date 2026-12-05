@@ -160,7 +160,8 @@ static void bake_sdf_geoms(const mjModel* m, Model& model) {
     std::vector<float> info((size_t)m->ngeom * Model::SDF_INFO_STRIDE, 0.0f);
     for (int g = 0; g < m->ngeom; g++) info[(size_t)g * Model::SDF_INFO_STRIDE] = -1.0f;
     std::vector<float> grid;
-    std::map<int, int> mesh_info_of;
+    std::map<int, int> mesh_info_of;    // meshのdataid -> 最初にその格子を焼いたgeom
+    std::map<int, int> plugin_info_of;  // SDFプラグインのインスタンス -> 最初にその格子を焼いたgeom
 
     // SDFと衝突しうるプリミティブ(plane/sphere/capsule/ellipsoid/cylinder/box)は格子を焼かず、GPU側で解析式の距離を評価する(種別2。属性=[geom型, size(3)])。
     {
@@ -205,15 +206,15 @@ static void bake_sdf_geoms(const mjModel* m, Model& model) {
         const bool from_mesh = plugin == nullptr;
 
         float* inf = &info[(size_t)g * Model::SDF_INFO_STRIDE];
-        if (from_mesh) {
-            auto it = mesh_info_of.find(m->geom_dataid[g]);
-            if (it != mesh_info_of.end()) {  // 共有: 先頭・寸法を写す
-                std::memcpy(inf, &info[(size_t)it->second * Model::SDF_INFO_STRIDE], sizeof(float) * Model::SDF_INFO_STRIDE);
-                inf[10] = (float)m->geom_rbound[g];
-                continue;
-            }
-            mesh_info_of[m->geom_dataid[g]] = g;
+        // 同じメッシュ/同じプラグインインスタンスのgeomは格子を共有する(先頭・寸法を写す)
+        auto& shared = from_mesh ? mesh_info_of : plugin_info_of;
+        const int key = from_mesh ? m->geom_dataid[g] : m->geom_plugin[g];
+        if (auto it = shared.find(key); it != shared.end()) {
+            std::memcpy(inf, &info[(size_t)it->second * Model::SDF_INFO_STRIDE], sizeof(float) * Model::SDF_INFO_STRIDE);
+            inf[10] = (float)m->geom_rbound[g];
+            continue;
         }
+        shared[key] = g;
         inf[0] = (float)grid.size();
         // 格子は歯面の曲率に対し粗く(補間誤差~0.5mm)偽接触が出るため、gearはGPU側で解析式を直接評価する(属性のみ渡す)
         const bool is_gear = plugin && plugin->name && !strcmp(plugin->name, "mujoco.sdf.gear");

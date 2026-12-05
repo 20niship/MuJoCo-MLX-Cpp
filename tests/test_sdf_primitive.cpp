@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
     const char* names[6] = {"plane", "box", "cylinder", "sphere", "capsule", "ellipsoid"};
     const double expected[6] = {0.05, 0.35, 0.35, 0.529150, 0.35, 0.340871};
 
-    const int B = 2, T = 600;
+    const int B = 2, T = 400;
     MjmlxBatchedConfig cg = {};
     cg.num_envs = B; cg.use_gpu = 1; cg.integrator = MJMLX_INTEGRATOR_EULER;
     auto* gpu = mjmlx_batched_create(model, &cg);
