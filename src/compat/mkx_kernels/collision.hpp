@@ -261,12 +261,16 @@ float mjmlx_prim_dist(int o, vec3 x) {
     vec3 q = abs(x) - s;                                                      // box
     return length(max(q, vec3(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
 }
+vec3 mjmlx_prim_grad(int g, vec3 x) {
+    int o = g * 20;
+    const float h = 2e-4;
+    return vec3(mjmlx_prim_dist(o, x + vec3(h,0,0)) - mjmlx_prim_dist(o, x - vec3(h,0,0)),
+                mjmlx_prim_dist(o, x + vec3(0,h,0)) - mjmlx_prim_dist(o, x - vec3(0,h,0)),
+                mjmlx_prim_dist(o, x + vec3(0,0,h)) - mjmlx_prim_dist(o, x - vec3(0,0,h))) / (2.0 * h);
+}
 #endif
 float mjmlx_sdf_dist(int g, vec3 x) {
     int o = g * 20;
-#ifdef MJMLX_SDF_PRIM
-    if (sdf_info[o+14] > 1.5) return mjmlx_prim_dist(o, x);
-#endif
     if (sdf_info[o+14] > 0.5) return mjmlx_gear_dist(o, x);
     return mjmlx_sdf_dist_grid(g, x);
 }
@@ -340,8 +344,19 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
     }
     return dist;
 }
-#endif
 )GLSL");
+  {
+    // SDF-プリミティブ用の目的関数・降下(相手gbの距離を解析式で評価する版)。SDF-SDFの関数に分岐を足すとSDF-SDFのモデルが約5%遅くなったので別関数にする。
+    const std::string tail = "    return dist;\n}\n";
+    const size_t a = header.find("float mjmlx_sdf_obj("), b = header.rfind(tail) + tail.size();
+    std::string f = header.substr(a, b - a);
+    auto sub = [&](const std::string& x, const std::string& y) { for (size_t q = 0; (q = f.find(x, q)) != std::string::npos; q += y.size()) f.replace(q, x.size(), y); };
+    sub("mjmlx_sdf_obj", "mjmlx_sdfp_obj");
+    sub("mjmlx_sdf_descend", "mjmlx_sdfp_descend");
+    sub("mjmlx_sdf_dist(gb, ", "mjmlx_prim_dist(gb * 20, ");
+    sub("mjmlx_sdf_grad(gb, ", "mjmlx_prim_grad(gb, ");
+    header += "#ifdef MJMLX_SDF_PRIM\n" + f + "#endif\n#endif\n";
+  }
 
   // hfieldを含むペアは専用経路(hf_src)で処理するので汎用ペアループから外す(keepは元のペア番号)
   std::vector<int> keep;
@@ -442,22 +457,38 @@ for (int p = 0; p < NUM_PAIRS; p++) {
                 lo2 = min(lo2, v2); hi2 = max(hi2, v2);
             }
             vec3 lo = max(lo1, lo2), hi = min(hi1, hi2);
+#ifdef MJMLX_SDF_PRIM
+            bool prim = sdf_info[g1*20+14] > 1.5;  // g1(型番号の小さい側)が解析式のプリミティブ
+#endif
             if (all(lessThanEqual(lo, hi))) {
                 vec3 known[50];
                 int nk = 0;
                 for (int i = 0, j = 0; i < SDF_INITPOINTS; i++, j++) {
                     vec3 xg1 = lo + (hi - lo) * vec3(mjmlx_halton(j, 2), mjmlx_halton(j, 3), mjmlx_halton(j, 5));
                     vec3 x = R12 * xg1 + p12;  // g2ローカルへ
+                    float dist;
+#ifdef MJMLX_SDF_PRIM
+                    if (prim) {
+                        mjmlx_sdfp_descend(g2, g1, R21, p21, x, 0, SDF_ITERATIONS);
+                        dist = mjmlx_sdfp_descend(g2, g1, R21, p21, x, 1, 1);
+                    } else
+#endif
+                    {
                     mjmlx_sdf_descend(g2, g1, R21, p21, x, 0, SDF_ITERATIONS);
                     // 不正確なSDFによる偽の衝突を交差距離で除く
-                    float dist = mjmlx_sdf_descend(g2, g1, R21, p21, x, 1, 1);
+                    dist = mjmlx_sdf_descend(g2, g1, R21, p21, x, 1, 1);
+                    }
                     if (dist > 0.0) continue;
                     bool dup = false;
                     for (int q = 0; q < nk; q++) if (distance(x, known[q]) < 1e-9) dup = true;
                     if (dup || nk >= 50) continue;
                     known[nk++] = x;
                     // 接触点・法線: A=B(中間面)を零等値面とする。法線はg1->g2向き
-                    vec3 nl = -mjmlx_sdf_obj_grad(g2, g1, R21, p21, x, 2);
+                    vec3 nl;
+#ifdef MJMLX_SDF_PRIM
+                    if (prim) nl = -mjmlx_sdfp_obj_grad(g2, g1, R21, p21, x, 2); else
+#endif
+                    nl = -mjmlx_sdf_obj_grad(g2, g1, R21, p21, x, 2);
                     vec3 nw = W2 * msl_norm(nl);
                     vec3 cp = W2 * x + pos2 - nw * (dist * 0.5);
                     mjmlx_push_contact(ncon, ndet, int(con_off), MAX_CON, cp, nw, dist, p);
