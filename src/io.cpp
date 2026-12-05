@@ -160,7 +160,34 @@ static void bake_sdf_geoms(const mjModel* m, Model& model) {
     std::vector<float> info((size_t)m->ngeom * Model::SDF_INFO_STRIDE, 0.0f);
     for (int g = 0; g < m->ngeom; g++) info[(size_t)g * Model::SDF_INFO_STRIDE] = -1.0f;
     std::vector<float> grid;
-    std::map<int, int> mesh_info_of;  // meshのdataid -> 最初にその格子を焼いたgeom(同じメッシュは格子を共有する)
+    std::map<int, int> mesh_info_of;
+
+    // SDFと衝突しうるプリミティブ(plane/sphere/capsule/ellipsoid/cylinder/box)は格子を焼かず、GPU側で解析式の距離を評価する(種別2。属性=[geom型, size(3)])。
+    {
+        int sdf_con = 0, sdf_aff = 0;
+        for (int g : sdf_geoms) { sdf_con |= m->geom_contype[g]; sdf_aff |= m->geom_conaffinity[g]; }
+        for (int g = 0; g < m->ngeom; g++) {
+            const int t = m->geom_type[g];
+            if (!(t == mjGEOM_PLANE || (t >= mjGEOM_SPHERE && t <= mjGEOM_BOX))) continue;
+            if (!((m->geom_contype[g] & sdf_aff) || (m->geom_conaffinity[g] & sdf_con))) continue;
+            float* inf = &info[(size_t)g * Model::SDF_INFO_STRIDE];
+            inf[0] = 0.0f;
+            inf[14] = 2.0f;
+            inf[15] = (float)t;
+            for (int a = 0; a < 3; a++) inf[16 + a] = (float)m->geom_size[3 * g + a];
+            if (t == mjGEOM_PLANE) {
+                // 平面は無限。AABBは下側(z<=0)の大きな箱にする(SDF側のAABBとの交差だけが使われる)
+                const float L = 1.0e3f;
+                inf[1] = inf[2] = 0.0f; inf[3] = -0.5f * L;
+                inf[4] = inf[5] = L; inf[6] = 0.5f * L;
+                inf[10] = 1.0e6f;
+            } else {
+                for (int a = 0; a < 3; a++) { inf[1 + a] = (float)m->geom_aabb[6 * g + a]; inf[4 + a] = (float)m->geom_aabb[6 * g + 3 + a]; }
+                inf[10] = (float)m->geom_rbound[g];
+            }
+            for (int a = 0; a < 3; a++) { inf[7 + a] = inf[4 + a]; inf[11 + a] = 2.0f; }
+        }
+    }  // meshのdataid -> 最初にその格子を焼いたgeom(同じメッシュは格子を共有する)
 
     mjData* d = mj_makeData(m);
     std::vector<int> targets = sdf_geoms;
@@ -519,10 +546,10 @@ static void validate_model(const mjModel* m) {
             default: break;
         }
     }
-    // SDF geomはSDF同士の衝突のみGPUカーネルで対応(相手がSDF以外の組は接触しない)
+    // SDF geomはhfield以外の相手とGPUカーネルで衝突する(SDF-hfieldは接触しない)
     for (int i = 0; i < m->ngeom; i++)
         if (m->geom_type[i] == mjGEOM_SDF) {
-            fprintf(stderr, "[mjmlx WARNING] Model has SDF geoms -- SDF-SDF and SDF-mesh collision are supported (batched GPU path).\n");
+            fprintf(stderr, "[mjmlx WARNING] Model has SDF geoms -- the batched GPU path collides SDF with SDF/mesh/plane/sphere/capsule/ellipsoid/cylinder/box; SDF-hfield gives no contacts.\n");
             break;
         }
     // MESH geom collision is now supported via GJK/EPA (Phase 3.3)
@@ -1466,8 +1493,8 @@ void Model::init_cache() const {
                 max_contacts = 8; // conservative fallback
             }
         }
-        else if (cp.type1 == (int)GeomType::SDF && cp.type2 == (int)GeomType::SDF)
-            max_contacts = std::min(opt.sdf_initpoints, 50); // 初期点ごとに最大1接触(mjMAXCONPAIR)
+        else if (cp.type1 == (int)GeomType::SDF || cp.type2 == (int)GeomType::SDF)
+            max_contacts = std::min(opt.sdf_initpoints, 50); // 初期点ごとに最大1接触(mjMAXCONPAIR)。相手がSDF以外(mesh/プリミティブ)でも同じ
         else if (cp.type2 == (int)GeomType::MESH || cp.type1 == (int)GeomType::MESH)
             max_contacts = 1; // GJK/EPA returns 1 contact
         else if (cp.type1 == (int)GeomType::HFIELD || cp.type2 == (int)GeomType::HFIELD)
