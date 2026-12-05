@@ -409,6 +409,8 @@ MJMLX_NO_VECTORIZE static mx::array build_collision_pair_data(const Model& m) {
         if (t == 2) { geom_rb[g] = gs[g*3]; continue; }
         if (t == 3) { geom_rb[g] = std::sqrt(gs[g*3]*gs[g*3] + gs[g*3+1]*gs[g*3+1]); continue; }
         if (t == 6) { geom_rb[g] = std::sqrt(gs[g*3]*gs[g*3] + gs[g*3+1]*gs[g*3+1] + gs[g*3+2]*gs[g*3+2]); continue; }
+        if (t == 4) { geom_rb[g] = std::max(gs[g*3], std::max(gs[g*3+1], gs[g*3+2])); continue; }  // ellipsoid
+        if (t == 5) { geom_rb[g] = std::sqrt(gs[g*3]*gs[g*3] + gs[g*3+1]*gs[g*3+1]); continue; }      // cylinder
         if (t == 8) { // SDF: bakeしたinfoのrbound(info[10])
             geom_rb[g] = m.geom_sdf_info.data<float>()[g * Model::SDF_INFO_STRIDE + 10];
             continue;

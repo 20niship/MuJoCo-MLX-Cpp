@@ -351,6 +351,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_sdf_primitive tests/test_sdf_primitive.cpp)
+    target_link_libraries(test_sdf_primitive PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_sdf_primitive PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(bench_tendon tests/bench_tendon.cpp)
     target_link_libraries(bench_tendon PRIVATE mjmlx)
     target_include_directories(bench_tendon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -668,6 +675,9 @@ if(MJMLX_BUILD_TESTS)
         add_test(NAME gpu_vs_cpu_sdf_meshsdf COMMAND test_sdf_mesh "${MJMLX_SDF_PLUGIN}" ${_M}/sdf_meshsdf.xml 0.002)
         add_test(NAME gpu_vs_cpu_sdf_mesh COMMAND test_sdf_mesh "${MJMLX_SDF_PLUGIN}" ${_M}/sdf_mesh.xml 0.003 0.35)
         set_tests_properties(gpu_vs_cpu_sdf_meshsdf gpu_vs_cpu_sdf_mesh PROPERTIES LABELS "correctness")
+        # SDF vs 非SDF形状(plane/box/cylinder/sphere/capsule/ellipsoid)。静止高さを解析値と比べる
+        add_test(NAME gpu_vs_cpu_sdf_primitive COMMAND test_sdf_primitive "${MJMLX_SDF_PLUGIN}" ${_M}/sdf_primitive.xml 0.003)
+        set_tests_properties(gpu_vs_cpu_sdf_primitive PROPERTIES LABELS "correctness")
     endif()
 
 
