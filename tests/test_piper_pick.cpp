@@ -1,6 +1,7 @@
 // piper の手先(boxパッド / SDFパッド)で box・sphere・cylinder・capsule・mesh(SDF) を掴んで持ち上げる。
 // 物体の位置は kCand の候補から env ごとに選ぶ。軌道は事前に解いたIK(piper_pick_traj.h)を線形補間する。
 // MuJoCo C(CPU)で全パターンの把持を確認する。Usage: test_piper_pick [obj名 / all]
+// PICK_DUMP=dir を付けると、各パターンのqpos軌道(float32 [n,nq], 約30fps)を dir/<box|sdf>_<obj>_<cand>.bin に書く(動画化用)
 #include "test_utils.h"
 #include "piper_pick_traj.h"
 
@@ -36,10 +37,18 @@ static Result run_cpu(bool sdf, int o, int cand, double* tcp_out, bool grip = tr
     mj_forward(m, d);
     const int tcp = mj_name2id(m, mjOBJ_SITE, "tcp");
     const int nstep = (int)(pp::kTotal / m->opt.timestep);
+    const char* dump = grip ? getenv("PICK_DUMP") : nullptr;
+    std::vector<float> trace;
     for (int i = 0; i < nstep; i++) {
         pp::ctrl_at(cand, d->time, d->ctrl);
         if (!grip) d->ctrl[6] = pp::kOpen;
         mj_step(m, d);
+        if (dump && i % 17 == 0) for (int k = 0; k < m->nq; k++) trace.push_back((float)d->qpos[k]);
+    }
+    if (dump) {
+        FILE* f = fopen((std::string(dump) + "/" + (sdf ? "sdf_" : "box_") + pp::kObjName[o] + "_" + std::to_string(cand) + ".bin").c_str(), "wb");
+        fwrite(trace.data(), 4, trace.size(), f);
+        fclose(f);
     }
     double tcpp[3] = {d->site_xpos[3 * tcp], d->site_xpos[3 * tcp + 1], d->site_xpos[3 * tcp + 2]};
     Result r = judge(d->qpos + 8, tcpp, o);
