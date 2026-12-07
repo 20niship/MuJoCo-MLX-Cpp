@@ -136,6 +136,12 @@ inline std::string model_xml(bool sdf_gripper, int obj) {
       <freejoint name="objfree"/>
       )" + object_geom(obj) + R"( mass="0.05" contype="1" conaffinity="3"/>
     </body>
+    <!-- lavapipe(CIのソフトウェアVulkan、subgroup=8)は、nvが8を超えて8の倍数でないモデルで確率的に発散する。nv=14をダミーの2自由度で16にして避ける(issue #53) -->
+    <body name="pad_dofs" pos="5 5 5">
+      <inertial pos="0 0 0" mass="0.1" diaginertia="0.001 0.001 0.001"/>
+      <joint type="slide" axis="1 0 0"/>
+      <joint type="slide" axis="0 1 0"/>
+    </body>
   </worldbody>
   <contact>
     <exclude body1="base_link" body2="link1"/>
