@@ -359,13 +359,14 @@ if(MJMLX_BUILD_TESTS)
     )
 
     add_executable(test_piper_pick tests/test_piper_pick.cpp)
-    target_link_libraries(test_piper_pick PRIVATE mujoco_imported)
+    target_link_libraries(test_piper_pick PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_piper_pick PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    add_test(NAME gpu_vs_cpu_piper_pick_cpu COMMAND test_piper_pick)
-    set_tests_properties(gpu_vs_cpu_piper_pick_cpu PROPERTIES LABELS "correctness")
+    add_test(NAME gpu_vs_cpu_piper_pick_cpu COMMAND test_piper_pick cpu)
+    add_test(NAME gpu_vs_cpu_piper_pick_gpu COMMAND test_piper_pick both)
+    set_tests_properties(gpu_vs_cpu_piper_pick_cpu gpu_vs_cpu_piper_pick_gpu PROPERTIES LABELS "correctness")
 
     add_executable(bench_tendon tests/bench_tendon.cpp)
     target_link_libraries(bench_tendon PRIVATE mjmlx)

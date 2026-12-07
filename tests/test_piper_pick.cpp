@@ -1,9 +1,10 @@
 // piper の手先(boxパッド / SDFパッド)で box・sphere・cylinder・capsule・mesh(SDF) を掴んで持ち上げる。
 // 物体の位置は kCand の候補から env ごとに選ぶ。軌道は事前に解いたIK(piper_pick_traj.h)を線形補間する。
-// MuJoCo C(CPU)で全パターンの把持を確認する。Usage: test_piper_pick [obj名 / all]
+// MuJoCo C(CPU)で全パターンの把持を確認し、同じ軌道をGPU(batched)で候補ごとに1 envずつ並列実行して比べる。Usage: test_piper_pick [cpu|gpu|both] [obj名 / all]
 // PICK_DUMP=dir を付けると、各パターンのqpos軌道(float32 [n,nq], 約30fps)を dir/<box|sdf>_<obj>_<cand>.bin に書く(動画化用)
 #include "test_utils.h"
 #include "piper_pick_traj.h"
+#include <algorithm>
 
 struct Result { double rise, dxy, dz; bool finite; };
 
@@ -58,22 +59,89 @@ static Result run_cpu(bool sdf, int o, int cand, double* tcp_out, bool grip = tr
 }
 
 
+// GPU(batched)で候補ごとに1 envずつ並列実行する。TCPは、GPUの関節角をCPUモデルの順運動学に通して求める
+static void run_gpu(bool sdf, int o, Result* res) {
+    const int B = pp::NCAND;
+    auto* model = mjmlx_load_model_from_string(pp::model_xml(sdf, o).c_str());
+    if (!model) { printf("FAIL: GPU model load\n"); exit(1); }
+    const auto info = mjmlx_model_info(model);
+    const int nq = info.nq, nv = info.nv, nu = info.nu;
+    MjmlxBatchedConfig cfg = {};
+    cfg.num_envs = B; cfg.use_gpu = 1; cfg.integrator = MJMLX_INTEGRATOR_IMPLICITFAST;
+    auto* sim = mjmlx_batched_create(model, &cfg);
+    std::vector<int> mask(B, 1);
+    mjmlx_batched_reset(sim, mask.data());
+    std::vector<float> q(B * nq), v(B * nv, 0.f), u(B * nu);
+    std::vector<double> qd(nq);
+    for (int c = 0; c < B; c++) {
+        init_qpos(c, o, qd.data(), nq);
+        for (int i = 0; i < nq; i++) q[c * nq + i] = (float)qd[i];
+    }
+    mjmlx_batched_set_state(sim, q.data(), v.data());
+    const double dt = 0.002;
+    const int nstep = (int)(pp::kTotal / dt);
+    for (int i = 0; i < nstep; i++) {
+        for (int c = 0; c < B; c++) {
+            double uc[7];
+            pp::ctrl_at(c, i * dt, uc);
+            for (int k = 0; k < nu; k++) u[c * nu + k] = (float)uc[k];
+        }
+        mjmlx_batched_step(sim, u.data());
+    }
+    int a, b;
+    mjmlx_batched_get_state(sim, q.data(), v.data(), &a, &b);
+    char er[512];
+    mjSpec* s = mj_parseXMLString(pp::model_xml(sdf, o).c_str(), nullptr, er, sizeof er);
+    mjModel* m = mj_compile(s, nullptr);
+    mjData* d = mj_makeData(m);
+    const int tcp = mj_name2id(m, mjOBJ_SITE, "tcp");
+    for (int c = 0; c < B; c++) {
+        for (int i = 0; i < nq; i++) d->qpos[i] = q[c * nq + i];
+        mj_kinematics(m, d);
+        double tcpp[3] = {d->site_xpos[3 * tcp], d->site_xpos[3 * tcp + 1], d->site_xpos[3 * tcp + 2]};
+        double obj[3] = {q[c * nq + 8], q[c * nq + 9], q[c * nq + 10]};
+        res[c] = judge(obj, tcpp, o);
+    }
+    mj_deleteData(d); mj_deleteModel(m); mj_deleteSpec(s);
+    mjmlx_batched_free(sim);
+}
+
 int main(int argc, char** argv) {
-    const std::string only = argc > 1 ? argv[1] : "all";
+    const std::string mode = argc > 1 ? argv[1] : "both";
+    const std::string only = argc > 2 ? argv[2] : "all";
+    const bool do_cpu = mode != "gpu", do_gpu = mode != "cpu";
     for (int sdf = 0; sdf < 2; sdf++)
         for (int o = 0; o < pp::NOBJ; o++) {
             if (only != "all" && only != pp::kObjName[o]) continue;
             const std::string tag = std::string(sdf ? "sdf_" : "box_") + pp::kObjName[o];
-            int ok = 0;
-            for (int c = 0; c < pp::NCAND; c++) {
-                const Result r = run_cpu(sdf, o, c, nullptr);
-                printf("  cpu %-14s cand %d: rise %.3f dxy %.3f dz %+.3f %s\n", tag.c_str(), c, r.rise, r.dxy, r.dz, held(r) ? "HELD" : "miss");
-                ok += held(r);
+            Result rc[pp::NCAND], rg[pp::NCAND];
+            if (do_cpu) {
+                int ok = 0;
+                for (int c = 0; c < pp::NCAND; c++) {
+                    rc[c] = run_cpu(sdf, o, c, nullptr);
+                    printf("  cpu %-14s cand %d: rise %.3f dxy %.3f dz %+.3f %s\n", tag.c_str(), c, rc[c].rise, rc[c].dxy, rc[c].dz, held(rc[c]) ? "HELD" : "miss");
+                    ok += held(rc[c]);
+                }
+                const std::string tn = "piper_pick_cpu_" + tag;
+                TEST_BEGIN(tn.c_str());
+                CHECK(ok == pp::NCAND, "全候補で掴んで持ち上げられていない");
+                TEST_END();
             }
-            const std::string tn = "piper_pick_cpu_" + tag;
-            TEST_BEGIN(tn.c_str());
-            CHECK(ok == pp::NCAND, "全候補で掴んで持ち上げられていない");
-            TEST_END();
+            if (do_gpu) {
+                run_gpu(sdf, o, rg);
+                int ok = 0;
+                double maxdiff = 0;
+                for (int c = 0; c < pp::NCAND; c++) {
+                    printf("  gpu %-14s cand %d: rise %.3f dxy %.3f dz %+.3f %s\n", tag.c_str(), c, rg[c].rise, rg[c].dxy, rg[c].dz, held(rg[c]) ? "HELD" : "miss");
+                    ok += held(rg[c]);
+                    if (do_cpu) maxdiff = std::max(maxdiff, std::fabs(rg[c].rise - rc[c].rise));
+                }
+                const std::string tn = "piper_pick_gpu_" + tag;
+                TEST_BEGIN(tn.c_str());
+                CHECK(ok == pp::NCAND, "全候補で掴んで持ち上げられていない");
+                if (do_cpu) CHECK(maxdiff < 0.03, "持ち上げ高さのCPU/GPU差");
+                TEST_END();
+            }
         }
     {
         // 判定が甘くないことの確認: 指を閉じなければ持ち上がらない
