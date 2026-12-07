@@ -1,7 +1,7 @@
 // piper の手先(boxパッド / SDFパッド)で box・sphere・cylinder・capsule・mesh(SDF) を掴んで持ち上げる。
 // 物体の位置は kCand の候補から env ごとに選ぶ。軌道は事前に解いたIK(piper_pick_traj.h)を線形補間する。
 // MuJoCo C(CPU)で全パターンの把持を確認し、同じ軌道をGPU(batched)で候補ごとに1 envずつ並列実行して比べる。Usage: test_piper_pick [cpu|gpu|both] [obj名 / all]
-// PICK_DUMP=dir を付けると、各パターンのqpos軌道(float32 [n,nq], 約30fps)を dir/<box|sdf>_<obj>_<cand>.bin に書く(動画化用)
+// PICK_DUMP=dir を付けると、各パターンのqpos軌道(float32 [n,nq], 約30fps)を dir/<cpu|gpu>_<box|sdf>_<obj>_<cand>.bin に書く(動画化用)
 #include "test_utils.h"
 #include "piper_pick_traj.h"
 #include <algorithm>
@@ -47,7 +47,7 @@ static Result run_cpu(bool sdf, int o, int cand, double* tcp_out, bool grip = tr
         if (dump && i % 17 == 0) for (int k = 0; k < m->nq; k++) trace.push_back((float)d->qpos[k]);
     }
     if (dump) {
-        FILE* f = fopen((std::string(dump) + "/" + (sdf ? "sdf_" : "box_") + pp::kObjName[o] + "_" + std::to_string(cand) + ".bin").c_str(), "wb");
+        FILE* f = fopen((std::string(dump) + "/cpu_" + (sdf ? "sdf_" : "box_") + pp::kObjName[o] + "_" + std::to_string(cand) + ".bin").c_str(), "wb");
         fwrite(trace.data(), 4, trace.size(), f);
         fclose(f);
     }
@@ -80,7 +80,14 @@ static void run_gpu(bool sdf, int o, Result* res) {
     mjmlx_batched_set_state(sim, q.data(), v.data());
     const double dt = 0.002;
     const int nstep = (int)(pp::kTotal / dt);
+    const char* dump = getenv("PICK_DUMP");
+    std::vector<std::vector<float>> trace(B);
     for (int i = 0; i < nstep; i++) {
+        if (dump && i % 17 == 0) {
+            int a2, b2;
+            mjmlx_batched_get_state(sim, q.data(), v.data(), &a2, &b2);
+            for (int c = 0; c < B; c++) trace[c].insert(trace[c].end(), q.begin() + c * nq, q.begin() + (c + 1) * nq);
+        }
         for (int c = 0; c < B; c++) {
             double uc[7];
             pp::ctrl_at(c, i * dt, uc);
@@ -90,6 +97,12 @@ static void run_gpu(bool sdf, int o, Result* res) {
     }
     int a, b;
     mjmlx_batched_get_state(sim, q.data(), v.data(), &a, &b);
+    if (dump)
+        for (int c = 0; c < B; c++) {
+            FILE* f = fopen((std::string(dump) + "/gpu_" + (sdf ? "sdf_" : "box_") + pp::kObjName[o] + "_" + std::to_string(c) + ".bin").c_str(), "wb");
+            fwrite(trace[c].data(), 4, trace[c].size(), f);
+            fclose(f);
+        }
     char er[512];
     mjSpec* s = mj_parseXMLString(pp::model_xml(sdf, o).c_str(), nullptr, er, sizeof er);
     mjModel* m = mj_compile(s, nullptr);
