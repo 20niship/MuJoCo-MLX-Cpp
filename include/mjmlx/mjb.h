@@ -233,13 +233,6 @@ MJB_API void mjb_batched_set_env_qvel(MjbBatchedSim* sim, int env_idx, const flo
 // Evaluate qpos + qvel in a single GPU fence before reading state. No-op for CPU backend.
 MJB_API void mjb_batched_eval_state(const MjbBatchedSim* sim);
 
-// ============================================================
-// Differentiable simulation (not implemented)
-// ============================================================
-
-// Compute d(next_state)/d(ctrl). Always returns -1 (not implemented).
-MJB_API int mjb_grad_step(MjbModel* model, MjbData* data, float* grad_out);
-
 #ifdef __cplusplus
 }
 #endif

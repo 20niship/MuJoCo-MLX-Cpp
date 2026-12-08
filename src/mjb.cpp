@@ -1034,11 +1034,4 @@ MJB_API void mjb_batched_eval_state(const MjbBatchedSim* sim) {
     // CPU backend: state arrays are always materialized — no-op
 }
 
-// ── Differentiable simulation ───────────────────────────────────────────
-
-MJB_API int mjb_grad_step(MjbModel* model, MjbData* data, float* grad_out) {
-    if (!model || !data || !grad_out) return -1;
-    return -1;  // 微分可能物理は未実装(CPU/MLXとも)
-}
-
 }  // extern "C"
