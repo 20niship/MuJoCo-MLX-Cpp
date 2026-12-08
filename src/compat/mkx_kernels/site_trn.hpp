@@ -1,6 +1,7 @@
 #pragma once
 // SITE/SLIDERCRANK transmissionはmomentが状態依存(site位置・姿勢のヤコビアン)なので、定数のact_momentでなくカーネル内でactuatorごとに計算する。
 
+#include <mujoco/mujoco.h>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -133,8 +134,9 @@ inline void emit_site_actuators(std::ostringstream& ss, const std::vector<SiteAc
       if(s.has_ref) {
         if(has_t) ss << "  { float dv[3] = float[](p_0[0]-p_1[0], p_0[1]-p_1[1], p_0[2]-p_1[2]);\n"
                      << "    for (int c=0;c<3;c++) len += (R_1[c]*dv[0] + R_1[3+c]*dv[1] + R_1[6+c]*dv[2]) * " << "float[](" << F(s.gear[0]) << "," << F(s.gear[1]) << "," << F(s.gear[2]) << ")[c]; }\n";
-        // MuJoCo 3.5.0(固定バージョン)のmj_transmissionは回転のlengthに quat = site_quat * xquat(bodyの前にsiteのローカル回転を掛ける順)を使う。
+        // MuJoCo 3.x(3.5.0まで確認)のmj_transmissionは回転のlengthに quat = site_quat * xquat(bodyの前にsiteのローカル回転を掛ける順)を使う。
         // 描画上のsite姿勢(body*site)とは異なる実装上の癖だが、CPUと一致させるためそのまま再現する。
+        // MuJoCo 4.0以降はこれが修正されて body * site になった(4.0.1で確認)ので、ビルドしたヘッダのバージョンで切り替える。
         if(has_r) {
           ss << "  { const float s0[9] = float[](";
           for(int i = 0; i < 9; i++) ss << F(s.mat0[i]) << (i < 8 ? "," : "");
@@ -142,7 +144,9 @@ inline void emit_site_actuators(std::ostringstream& ss, const std::vector<SiteAc
           for(int i = 0; i < 9; i++) ss << F(s.mat1[i]) << (i < 8 ? "," : "");
           ss << ");\n"
              << "    float Q0[9], Q1[9], Rr[9];\n"
-             << "    for (int r=0;r<3;r++) for (int c=0;c<3;c++) { Q0[r*3+c] = s0[r*3]*Rb_0[c] + s0[r*3+1]*Rb_0[3+c] + s0[r*3+2]*Rb_0[6+c]; Q1[r*3+c] = s1[r*3]*Rb_1[c] + s1[r*3+1]*Rb_1[3+c] + s1[r*3+2]*Rb_1[6+c]; }\n"
+             << (mjVERSION_HEADER >= 4000000
+                   ? "    for (int r=0;r<3;r++) for (int c=0;c<3;c++) { Q0[r*3+c] = Rb_0[r*3]*s0[c] + Rb_0[r*3+1]*s0[3+c] + Rb_0[r*3+2]*s0[6+c]; Q1[r*3+c] = Rb_1[r*3]*s1[c] + Rb_1[r*3+1]*s1[3+c] + Rb_1[r*3+2]*s1[6+c]; }\n"
+                   : "    for (int r=0;r<3;r++) for (int c=0;c<3;c++) { Q0[r*3+c] = s0[r*3]*Rb_0[c] + s0[r*3+1]*Rb_0[3+c] + s0[r*3+2]*Rb_0[6+c]; Q1[r*3+c] = s1[r*3]*Rb_1[c] + s1[r*3+1]*Rb_1[3+c] + s1[r*3+2]*Rb_1[6+c]; }\n")
              << "    for (int r=0;r<3;r++) for (int c=0;c<3;c++) Rr[r*3+c] = Q1[r]*Q0[c] + Q1[3+r]*Q0[3+c] + Q1[6+r]*Q0[6+c];\n"
              << "    float rv[3]; mj_rotvec(Rr, rv);\n"
              << "    len += rv[0]*" << F(s.gear[3]) << " + rv[1]*" << F(s.gear[4]) << " + rv[2]*" << F(s.gear[5]) << "; }\n";

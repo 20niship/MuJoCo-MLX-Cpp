@@ -60,6 +60,12 @@ static mx::array to_mx_byte(const unsigned char* data, int n) {
     for (int i = 0; i < n; i++) buf[i] = static_cast<int>(data[i]);
     return mx::array(buf.data(), {n}, mx::int32);
 }
+// MuJoCo 4.0以降はmjtByteがboolになった(3.xはunsigned char)ため、両方のヘッダでビルドできるようboolも受ける
+static mx::array to_mx_byte(const bool* data, int n) {
+    std::vector<int> buf(n);
+    for (int i = 0; i < n; i++) buf[i] = data[i] ? 1 : 0;
+    return mx::array(buf.data(), {n}, mx::int32);
+}
 
 // SDF geomのプラグイン距離関数をgeomローカルの一様格子にベイクする(GPUカーネルから直接プラグインを呼べないため)。
 // 格子はaabbを10%広げた範囲。範囲外はカーネル側でクランプ点までの距離を足して外挿する。
@@ -517,7 +523,15 @@ static Model convert_model(mjModel* m) {
         model.eq_type = to_mx_i(m->eq_type, (int)m->neq);
         model.eq_obj1id = to_mx_i(m->eq_obj1id, (int)m->neq);
         model.eq_obj2id = to_mx_i(m->eq_obj2id, (int)m->neq);
-        model.eq_data = to_mx_f2(m->eq_data, (int)m->neq, 11);
+        // MuJoCo 4.0でmjNEQDATAが11->12になった(先頭11要素の並びは同じ)。内部は11列固定なので行ごとに先頭11個だけ詰め直す
+        {
+            constexpr int EQ_COLS = 11;
+            static_assert(mjNEQDATA >= EQ_COLS, "mjNEQDATA < 11");
+            std::vector<float> buf((size_t)m->neq * EQ_COLS);
+            for (int i = 0; i < (int)m->neq; i++)
+                for (int k = 0; k < EQ_COLS; k++) buf[(size_t)i * EQ_COLS + k] = (float)m->eq_data[(size_t)i * mjNEQDATA + k];
+            model.eq_data = mx::array(buf.data(), {(int)m->neq, EQ_COLS});
+        }
         model.eq_solref = to_mx_f2(m->eq_solref, (int)m->neq, 2);
         model.eq_solimp = to_mx_f2(m->eq_solimp, (int)m->neq, 5);
         model.eq_active0.assign(m->eq_active0, m->eq_active0 + m->neq);
