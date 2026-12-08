@@ -553,6 +553,11 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME gpu_vs_cpu_contact_stress COMMAND test_gpu_vs_cpu ${_M}/contact_stress.xml 1e-2 5e-2 0.5)
     # 固定ベースのアームより後ろに別ツリーの自由関節ボールがある(自由関節が先頭でない)+台のsolref直接指定。ボールの落下・バウンドがCPUと合うこと。
     add_test(NAME gpu_vs_cpu_ball_after_arm COMMAND test_gpu_vs_cpu ${_M}/ball_after_arm.xml --seconds 1 --tol-joint 5e-2)
+    # world 固定の cylinder の上に free の sphere / ellipsoid / cylinder を落として静止させる(以前はGPUだけすり抜けた。issue #53)。0.8秒でobjの位置をCPUと比較
+    foreach(_shape sphere ellipsoid cylinder)
+        add_test(NAME gpu_vs_cpu_cylinder_rest_${_shape} COMMAND test_gpu_vs_cpu ${_M}/cylinder_rest_${_shape}.xml --seconds 0.8 --bodies obj --tol-pos 5e-3 --tol-rot 5e-2)
+        set_tests_properties(gpu_vs_cpu_cylinder_rest_${_shape} PROPERTIES LABELS "correctness")
+    endforeach()
     set_tests_properties(gpu_vs_cpu_humanoid gpu_vs_cpu_high_dof gpu_vs_cpu_contact_stress gpu_vs_cpu_ball_after_arm PROPERTIES LABELS "correctness")
 
     # ball関節のlimit(range[1]=最大角のcone制約)のGPUバッチ vs MuJoCo C。limit無効のCPUとも違うこと。

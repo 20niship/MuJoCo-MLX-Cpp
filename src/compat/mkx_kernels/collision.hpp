@@ -185,6 +185,17 @@ vec3 mjmlx_support(int gtype, vec3 pos, float R[9], vec3 size,
                 R[3]*lp.x+R[4]*lp.y+R[5]*lp.z+pos.y,
                 R[6]*lp.x+R[7]*lp.y+R[8]*lp.z+pos.z);
 }
+
+// EPA用: 三角形(a,b,c)の外向き単位法線nと原点からの距離dを求める。原点が多面体内部にある前提で、d<0なら向きを反転する(flip=true: b,cの順を入れ替える)。退化面はfalse。
+bool mjmlx_epa_face(vec3 a, vec3 b, vec3 c, out vec3 n, out float d, out bool flip) {
+    vec3 nn = msl_cross(b - a, c - a);
+    float nl = msl_len(nn);
+    n = vec3(0.0, 0.0, 1.0); d = 0.0; flip = false;
+    if (nl < 1e-12) return false;
+    n = nn / nl; d = msl_dot(n, a);
+    if (d < 0.0) { n = -n; d = -d; flip = true; }
+    return true;
+}
 )GLSL" + std::string(R"GLSL(
 #ifdef MJMLX_HAS_SDF
 // ── SDF-SDF / SDF-非SDF (MuJoCo mjc_SDF 移植) ──
@@ -387,7 +398,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
   bool has_spherical = pair_data_host == nullptr;
   for (int p = 0; pair_data_host && p < npairs; p++) {
     int a = int(pair_data_host[p * 6 + 2]), b = int(pair_data_host[p * 6 + 3]);
-    if ((a == 2 || a == 3) && (b == 2 || b == 3)) has_spherical = true;
+    if (((a == 2 || a == 3) && (b == 2 || b == 3)) || (a == 2 && b == 5)) has_spherical = true;
   }
   if (has_spherical) ss << "#define MJMLX_HAS_SPHERICAL\n";
   // plane vs capsule/cylinder/box の解析多点接触(MuJoCo mjc_PlaneCapsule/PlaneCylinder/PlaneBox相当)も、該当ペアがあるモデルだけ含める。
@@ -591,6 +602,38 @@ for (int p = 0; p < NUM_PAIRS; p++) {
 
         bool sphere_box = ((t1 == 2 || t1 == 3) && t2 == 6) || (t1 == 6 && (t2 == 2 || t2 == 3));
 #ifdef MJMLX_HAS_SPHERICAL
+        // 球-円柱: MuJoCo mjc_SphereCylinder相当。球中心の円柱軸への射影で 側面(球-球) / 端面(平面-球) / 縁(点-球) に分ける(GJK/EPAだと縁や貫入で法線・接触点がずれる)。
+        if (t1 == 2 && t2 == 5) {
+            float r1 = size1.x, cr = size2.x, ch = size2.y;
+            vec3 cax = vec3(R2[2], R2[5], R2[8]);
+            vec3 rel = pos1 - pos2;
+            float xa = dot(cax, rel);
+            vec3 a_proj = cax * xa, p_proj = rel - a_proj;
+            float psq = dot(p_proj, p_proj);
+            bool side = abs(xa) < ch, cap = psq < cr * cr;
+            if (side && cap) { if (ch - abs(xa) < cr - sqrt(psq)) side = false; else cap = false; }
+            if (cap && !side) {
+                vec3 no = cax * (xa > 0.0 ? 1.0 : -1.0);   // 端面の外向き法線
+                float cd = dot(pos1 - (pos2 + no * ch), no);
+                if (cd < pair_margin + r1) {
+                    float sd = cd - r1;
+                    vec3 cp = pos1 - no * (sd * 0.5 + r1);
+                    MJMLX_EMIT(cp, -no, sd);
+                }
+            } else {
+                vec3 q; float r2c;
+                if (side) { q = pos2 + a_proj; r2c = cr; }
+                else { q = pos2 + cax * (xa > 0.0 ? ch : -ch) + p_proj * (cr / sqrt(psq)); r2c = 0.0; }
+                vec3 cd3 = q - pos1;
+                float cl = length(cd3);
+                vec3 nn = cl > 1e-12 ? cd3 / cl : vec3(1.0, 0.0, 0.0);
+                float sd = cl - r1 - r2c;
+                if (sd < pair_margin) {
+                    vec3 cp = pos1 + nn * (r1 + 0.5 * sd);
+                    MJMLX_EMIT(cp, nn, sd);
+                }
+            }
+        } else
         // 球-球 / 球-カプセル / カプセル-カプセル: MuJoCo mjc_SphereSphere/SphereCapsule/CapsuleCapsule相当の解析接触。法線はgeom1->geom2、平行カプセルは重なり区間の両端で最大2点。
         if ((t1 == 2 || t1 == 3) && (t2 == 2 || t2 == 3)) {
             float r1 = size1.x, r2 = size2.x;
@@ -795,6 +838,81 @@ for (int p = 0; p < NUM_PAIRS; p++) {
             c_dist=-pen; has_contact=true;
         }
         //GJK_END
+        // 貫入側は本物のEPAで法線・深さ・接触点を求める(上の14方向探索は粗く、平らな面の接触点が面の端に飛んで横向きのトルクを生んでいた)。
+        // GJKの最終四面体から多面体を広げ、原点に最も近い面が動かなくなったら、その面上の重心座標で両geom上の最近点を出す。退化したら上の結果のまま。
+        if (gjk_overlap) {
+            vec3 ev[24], eA[24], eB[24];
+            int ef[144];
+            vec3 efn[48]; float efd[48];
+            int nf = 0, nvv = 4;
+            for (int k = 0; k < 4; k++) { ev[k] = sdiff[k]; eA[k] = sa_pts[k]; eB[k] = sb_pts[k]; }
+            {
+                int tri[12] = int[](0,1,2, 0,3,1, 0,2,3, 1,3,2);
+                for (int f = 0; f < 4; f++) {
+                    vec3 fnn; float fdd; bool fl;
+                    if (mjmlx_epa_face(ev[tri[f*3]], ev[tri[f*3+1]], ev[tri[f*3+2]], fnn, fdd, fl)) {
+                        ef[nf*3] = tri[f*3]; ef[nf*3+1] = fl ? tri[f*3+2] : tri[f*3+1]; ef[nf*3+2] = fl ? tri[f*3+1] : tri[f*3+2];
+                        efn[nf] = fnn; efd[nf] = fdd; nf++;
+                    }
+                }
+            }
+            for (int it = 0; it < 24 && nf >= 4; it++) {
+                int bf = 0;
+                for (int f = 1; f < nf; f++) if (efd[f] < efd[bf]) bf = f;
+                vec3 en = efn[bf];
+                vec3 esa = SUPPORT1(en), esb = SUPPORT2(-en);
+                vec3 esp = esa - esb;
+                if (msl_dot(esp, en) - efd[bf] < 1e-5 || nvv >= 24) break;
+                ev[nvv] = esp; eA[nvv] = esa; eB[nvv] = esb;
+                int nvi = nvv; nvv++;
+                int he[64]; int nh = 0;
+                for (int f = nf - 1; f >= 0; f--) {
+                    if (msl_dot(efn[f], esp - ev[ef[f*3]]) > 1e-7) {
+                        for (int e = 0; e < 3; e++) {
+                            int u = ef[f*3+e], v = ef[f*3+(e+1)%3];
+                            bool found = false;
+                            for (int h = 0; h < nh; h++) if (he[h*2] == v && he[h*2+1] == u) { he[h*2] = he[(nh-1)*2]; he[h*2+1] = he[(nh-1)*2+1]; nh--; found = true; break; }
+                            if (!found && nh < 32) { he[nh*2] = u; he[nh*2+1] = v; nh++; }
+                        }
+                        nf--;
+                        for (int k = 0; k < 3; k++) ef[f*3+k] = ef[nf*3+k];
+                        efn[f] = efn[nf]; efd[f] = efd[nf];
+                    }
+                }
+                for (int h = 0; h < nh && nf < 48; h++) {
+                    vec3 fnn; float fdd; bool fl;
+                    int i0 = he[h*2], i1 = he[h*2+1];
+                    if (mjmlx_epa_face(ev[i0], ev[i1], ev[nvi], fnn, fdd, fl)) {
+                        ef[nf*3] = i0; ef[nf*3+1] = fl ? nvi : i1; ef[nf*3+2] = fl ? i1 : nvi;
+                        efn[nf] = fnn; efd[nf] = fdd; nf++;
+                    }
+                }
+                if (nf < 4) break;
+            }
+            if (nf >= 4) {
+                int bf = 0;
+                for (int f = 1; f < nf; f++) if (efd[f] < efd[bf]) bf = f;
+                int i0 = ef[bf*3], i1 = ef[bf*3+1], i2 = ef[bf*3+2];
+                vec3 fa = ev[i0], fb = ev[i1], fc = ev[i2];
+                vec3 pp = efn[bf] * efd[bf];
+                vec3 q0 = fb - fa, q1 = fc - fa, q2 = pp - fa;
+                float d00 = msl_dot(q0, q0), d01 = msl_dot(q0, q1), d11 = msl_dot(q1, q1), d20 = msl_dot(q2, q0), d21 = msl_dot(q2, q1);
+                float den = d00 * d11 - d01 * d01;
+                if (abs(den) > 1e-14) {
+                    float bv = (d11 * d20 - d01 * d21) / den, bw2 = (d00 * d21 - d01 * d20) / den;
+                    float bu = 1.0 - bv - bw2;
+                    bu = max(bu, 0.0); bv = max(bv, 0.0); bw2 = max(bw2, 0.0);
+                    float bs = bu + bv + bw2;
+                    bu /= bs; bv /= bs; bw2 /= bs;
+                    vec3 wa = eA[i0] * bu + eA[i1] * bv + eA[i2] * bw2;
+                    vec3 wb = eB[i0] * bu + eB[i1] * bv + eB[i2] * bw2;
+                    vec3 cp = (wa + wb) * 0.5;
+                    c_pos[0] = cp.x; c_pos[1] = cp.y; c_pos[2] = cp.z;
+                    c_norm[0] = efn[bf].x; c_norm[1] = efn[bf].y; c_norm[2] = efn[bf].z;
+                    c_dist = -efd[bf]; has_contact = true;
+                }
+            }
+        }
         #undef SUPPORT1
         #undef SUPPORT2
         }

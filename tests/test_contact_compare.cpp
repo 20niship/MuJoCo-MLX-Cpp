@@ -24,6 +24,7 @@ std::vector<Scn> scenarios() {
     const char* CAP = "<geom type='capsule' size='0.05 0.15'/>";
     const char* BOX = "<geom type='box' size='0.1 0.08 0.06'/>";
     const char* CYL = "<geom type='cylinder' size='0.08 0.1'/>";
+    const char* CYL_W = "<geom type='cylinder' size='0.08 0.1'/>";
     const char* ELL = "<geom type='ellipsoid' size='0.1 0.07 0.05'/>";
     return {
         {"sphere_sphere_oblique", two(fb("0 0 1", "0 0 0", SPH), fb("0.12 0.05 1.08", "0 0 0", SPH))},
@@ -65,6 +66,19 @@ std::vector<Scn> scenarios() {
         {"box_capsule_upright", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.19", "0 0 0", CAP))},
         {"box_capsule_inside", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.03", "0 70 0", CAP))},
         {"box_cylinder", two(fb("0 0 0", "0 0 0", BOX), fb("0.02 0 0.15", "0 0 0", CYL))},
+        // world固定のcylinderの上/縁/側面に乗る球・楕円体・cylinder(issue #53)。法線(1->2)・distがCと一致すること
+        {"sphere_cylinder_top", two(CYL_W, fb("0.03 0 0.19", "0 0 0", SPH))},
+        {"sphere_cylinder_edge", two(CYL_W, fb("0.14 0 0.17", "0 0 0", SPH))},
+        {"sphere_cylinder_edge_yaw", two(CYL_W, fb("0.1 0.1 0.17", "0 0 0", SPH))},
+        {"sphere_cylinder_side", two(CYL_W, fb("0.17 0 0.02", "0 0 0", SPH))},
+        {"sphere_cylinder_inside", two(CYL_W, fb("0.05 0.02 0.04", "0 0 0", SPH))},
+        {"sphere_cylinder_tilted", two("<geom type='cylinder' size='0.08 0.1' euler='20 30 0'/>", fb("0.03 0 0.17", "0 0 0", SPH))},
+        {"ellipsoid_cylinder_top", two(CYL_W, fb("0.03 0 0.14", "0 0 0", ELL))},
+        {"ellipsoid_cylinder_edge", two(CYL_W, fb("0.13 0 0.12", "0 30 0", ELL))},
+        {"cylinder_cylinder_world_top", two(CYL_W, fb("0.03 0 0.19", "0 0 0", CYL))},
+        {"cylinder_cylinder_edge", two(CYL_W, fb("0.12 0 0.17", "0 20 0", CYL))},
+        {"cylinder_cylinder_side", two(CYL_W, fb("0.15 0 0.0", "0 0 0", CYL))},
+        {"sphere_bigcylinder_top", two("<geom type='cylinder' size='0.15 0.05'/>", fb("0.03 0.02 0.1", "0 0 0", "<geom type='sphere' size='0.0501'/>"))},
         {"mesh_mesh", "<mujoco><option gravity='0 0 0'/><asset><mesh name='c' vertex='-.1 -.1 -.1  .1 -.1 -.1  -.1 .1 -.1  .1 .1 -.1  -.1 -.1 .1  .1 -.1 .1  -.1 .1 .1  .1 .1 .1'/></asset><worldbody>"
             "<body><freejoint/><geom type='mesh' mesh='c'/></body><body pos='0.03 0.02 0.19' euler='0 0 20'><freejoint/><geom type='mesh' mesh='c'/></body></worldbody></mujoco>"},
         {"cylinder_cylinder", two(fb("0 0 0", "0 0 0", CYL), fb("0.03 0 0.19", "0 0 0", CYL))},
