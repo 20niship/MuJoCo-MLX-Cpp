@@ -252,6 +252,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_mjcf_flags tests/test_mjcf_flags.cpp)
+    target_link_libraries(test_mjcf_flags PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_mjcf_flags PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_hfield_contact tests/test_hfield_contact.cpp)
     target_link_libraries(test_hfield_contact PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_hfield_contact PRIVATE
@@ -605,6 +612,15 @@ if(MJMLX_BUILD_TESTS)
         add_test(NAME gpu_vs_cpu_flag_${_name} COMMAND test_gpu_vs_cpu ${_M}/flag_${_name}.xml --seconds 1.5 --tol-joint 1e-3 --tol-pos 1e-3 --tol-rot 1e-2 ${_t})
         set_tests_properties(gpu_vs_cpu_flag_${_name} PROPERTIES LABELS "correctness")
     endforeach()
+
+    # SITE / SLIDERCRANK transmission(gearの6成分、refsiteの有無、cranklength)。ctrl=sinでCPUと軌道比較。
+    foreach(_name site_gear6 site_gear_mix site_refsite slidercrank)
+        add_test(NAME gpu_vs_cpu_${_name} COMMAND test_gpu_vs_cpu ${_M}/${_name}.xml --seconds 1.5 --ctrl sin --tol-joint 1e-3)
+        set_tests_properties(gpu_vs_cpu_${_name} PROPERTIES LABELS "correctness")
+    endforeach()
+    # 未対応機能(BODY adhesion等)の警告と sensor disable
+    add_test(NAME gpu_vs_cpu_mjcf_flags COMMAND test_mjcf_flags)
+    set_tests_properties(gpu_vs_cpu_mjcf_flags PROPERTIES LABELS "correctness")
 
     # 関節の actuatorfrcrange/actuatorfrclimited(関節に作用するactuator力の合計のクランプ)。ctrl最大で飽和させ、クランプ有り(_on)/無し(_off)をhinge/slideでCPUと比較する。
     foreach(_name hinge_on hinge_off slide_on slide_off)

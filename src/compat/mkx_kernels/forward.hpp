@@ -13,6 +13,7 @@
 #include "rand_flags.hpp"
 #include "fluid.hpp"
 #include "tendon.hpp"
+#include "site_trn.hpp"
 
 // MuJoCo-MLX-Cpp
 // make_forward_source(CRB法での質量行列組み立て+RNEでのqfrc_bias算出)の逐語GLSL移植。mkxにはMuJoCoのModel型が無いため、元コードがポインタで直接読んでいたモデル定数はホスト配列を引数で渡す設計にした。act_bias1/act_bias2は元のMSLでも本体未参照の死んだ定数のため省略、初期化子リスト`{a,b,c}`はGLSL非対応のため`TYPE[](a,b,c)`構文に置換した。
@@ -66,6 +67,7 @@ struct ActLimits {
   // 関節のactuatorfrcrange: (dof, lo, hi)。関節に作用するactuator力の合計(qfrc_actuator)をクランプする。無ければ空でコードは出ない。
   struct DofFrc { int dof; float lo, hi; };
   std::vector<DofFrc> dof_frc;
+  std::vector<SiteAct> site;  // SITE/SLIDERCRANK transmission(無ければ空)
 };
 
 inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, int njnt, float dt, std::array<float, 3> gravity, const std::vector<int>& body_parentid, const std::vector<int>& body_rootid, const std::vector<float>& body_mass, const std::vector<float>& body_inertia,
@@ -487,10 +489,12 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
       ss << "}\n";
     }
   }
+  const bool has_site = nu > 0 && lim && !lim->site.empty();
   if(nu > 0) {
+    if(has_site) emit_site_actuators(ss, lim->site, nv, has_muscle);
     // tendon transmissionのactuatorは長さ・速度・momentをtendonのlength/velocity/Jから取る(spatialは時変)。
     ss << "for (int di=0;di<NV;di++) {\n"
-       << "  float fa = 0.0f;\n"
+       << "  float fa = " << (has_site ? "qs[di]" : "0.0f") << ";\n"
        << "  for (int ai=0;ai<NU;ai++) {\n"
        << "    float mom = act_moment[ai*NV+di];\n";
     if(ten_act) ss << "    int tn = act_ten[ai];\n"
@@ -579,6 +583,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
   std::vector<std::string> in_names = {"xipos", "ximat", "xanchor", "xaxis", "xmat", "qpos", "qvel", "ctrl", "act_moment"};
   std::vector<std::string> out_names = {"qM_out", "qfrc_smooth_out", "subtree_com_out", "cinert_out", "cvel_out", "qfrc_actuator_out", "scratch", "cdof_out"};
   std::string header = muscle_header;
+  if(has_site && site_needs_rotvec(lim->site)) header += detail_site::rotvec_glsl();
   if(has_ten) {
     out_names.push_back("ten_out");
     if(th->has_spatial) {
@@ -586,6 +591,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
       header += tendon_glsl_header(*th);
     }
   }
+  if(has_site && !(has_ten && th->has_spatial)) in_names.push_back("xpos");  // spatial tendonが居ればそちらで入力済み
   header += fluid_glsl_header(fluid);
   if(r_base) for(const char* n : {"mass_scale", "com_delta", "gain_scale"}) in_names.push_back(n);
   if(r_base && !free_dofs.empty()) in_names.push_back("drag_k");

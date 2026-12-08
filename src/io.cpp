@@ -411,6 +411,7 @@ static Model convert_model(mjModel* m) {
         model.actuator_dyntype = to_mx_i(m->actuator_dyntype, (int)m->nu);
         model.actuator_dynprm = to_mx_f2(m->actuator_dynprm, (int)m->nu, 10);
         model.actuator_gear = to_mx_f2(m->actuator_gear, (int)m->nu, 6);
+        model.actuator_cranklength = to_mx_f(m->actuator_cranklength, (int)m->nu);
         model.actuator_ctrllimited = to_mx_byte(m->actuator_ctrllimited, (int)m->nu);
         model.actuator_ctrlrange = to_mx_f2(m->actuator_ctrlrange, (int)m->nu, 2);
         model.actuator_forcelimited = to_mx_byte(m->actuator_forcelimited, (int)m->nu);
@@ -562,13 +563,28 @@ static void validate_model(const mjModel* m) {
     // CYLINDER geom collision is now supported (Phase 3.2)
 
     // Check for unsupported actuator types
-    bool has_tendon_trn = false, has_site_trn = false;
+    // SITE/SLIDERCRANKはforwardカーネルでmomentを計算して対応済み。BODY(adhesion)は、その時点の接触のヤコビアン(mj_transmissionが衝突後に作る)が要るが、
+    // バッチGPUパイプラインはforward -> 衝突 -> ソルバの順で、forwardカーネルの時点では接触が無いので対応しない(力ゼロになる)。
+    bool has_body_trn = false, site_vel_term = false;
     for (int i = 0; i < m->nu; i++) {
-        if (m->actuator_trntype[i] == mjTRN_TENDON) has_tendon_trn = true;
-        if (m->actuator_trntype[i] == mjTRN_SITE) has_site_trn = true;
+        if (m->actuator_trntype[i] == mjTRN_BODY) has_body_trn = true;
+        if (m->actuator_trntype[i] == mjTRN_SITE || m->actuator_trntype[i] == mjTRN_SLIDERCRANK)
+            site_vel_term |= m->actuator_gainprm[mjNGAIN * i + 2] != 0 || m->actuator_biasprm[mjNBIAS * i + 2] != 0;
     }
-    if (has_site_trn && m->nsite == 0)
-        fprintf(stderr, "[mjmlx WARNING] Model has SITE transmission but no sites -- actuator will produce zero force.\n");
+    if (has_body_trn)
+        fprintf(stderr, "[mjmlx WARNING] Model has BODY (adhesion) transmission actuators -- unsupported in the batched path (the moment needs this step's contact Jacobians, which the forward kernel runs before collision); these actuators produce zero force.\n");
+    if (site_vel_term && (m->opt.integrator == mjINT_IMPLICIT || m->opt.integrator == mjINT_IMPLICITFAST))
+        fprintf(stderr, "[mjmlx WARNING] SITE/SLIDERCRANK actuators with velocity gain/bias terms under integrator=implicit/implicitfast -- the implicit derivative of those terms is not included (the force itself is computed correctly).\n");
+    for (int i = 0; i < m->nu && m->ntendon > 0; i++)
+        if (m->actuator_trntype[i] == mjTRN_TENDON && m->tendon_actfrclimited[m->actuator_trnid[2 * i]]) {
+            fprintf(stderr, "[mjmlx WARNING] Model has tendon actuatorfrcrange (tendon_actfrclimited) -- unsupported in the batched path; the total actuator force on the tendon is not clamped.\n");
+            break;
+        }
+    for (int j = 0; j < m->njnt; j++)
+        if (m->jnt_actgravcomp[j] && m->ngravcomp > 0) {
+            fprintf(stderr, "[mjmlx WARNING] Model has joint actuatorgravcomp -- unsupported in the batched path (gravcomp is applied as a passive force, so actuatorfrcrange clamping and qfrc_actuator readings differ from MuJoCo).\n");
+            break;
+        }
     // 標準dyntype(none/integrator/filter/filterexact/muscle)のactnumは<=1。actnum>1になるのはUSER dyntype(mjcb_act_dynコールバック)だけ。
     for (int i = 0; i < m->nu; i++)
         if (m->actuator_dyntype[i] == mjDYN_USER || m->actuator_actnum[i] > 1) {

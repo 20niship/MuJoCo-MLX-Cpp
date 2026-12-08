@@ -173,6 +173,7 @@ struct Model {
     // Actuator properties
     mx::array actuator_trntype = mx::array({});
     mx::array actuator_trnid = mx::array({});
+    mx::array actuator_cranklength = mx::array({});  // SLIDERCRANK transmissionのロッド長
     mx::array actuator_gaintype = mx::array({});
     mx::array actuator_gainprm = mx::array({});
     mx::array actuator_biastype = mx::array({});

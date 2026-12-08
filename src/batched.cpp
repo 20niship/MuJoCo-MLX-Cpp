@@ -246,11 +246,18 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
         auto gp = m.actuator_gainprm.data<float>();
         auto bp = m.actuator_biasprm.data<float>();
         int ncol = (int)m.actuator_gainprm.shape(1);
+        // MuJoCoはgaintype=FIXEDならgainprm[0]だけ、biastype=NONEならbiasprm全体を使わない(prmに値が残っていても無視)。MUSCLEは下で別に処理する。
+        const bool have_types = m.actuator_gaintype.size() > 0 && m.actuator_biastype.size() > 0;
+        if (have_types) mx::eval(m.actuator_gaintype, m.actuator_biastype);
         for (int i = 0; i < nu; i++) {
+            const int gtp = have_types ? m.actuator_gaintype.data<int>()[i] : (int)GainType::AFFINE;
+            const int btp = have_types ? m.actuator_biastype.data<int>()[i] : (int)BiasType::AFFINE;
             k.act_gain0[i] = gp[i * ncol];
-            k.act_bias0[i] = bp[i * ncol];
-            if (ncol > 1) { k.act_gain1[i] = gp[i * ncol + 1]; k.act_bias1[i] = bp[i * ncol + 1]; }
-            if (ncol > 2) { k.act_gain2[i] = gp[i * ncol + 2]; k.act_bias2[i] = bp[i * ncol + 2]; }
+            if (btp != (int)BiasType::NONE) k.act_bias0[i] = bp[i * ncol];
+            if (ncol > 1 && gtp != (int)GainType::FIXED) k.act_gain1[i] = gp[i * ncol + 1];
+            if (ncol > 1 && btp != (int)BiasType::NONE) k.act_bias1[i] = bp[i * ncol + 1];
+            if (ncol > 2 && gtp != (int)GainType::FIXED) k.act_gain2[i] = gp[i * ncol + 2];
+            if (ncol > 2 && btp != (int)BiasType::NONE) k.act_bias2[i] = bp[i * ncol + 2];
         }
     }
 
@@ -301,6 +308,49 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
                     k.act_dofadr[ai] = jda_ptr[ji];
                 }
             }
+        }
+    }
+
+    // SITE(4) / SLIDERCRANK(2) transmission: momentが状態依存なのでforwardカーネル内で計算する(該当actuatorが無ければ何も生成しない)
+    if (nu > 0 && m.actuator_trntype.size() > 0 && m.nsite > 0) {
+        mx::eval(m.actuator_trntype, m.actuator_trnid, m.actuator_gear, m.actuator_cranklength, m.site_bodyid, m.site_pos, m.site_quat);
+        const int* trnt = m.actuator_trntype.data<int>(); const int* trnid = m.actuator_trnid.data<int>();
+        const float* gear = m.actuator_gear.data<float>(); const float* crank = m.actuator_cranklength.data<float>();
+        const int* sbody = m.site_bodyid.data<int>(); const float* spos = m.site_pos.data<float>(); const float* squat = m.site_quat.data<float>();
+        std::vector<int> last_dof(nb, -1);
+        for (int di = 0; di < nv; di++) last_dof[dbid_ptr[di]] = di;
+        auto chain = [&](int body) {  // bodyの運動に効くdof(最も近いdof持ちの祖先から、dof木を根まで)
+            std::vector<int> v;
+            int b = body;
+            while (b > 0 && last_dof[b] < 0) b = k.body_parentid[b];
+            if (b <= 0) return v;
+            for (int d = last_dof[b]; d >= 0; d = dpar_ptr[d]) v.push_back(d);
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        auto fill = [&](int site, int& body, int& root, float* pos, float* mat, std::vector<int>& dofs) {
+            body = sbody[site]; root = broot_ptr[body];
+            for (int c = 0; c < 3; c++) pos[c] = spos[site * 3 + c];
+            const float w = squat[site * 4], x = squat[site * 4 + 1], y = squat[site * 4 + 2], z = squat[site * 4 + 3];
+            const float n = std::sqrt(w * w + x * x + y * y + z * z), r = n > 0 ? 1.0f / n : 1.0f;
+            const float qw = w * r, qx = x * r, qy = y * r, qz = z * r;
+            const float R[9] = {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy),
+                                2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx),
+                                2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy)};
+            for (int c = 0; c < 9; c++) mat[c] = R[c];
+            dofs = chain(body);
+        };
+        for (int ai = 0; ai < nu; ai++) {
+            if (trnt[ai] != 2 && trnt[ai] != 4) continue;
+            mkx_kernels::SiteAct s;
+            s.ai = ai; s.slider = trnt[ai] == 2;
+            for (int c = 0; c < 6; c++) s.gear[c] = gear[ai * 6 + c];
+            s.crank = crank[ai];
+            fill(trnid[ai * 2], s.body0, s.root0, s.pos0, s.mat0, s.dofs0);
+            const int id1 = trnid[ai * 2 + 1];
+            s.has_ref = !s.slider && id1 >= 0;
+            if (s.slider || s.has_ref) fill(id1, s.body1, s.root1, s.pos1, s.mat1, s.dofs1);
+            k.act_lim.site.push_back(std::move(s));
         }
     }
 
@@ -760,6 +810,7 @@ struct BatchedStepContext {
     mx::array make_m_mask = mx::zeros({1});
     mx::array act_moment = mx::zeros({1});
     int fwd_scratch_per_env = 0;
+    bool fwd_site_xpos = false;  // forwardカーネルがSITE/SLIDERCRANK用のxposを別入力で要る
     mkx_kernels::TendonHost ten;  // tendonが無ければnten=0(GLSLは従来と同一)
     mx::array ten_lim_tab = mx::zeros({1});
     mx::array ten_fric_tab = mx::zeros({1});
@@ -1009,6 +1060,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.body_dofs, fc.jnt_dofadr0,
             fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
             fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er ? er->flags : 0, er ? er->free_dof : std::vector<int>{}, &fc.act_lim, fluid_host.on ? &fluid_host : nullptr);
+        ctx->fwd_site_xpos = fwd_nu > 0 && !fc.act_lim.site.empty() && !ctx->ten.has_spatial;
         ctx->uses_gpu_forward = true;
     }
 
@@ -1390,6 +1442,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         fwd_shapes.push_back({B * mkx_kernels::tendon_scratch_floats(ctx->ten.nten, nv)});
                         if (ctx->ten.has_spatial) { fwd_in.push_back(mx::flatten(xpos)); fwd_in.push_back(mx::flatten(kin[7])); fwd_in.push_back(mx::flatten(kin[8])); }
                     }
+                    if (ctx->fwd_site_xpos) fwd_in.push_back(mx::flatten(xpos));  // SITE/SLIDERCRANK actuatorのsite位置用(spatial tendonが居れば上で入力済み)
                     if (ctx->er) {
                         const int rf = ctx->er->flags;
                         if (rf & mkx_kernels::DR_BASE) { fwd_in.push_back(ctx->er->mass_a); fwd_in.push_back(ctx->er->com_a); fwd_in.push_back(ctx->er->gain_a); if (ctx->er->nfree > 0) fwd_in.push_back(ctx->er->drag_a); }
