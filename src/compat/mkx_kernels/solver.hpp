@@ -515,8 +515,16 @@ barrier();
      << (no_contact ? "const int ncon = 0;  // contact無効: 接触行は作らない(コンパイラが接触のループを畳む)\n" : "int ncon = int(contact_count_in[bid]);\n")
      << "int nefc = " << neq_all + nfl_eff + ntfl_eff << ";\n\n";
 
+  // DR_JOINT_LIMIT: limit行のsolref/solimpをenv別バッファ(jl_sr[(env*(NLIM+NBLIM)+行)*7+k])から読む。無効ならGLSLは従来と同じ。
+  const auto jl = [&](std::string t) {
+    if(!(rand & DR_JOINT_LIMIT)) return t;
+    std::string v;
+    for(int k = 0; k < 7; k++) v += std::string(k ? ", " : "") + "jl_sr[(bid*uint(NLIM+" + (nblim > 0 ? "NBLIM" : "0") + ")+uint(lp/13))*7u+" + std::to_string(k) + "u]";
+    for(size_t i = t.find("lim_tab[lp+5], lim_tab[lp+6]"); i != std::string::npos; i = t.find("lim_tab[lp+5], lim_tab[lp+6]")) t.replace(i, strlen("lim_tab[lp+5], lim_tab[lp+6], lim_tab[lp+7], lim_tab[lp+8], lim_tab[lp+9], lim_tab[lp+10], lim_tab[lp+11]"), v);
+    return t;
+  };
   if(nlim > 0) {
-    ss << R"GLSL(
+    ss << jl(R"GLSL(
 for (int li = 0; li < NLIM; li++) {
     if (nefc >= MAX_EFC_N - 4) break;
     int lp = li * 13;
@@ -539,13 +547,13 @@ for (int li = 0; li < NLIM; li++) {
         nefc++;
     }
 }
-)GLSL";
+)GLSL");
   }
 
   if(nblim > 0) {
     // ballのcone limit(mj_instantiateLimit): quat0(単位)からの回転ベクトルの大きさ angle について dist = range[1]-angle。J = -axis(関節ローカルの3dof)。
     // 行は lim_tab の hinge/slide 行(NLIM本)の直後に同じ13float形式で並ぶ(dofは先頭dof、loは未使用)。NBLIM>0のモデルにだけ生成する。
-    ss << R"GLSL(
+    ss << jl(R"GLSL(
 for (int bi = 0; bi < NBLIM; bi++) {
     if (nefc >= MAX_EFC_N - 4) break;
     int lp = (NLIM + bi) * 13;
@@ -572,7 +580,7 @@ for (int bi = 0; bi < NBLIM; bi++) {
         nefc++;
     }
 }
-)GLSL";
+)GLSL");
   }
 
   if(ntlim > 0) {
@@ -1242,6 +1250,7 @@ if (tid == 0u) {
   if(eq_toggle) in_names.push_back("eq_act_in");
   if(rand & DR_BASE) in_names.push_back("fric_scale");
   if(rand & DR_CONTACT) in_names.push_back("con_sr");
+  if(rand & DR_JOINT_LIMIT) in_names.push_back("jl_sr");
   if(rand & DR_INVWEIGHT) { in_names.push_back("body_iw"); in_names.push_back("mass_scale"); }
   return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, ss.str(), header);
 }
