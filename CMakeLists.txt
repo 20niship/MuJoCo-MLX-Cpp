@@ -445,6 +445,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_env_rand_limit_damping tests/test_env_rand_limit_damping.cpp)
+    target_link_libraries(test_env_rand_limit_damping PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_env_rand_limit_damping PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_env_rand_geom_size tests/test_env_rand_geom_size.cpp)
     target_link_libraries(test_env_rand_geom_size PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_env_rand_geom_size PRIVATE
@@ -548,6 +555,9 @@ if(MJMLX_BUILD_TESTS)
     # env別ランダム化の拡張(damping/armature/stiffness/重力/接触solref,solimp/invweight近似)。dof系と重力はmjModelを同じ編集にしたMuJoCo Cと、接触系は同じ値をXMLに書いたGPUと比較
     add_test(NAME env_rand_ext COMMAND test_env_rand_ext ${_M}/env_rand_ext.xml)
     add_test(NAME env_rand_geom_size COMMAND test_env_rand_geom_size)
+    # env別のjoint limit solref/solimp、tendon damping、actuator dampingを、同じ値に編集したmjModelのMuJoCo Cと比べる
+    add_test(NAME gpu_vs_cpu_env_rand_limit_damping COMMAND test_env_rand_limit_damping ${_M}/env_rand_limit_damping.xml)
+    set_tests_properties(gpu_vs_cpu_env_rand_limit_damping PROPERTIES LABELS "correctness")
     add_test(NAME gpu_vs_cpu_humanoid COMMAND test_gpu_vs_cpu ${_M}/humanoid.xml 1e-4 1e-3 1.0)
     add_test(NAME gpu_vs_cpu_high_dof COMMAND test_gpu_vs_cpu ${_M}/high_dof_tree.xml 0.5 0.5 3.0)
     add_test(NAME gpu_vs_cpu_contact_stress COMMAND test_gpu_vs_cpu ${_M}/contact_stress.xml 1e-2 5e-2 0.5)
