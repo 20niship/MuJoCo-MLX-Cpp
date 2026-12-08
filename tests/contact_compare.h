@@ -36,7 +36,10 @@ inline std::vector<Con> gpu_contacts(const mjModel* m, const mjData* d) {
         if (m->geom_type[g1] > m->geom_type[g2]) std::swap(g1, g2);
         pr.push_back({g1, g2});
         float mg = (float)std::max(m->geom_margin[a], m->geom_margin[b]);
-        pd.insert(pd.end(), {(float)g1, (float)g2, (float)m->geom_type[g1], (float)m->geom_type[g2], mg, 1e6f});
+        // 本番(batched.cpp)と同じ rbound_sum = 両geomのrbound + margin。planeは1e6。rboundの枝刈りの不具合を検出できるよう固定値にしない。
+        auto rbo = [&](int g) { return m->geom_type[g] == mjGEOM_PLANE ? 1e6f : (float)m->geom_rbound[g]; };
+        float rb = rbo(g1) + rbo(g2) + mg;
+        pd.insert(pd.end(), {(float)g1, (float)g2, (float)m->geom_type[g1], (float)m->geom_type[g2], mg, rb});
     }
     std::vector<Con> out;
     if (pr.empty()) return out;

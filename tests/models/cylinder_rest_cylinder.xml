@@ -1,0 +1,11 @@
+<mujoco model="cylinder_rest_cylinder">
+  <!-- world 固定の cylinder の上に free の cylinder を落とす。MuJoCo C では上面で静止する(issue #53)。nv=6 -->
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom name="cyl" type="cylinder" size="0.15 0.05" pos="0 0 0.05"/>
+    <body name="obj" pos="0.03 0.02 0.3">
+      <freejoint/>
+      <geom type='cylinder' size='0.04 0.03'/>
+    </body>
+  </worldbody>
+</mujoco>
