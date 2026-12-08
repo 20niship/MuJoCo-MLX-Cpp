@@ -605,6 +605,12 @@ if(MJMLX_BUILD_TESTS)
         add_test(NAME gpu_vs_cpu_flag_${_name} COMMAND test_gpu_vs_cpu ${_M}/flag_${_name}.xml --seconds 1.5 --tol-joint 1e-3 --tol-pos 1e-3 --tol-rot 1e-2 ${_t})
         set_tests_properties(gpu_vs_cpu_flag_${_name} PROPERTIES LABELS "correctness")
     endforeach()
+
+    # 関節の actuatorfrcrange/actuatorfrclimited(関節に作用するactuator力の合計のクランプ)。ctrl最大で飽和させ、クランプ有り(_on)/無し(_off)をhinge/slideでCPUと比較する。
+    foreach(_name hinge_on hinge_off slide_on slide_off)
+        add_test(NAME gpu_vs_cpu_actfrc_${_name} COMMAND test_gpu_vs_cpu ${_M}/actfrc_${_name}.xml --seconds 1.5 --ctrl max --tol-joint 1e-3 --tol-pos 1e-3)
+        set_tests_properties(gpu_vs_cpu_actfrc_${_name} PROPERTIES LABELS "correctness")
+    endforeach()
     # 等式拘束 connect(4節リンクの閉ループ+worldへのball)/ weld(アーム先端のボディ+worldへのweld, torquescale)のGPUバッチ vs MuJoCo C(mj_step)。
     # --min-effect: 等式無効のMuJoCo Cと十分違う(GPUが拘束を無視していない)こと。inactiveはactive=falseが壊れていない確認。
     add_test(NAME equality_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --min-effect 0.05)

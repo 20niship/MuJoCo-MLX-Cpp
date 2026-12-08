@@ -366,6 +366,8 @@ static Model convert_model(mjModel* m) {
         model.jnt_dofadr = to_mx_i(m->jnt_dofadr, (int)m->njnt);
         model.jnt_range = to_mx_f2(m->jnt_range, (int)m->njnt, 2);
         model.jnt_limited = to_mx_byte(m->jnt_limited, (int)m->njnt);
+        model.jnt_actfrclimited = to_mx_byte(m->jnt_actfrclimited, (int)m->njnt);
+        model.jnt_actfrcrange = to_mx_f2(m->jnt_actfrcrange, (int)m->njnt, 2);
         model.jnt_axis = to_mx_f2(m->jnt_axis, (int)m->njnt, 3);
         model.jnt_pos = to_mx_f2(m->jnt_pos, (int)m->njnt, 3);
         model.jnt_stiffness = to_mx_f(m->jnt_stiffness, (int)m->njnt);

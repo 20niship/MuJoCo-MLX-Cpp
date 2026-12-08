@@ -273,6 +273,14 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
         }
     }
 
+    if (nu > 0 && m.jnt_actfrclimited.size() > 0) {
+        mx::eval(m.jnt_actfrclimited, m.jnt_actfrcrange);
+        auto fl = m.jnt_actfrclimited.data<int>();
+        auto fr = m.jnt_actfrcrange.data<float>();
+        for (int j = 0; j < njnt; j++)
+            if (fl[j]) k.act_lim.dof_frc.push_back({jda_ptr[j], fr[j * 2], fr[j * 2 + 1]});
+    }
+
     k.act_gear.assign(std::max(nu, 1), 0.0f);
     k.act_qposadr.assign(std::max(nu, 1), 0);
     k.act_dofadr.assign(std::max(nu, 1), 0);

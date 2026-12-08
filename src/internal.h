@@ -144,6 +144,8 @@ struct Model {
     mx::array jnt_dofadr = mx::array({});
     mx::array jnt_range = mx::array({});
     mx::array jnt_limited = mx::array({});
+    mx::array jnt_actfrclimited = mx::array({});  // 関節に作用するアクチュエータ力の合計のクランプ(mj_fwdActuation)
+    mx::array jnt_actfrcrange = mx::array({});
     mx::array jnt_axis = mx::array({});
     mx::array jnt_pos = mx::array({});
     mx::array jnt_stiffness = mx::array({});

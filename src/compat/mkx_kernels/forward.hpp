@@ -63,6 +63,9 @@ struct ActLimits {
   bool ctrl = false, force = false;
   std::vector<MuscleAct> muscle;
   std::vector<float> ctrl_lo, ctrl_hi, force_lo, force_hi;
+  // 関節のactuatorfrcrange: (dof, lo, hi)。関節に作用するactuator力の合計(qfrc_actuator)をクランプする。無ければ空でコードは出ない。
+  struct DofFrc { int dof; float lo, hi; };
+  std::vector<DofFrc> dof_frc;
 };
 
 inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, int njnt, float dt, std::array<float, 3> gravity, const std::vector<int>& body_parentid, const std::vector<int>& body_rootid, const std::vector<float>& body_mass, const std::vector<float>& body_inertia,
@@ -513,6 +516,9 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
        << "  }\n"
        << "  qfrc_actuator_out[uint(di)*NBATCH+bid] = fa;\n"
        << "}\n";
+    // MuJoCo mj_fwdActuation: qfrc_actuator を joint の actuatorfrcrange でクランプ(関節の先頭dofのみ)
+    if(lim) for(const auto& c : lim->dof_frc)
+      ss << "qfrc_actuator_out[uint(" << c.dof << ")*NBATCH+bid] = clamp(qfrc_actuator_out[uint(" << c.dof << ")*NBATCH+bid], " << fmt_float(c.lo) << "f, " << fmt_float(c.hi) << "f);\n";
   } else {
     ss << "for (int di=0;di<NV;di++) qfrc_actuator_out[uint(di)*NBATCH+bid] = 0.0f;\n";
   }
