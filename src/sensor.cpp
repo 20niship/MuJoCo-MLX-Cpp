@@ -194,6 +194,7 @@ struct SensorCtx {
     std::shared_ptr<mjModel> mj;  // needs_rne用のモデルコピー
     std::shared_ptr<mjData> mjd;
     bool needs_contacts = false;  // touchがあるときstepが接触配列を出す
+    bool disabled = false;        // <flag sensor="disable"/>: sensordataは常に0
     std::vector<RayGeom> ray_geoms;  // rangefinderがあるときだけ
     std::vector<std::array<int, 2>> pair_bodies;  // 衝突ペア番号 -> (body1, body2)。touchの絞り込み用(初回に作る)
 
@@ -210,12 +211,15 @@ std::shared_ptr<SensorCtx> make_sensor_ctx(const mjModel* m, int num_envs) {
     if (!m || m->nsensor == 0) return nullptr;
     auto ctx = std::make_shared<SensorCtx>();
     ctx->B = num_envs;
+    ctx->nsensordata = m->nsensordata;
+    if (m->opt.disableflags & mjDSBL_SENSOR) { ctx->disabled = true; return ctx; }  // MuJoCoはmj_sensor*を呼ばず sensordata は0のまま(次元は保つ)
     ctx->nbody = m->nbody;
     ctx->nq = m->nq;
     ctx->nv = m->nv;
     ctx->nsensordata = m->nsensordata;
     ctx->dt = (float)m->opt.timestep;
-    for (int i = 0; i < 3; i++) { ctx->gravity[i] = (float)m->opt.gravity[i]; ctx->magnetic[i] = (float)m->opt.magnetic[i]; }
+    const bool no_gravity = m->opt.disableflags & mjDSBL_GRAVITY;
+    for (int i = 0; i < 3; i++) { ctx->gravity[i] = no_gravity ? 0.0f : (float)m->opt.gravity[i]; ctx->magnetic[i] = (float)m->opt.magnetic[i]; }
     ctx->body_rootid.assign(m->body_rootid, m->body_rootid + m->nbody);
     ctx->fresh.assign(num_envs, 1.0f);
 
@@ -455,6 +459,7 @@ struct EnvKin {
 
 void sensor_compute(SensorCtx& ctx, const BatchedSim& sim, std::vector<float>& out) {
     const int B = ctx.B, nsd = ctx.nsensordata;
+    if (ctx.disabled) { out.assign((size_t)B * nsd, 0.0f); return; }
     const mx::array& in_qpos = ctx.in_qpos ? *ctx.in_qpos : sim.qpos;
     const mx::array& in_qvel = ctx.in_qvel ? *ctx.in_qvel : sim.qvel;
     bool use_prev = ctx.needs_prev && ctx.have_cur && ctx.prev_xpos.has_value();

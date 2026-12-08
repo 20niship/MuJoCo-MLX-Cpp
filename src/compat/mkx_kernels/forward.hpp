@@ -435,11 +435,14 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
   // ═══ Phase E: passive, actuation, qfrc_smooth ═══
   ss << "// Phase E: passive, actuation, qfrc_smooth\n";
 
+  // spring/damperが全dofで0(モデルが持たない/disable flag)なら、その項のコードを出さない。
+  const bool any_stiff = std::any_of(dof_stiffness.begin(), dof_stiffness.end(), [](float x) { return x != 0.0f; });
+  const bool any_damp = std::any_of(dof_damping.begin(), dof_damping.end(), [](float x) { return x != 0.0f; });
   ss << "for (int di=0;di<NV;di++) {\n"
-     << "  float f = 0.0f;\n"
-     << "  if (dof_stiff[di] != 0.0f) f -= dof_stiff[di] KSC(di) * (qpos[q_off+dof_qa[di]] - qpos_spr[dof_qa[di]]);\n"
-     << "  if (dof_damp[di] != 0.0f) f -= dof_damp[di] DSC(di) * qvel[v_off+di];\n"
-     << "  scratch[SCR_IDX(S_PASS+di)] = f;\n"
+     << "  float f = 0.0f;\n";
+  if(any_stiff) ss << "  if (dof_stiff[di] != 0.0f) f -= dof_stiff[di] KSC(di) * (qpos[q_off+dof_qa[di]] - qpos_spr[dof_qa[di]]);\n";
+  if(any_damp) ss << "  if (dof_damp[di] != 0.0f) f -= dof_damp[di] DSC(di) * qvel[v_off+di];\n";
+  ss << "  scratch[SCR_IDX(S_PASS+di)] = f;\n"
      << "}\n";
   if(has_ten) emit_tendon_passive(ss, *th, nv);
 

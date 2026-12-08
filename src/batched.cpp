@@ -143,6 +143,9 @@ static mkx_kernels::TendonHost build_tendon_host(const Model& m) {
     th.wprm = to_f(m.wrap_prm);
     th.stiffness = to_f(m.tendon_stiffness);
     th.damping = to_f(m.tendon_damping);
+    // spring/damper無効時は0にする(emit_tendon_passiveは0の項を出さない。implicitのtendon減衰もこのthから作る)
+    if (m.opt.disableflags & DisableBit::SPRING) std::fill(th.stiffness.begin(), th.stiffness.end(), 0.0f);
+    if (m.opt.disableflags & DisableBit::DAMPER) std::fill(th.damping.begin(), th.damping.end(), 0.0f);
     th.lengthspring = to_f(mx::flatten(m.tendon_lengthspring));
     th.jnt_qposadr = to_i(m.jnt_qposadr);
     th.jnt_dofadr = to_i(m.jnt_dofadr);
@@ -190,11 +193,14 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
     auto broot_ptr = m.body_rootid.data<int>();
 
     ForwardHostConsts k;
+    const bool dis_gravity = m.opt.disableflags & DisableBit::GRAVITY;
+    const bool dis_spring = m.opt.disableflags & DisableBit::SPRING;
+    const bool dis_damper = m.opt.disableflags & DisableBit::DAMPER;
     k.body_parentid.assign(bpar_ptr, bpar_ptr + nb);
     k.body_rootid.assign(broot_ptr, broot_ptr + nb);
     k.body_mass.assign(bmass_ptr, bmass_ptr + nb);
     k.body_gravcomp.assign(nb, 0.0f);
-    if (m.ngravcomp > 0 && m.body_gravcomp.size() > 0) {
+    if (m.ngravcomp > 0 && m.body_gravcomp.size() > 0 && !dis_gravity) {
         mx::eval(m.body_gravcomp);
         auto gc_ptr = m.body_gravcomp.data<float>();
         k.body_gravcomp.assign(gc_ptr, gc_ptr + nb);
@@ -202,7 +208,9 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
     k.body_inertia.assign(binert_ptr, binert_ptr + nb * 3);
     k.dof_bodyid.assign(dbid_ptr, dbid_ptr + nv);
     k.dof_parentid.assign(dpar_ptr, dpar_ptr + nv);
+    // disable flag(gravity/spring/damper)に応じてモデル定数側で0にする。カーネルは非零の項だけ生成する(forward.hpp)ので、無効時は該当コードが出ない。
     k.dof_damping.assign(ddamp_ptr, ddamp_ptr + nv);
+    if (dis_damper) std::fill(k.dof_damping.begin(), k.dof_damping.end(), 0.0f);
 
     k.dof_armature.assign(nv, 0.0f);
     if (m.dof_armature.size() > 0) {
@@ -211,7 +219,7 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
     }
 
     k.dof_stiffness.assign(nv, 0.0f);
-    if (m.jnt_stiffness.size() > 0) {
+    if (m.jnt_stiffness.size() > 0 && !dis_spring) {
         mx::eval(m.jnt_stiffness);
         auto jstiff_ptr = m.jnt_stiffness.data<float>();
         for (int j = 0; j < njnt; j++) {
@@ -347,7 +355,7 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
         k.dof_rotaxis[i] = rotax;
     }
 
-    if (m.opt.gravity.size() > 0) {
+    if (m.opt.gravity.size() > 0 && !dis_gravity) {
         mx::eval(m.opt.gravity);
         auto gp = m.opt.gravity.data<float>();
         k.gravity = {gp[0], gp[1], gp[2]};
@@ -756,6 +764,7 @@ struct BatchedStepContext {
     // Collision kernel
     std::optional<KernelFn> collision_kernel;
     bool uses_gpu_collision = false;
+    mx::array zero_con = mx::zeros({1}), zero_cnt = mx::zeros({1});  // contact無効でソルバだけ走るときに渡す空の接触バッファ
     mx::array coll_pair_data = mx::zeros({1});
     mx::array coll_hf_data = mx::zeros({1});  // hfield標高(hfieldがあるモデルだけ衝突カーネルに渡す)
     bool coll_has_hfield = false;
@@ -873,6 +882,8 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     const bool is_rk4 = (m.opt.integrator == IntegratorType::RK4);
     // RK4は陽的(mj_RungeKuttaは陰的dampingを使わない)なので、euler系カーネルのqaccをそのまま各段の加速度として使えるよう陰的dampingは入れない。
     const bool euler_damp_off = ((m.opt.integrator == IntegratorType::EULER) && (m.opt.disableflags & DisableBit::EULERDAMP)) || is_rk4;
+    const bool damper_off = m.opt.disableflags & DisableBit::DAMPER;  // MuJoCoのmj_EulerSkipも damper無効なら陰的dampingを使わない
+    if (damper_off) { std::fill(damp_vals.begin(), damp_vals.end(), 0.0f); std::fill(damp_joint.begin(), damp_joint.end(), 0.0f); }
     if (euler_damp_off) { std::fill(damp_vals.begin(), damp_vals.end(), 0.0f); std::fill(damp_joint.begin(), damp_joint.end(), 0.0f); }
 
     // mujoco本家のimplicit/implicitfast(mj_implicitSkip https://github.com/google-deepmind/mujoco/blob/71d430c71f8593a977136485e81314ec19a66e7e/src/engine/engine_forward.c#L1799)は (M - h*D) qacc = qfrc_smooth + qfrc_constraint を解く。
@@ -899,7 +910,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
                     for (int j = 0; j < num; j++) tens[t].dofs.push_back(th.jnt_dofadr[th.wobj[adr + j]]);
             }
         }
-        if (m.nu > 0 && m.actuator_biastype.size() > 0) {
+        if (m.nu > 0 && m.actuator_biastype.size() > 0 && !(m.opt.disableflags & DisableBit::ACTUATION)) {
             mx::eval(m.actuator_biastype, m.actuator_biasprm, m.actuator_gaintype, m.actuator_gainprm,
                      m.actuator_trntype, m.actuator_trnid, m.actuator_gear, m.actuator_ctrllimited, m.actuator_ctrlrange);
             auto biastype_ptr = m.actuator_biastype.data<int32_t>();
@@ -980,8 +991,10 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         ForwardHostConsts fc = extract_forward_host_consts(m);
         ctx->ten = build_tendon_host(m);
         const mkx_kernels::FluidHost fluid_host = build_fluid_host(m);
+        // actuation無効: nu=0で生成するとアクチュエータ力のコード(gain/bias/clamp/muscle)は一切出ない(qfrc_actuator=0)
+        const int fwd_nu = (m.opt.disableflags & DisableBit::ACTUATION) ? 0 : m.nu;
         ctx->forward_kernel = mkx_kernels::make_forward_kernel(
-            m.nbody, m.nv, m.nq, m.nu, m.njnt, m.opt.timestep, fc.gravity,
+            m.nbody, m.nv, m.nq, fwd_nu, m.njnt, m.opt.timestep, fc.gravity,
             fc.body_parentid, fc.body_rootid, fc.body_mass, fc.body_inertia,
             fc.dof_bodyid, fc.dof_parentid, fc.dof_damping, fc.dof_armature,
             fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
@@ -991,8 +1004,12 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         ctx->uses_gpu_forward = true;
     }
 
+    // disable flag: contactまたはconstraint無効なら衝突カーネルは作らず、(constraint無効なら)ソルバも作らない。
+    const bool dis_constraint = m.opt.disableflags & DisableBit::CONSTRAINT;
+    const bool dis_contact = (m.opt.disableflags & DisableBit::CONTACT) || dis_constraint;
+
     // Build collision kernel (replaces vmap collision) whenever there's anything to collide.
-    if (m.cache.collision_pairs.size() > 0) {
+    if (m.cache.collision_pairs.size() > 0 && !dis_contact) {
         ctx->num_collision_pairs = (int)m.cache.collision_pairs.size();
 
         ctx->coll_pair_data = build_collision_pair_data(m);
@@ -1040,7 +1057,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     }
 
     // Build solver kernel (constraint construction + Newton solver) whenever there's anything to collide.
-    if (m.cache.collision_pairs.size() > 0) {
+    if (m.cache.collision_pairs.size() > 0 && !dis_constraint) {
         {
             auto lt = build_solver_limit_table(m, ctx->solver_nlim, ctx->solver_nblim);
             auto ft = build_solver_friction_table(m, ctx->solver_nfl);
@@ -1065,6 +1082,9 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             ctx->eq_toggle_in_kernel = et != nullptr && (ctx->solver_neq > 0 || !ctx->solver_cw.empty());
             if (!cwt.empty()) { ctx->solver_cw_tab = mx::array(cwt.data(), {(int)cwt.size()}, mx::float32); mx::eval(ctx->solver_cw_tab); }
         }
+        // contact無効で、他の拘束(limit/frictionloss/equality/tendon)も無ければソルバ自体を作らない
+        const bool solver_trivial = dis_contact && ctx->solver_nlim + ctx->solver_nblim + ctx->solver_nfl + ctx->solver_ntlim + ctx->solver_ntfl + ctx->solver_neq + ctx->solver_nteq == 0 && ctx->solver_cw.empty();
+        if (!solver_trivial) {
         const bool use_elliptic = solver_use_elliptic(m);
         int raw_si = (solver_iters_override > 0) ? solver_iters_override : std::max(m.opt.iterations, 1);
         // モデル既定のiterations(CPU厳密Cholesky向けに100等)はGPUのCGソルバでは過大なので3で頭打ちにする。呼び出し側がsolver_iterationsで明示した値は尊重する(接触が複数重なると3回では収束せず速度が発散する場合がある)。
@@ -1092,11 +1112,13 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL) || (m.opt.cone == ConeType::ELLIPTIC && !use_elliptic);  // 楕円錐非対応のモデルはピラミッド錐にフォールバック
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
-        ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV)
-                                           : mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
+        if (!dis_contact)  // 接触が無ければcfrc_ext(接触力のbody別合計)も不要
+            ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV)
+                                               : mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
         ctx->uses_gpu_solver = true;
+        }
     }
 
     return ctx;
@@ -1179,6 +1201,10 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
     if (mocap && !ctx->kin_kernel) throw std::runtime_error("mocap needs the GPU kinematics kernel");
     if (env_rand && !ctx->uses_gpu_forward) throw std::runtime_error("domain_rand needs the GPU forward kernel (the model must have collision pairs)");
     int B = num_envs;
+    if (ctx->uses_gpu_solver && !ctx->uses_gpu_collision) {  // contact無効でソルバだけ走る: 空の接触バッファを1度だけ作る
+        ctx->zero_con = mx::zeros({B * MAX_CONTACTS_PER_ENV * CONTACT_STRIDE}); ctx->zero_cnt = mx::zeros({B});
+        mx::eval(ctx->zero_con, ctx->zero_cnt);
+    }
 
     int nq = m.nq, nv = m.nv, nu = m.nu;
     int nb = m.nbody, nj = m.njnt, ng = m.ngeom;
@@ -1396,7 +1422,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 if (inv) return inverse_from_fwd(qM_flat, qfrc_smooth_flat, qfrc_actuator_out);
 
                 // ── Collision + Solver ──
-                if (ctx->uses_gpu_collision) {
+                if (ctx->uses_gpu_collision || ctx->uses_gpu_solver) {
                     // Collision kernel: detect contacts from geom transforms
                     // collisionは1スレッド=1envで自分のgeomを順に読むためAoS({B,ng,..})に転置して渡す(SoAのまま読むと成分ごとに別キャッシュラインになり遅い)。
                     auto geom_xpos_flat = mx::flatten(kin_view(7, ng * 3, {B, ng, 3}, true));
@@ -1404,7 +1430,8 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
 
                     int con_buf_sz = B * MAX_CONTACTS_PER_ENV * CONTACT_STRIDE;
                     std::vector<mx::array> coll;
-                    {
+                    if (!ctx->uses_gpu_collision) coll = {ctx->zero_con, ctx->zero_cnt};  // contact無効: 衝突はディスパッチしない
+                    else {
                         std::vector<mx::array> coll_in = {geom_xpos_flat, geom_xmat_flat,
                              ctx->coll_mesh_verts, ctx->coll_pair_data,
                              ctx->coll_mesh_vertadr, ctx->coll_mesh_vertnum,
@@ -1466,6 +1493,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         }
                         qfrc_constraint_flat = solver[0];
                         prof_stage("solver", solver);
+                        if (ctx->uses_gpu_collision) {
                         std::vector<mx::array> cfrc_in = {coll[0], coll[1], solver[2], ctx->solver_pair_props};
                         if (ctx->cfrc_wrench) { cfrc_in.push_back(mx::flatten(subtree_com_out)); cfrc_in.push_back(ctx->solver_body_rootid); }
                         if (want_con) { con_data_o = coll[0]; con_cnt_o = coll[1]; con_fn_o = solver[2]; }
@@ -1476,6 +1504,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         MX_MARK_PERSISTENT(cfrc_raw[0], owner);
                         cfrc_ext_flat = mx::fast::kernel_outputs(cfrc_raw)[0];
                         prof_stage("cfrc", {cfrc_ext_flat});
+                        }
                     } else {
                         qfrc_constraint_flat = mx::zeros({B * nv});
                     }
@@ -1720,6 +1749,7 @@ void EqToggle::upload() {
 // FILTER/FILTEREXACT/INTEGRATORのactuatorがあればactivationカーネルを作ってsim.act/act_stepを設定する。無ければ何もしない(追加コスト0)。
 static void setup_activation(BatchedSim& sim, const Model& m) {
     if (m.nu == 0 || m.na == 0 || m.actuator_dyntype.size() == 0 || m.actuator_actadr.size() == 0) return;
+    if (m.opt.disableflags & DisableBit::ACTUATION) return;  // MuJoCoはmj_fwdActuationを丸ごとスキップ(act_dot=0、actは進まない)
     mx::eval(m.actuator_dyntype, m.actuator_dynprm, m.actuator_actadr, m.actuator_actlimited, m.actuator_actearly, m.actuator_actrange, m.actuator_ctrllimited, m.actuator_ctrlrange);
     const int* dyn = m.actuator_dyntype.data<int>();
     const float* prm = m.actuator_dynprm.data<float>();
@@ -1856,7 +1886,7 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 er->ascale.assign((size_t)B * nv, 1.0f);
                 er->kscale.assign((size_t)B * nv, 1.0f);
                 er->grav.resize((size_t)B * 3);
-                for (int e = 0; e < B; e++) for (int k = 0; k < 3; k++) er->grav[e * 3 + k] = model->model.opt.gravity.size() > 0 ? (mx::eval(model->model.opt.gravity), model->model.opt.gravity.data<float>()[k]) : 0.0f;
+                for (int e = 0; e < B; e++) for (int k = 0; k < 3; k++) er->grav[e * 3 + k] = (model->model.opt.gravity.size() > 0 && !(model->model.opt.disableflags & mjmlx::DisableBit::GRAVITY)) ? (mx::eval(model->model.opt.gravity), model->model.opt.gravity.data<float>()[k]) : 0.0f;
                 // 接触solref/solimpの初期値: 最初の接触ペアの値(ペアが無ければMuJoCo既定)
                 float c0[7] = {0.02f, 1.0f, 0.9f, 0.95f, 0.001f, 0.5f, 2.0f};
                 model->model.init_cache();

@@ -51,19 +51,25 @@ typedef enum {
     MJMLX_SOLVER_NEWTON = 2,
 } MjmlxSolver;
 
-// Disable flags (matches MuJoCo mjtDisableBit)
+// Disable flags (MuJoCo mjtDisableBit と同じ値)。以前の値は mjtDisableBit とずれていた(PASSIVE=1<<5, GRAVITY=1<<6 など)ため修正した。
+// 旧 MJMLX_DISABLE_PASSIVE は MuJoCo 3.x の SPRING+DAMPER に相当するため、互換のため両方のビットを立てた値で残す。
 typedef enum {
     MJMLX_DISABLE_CONSTRAINT = 1 << 0,
     MJMLX_DISABLE_EQUALITY = 1 << 1,
     MJMLX_DISABLE_FRICTIONLOSS = 1 << 2,
     MJMLX_DISABLE_LIMIT = 1 << 3,
     MJMLX_DISABLE_CONTACT = 1 << 4,
-    MJMLX_DISABLE_PASSIVE = 1 << 5,
-    MJMLX_DISABLE_GRAVITY = 1 << 6,
-    MJMLX_DISABLE_CLAMPCTRL = 1 << 7,
-    MJMLX_DISABLE_WARMSTART = 1 << 8,
-    MJMLX_DISABLE_FILTERPARENT = 1 << 9,
-    MJMLX_DISABLE_ACTUATION = 1 << 10,
+    MJMLX_DISABLE_SPRING = 1 << 5,
+    MJMLX_DISABLE_DAMPER = 1 << 6,
+    MJMLX_DISABLE_PASSIVE = (1 << 5) | (1 << 6),
+    MJMLX_DISABLE_GRAVITY = 1 << 7,
+    MJMLX_DISABLE_CLAMPCTRL = 1 << 8,
+    MJMLX_DISABLE_WARMSTART = 1 << 9,
+    MJMLX_DISABLE_FILTERPARENT = 1 << 10,
+    MJMLX_DISABLE_ACTUATION = 1 << 11,
+    MJMLX_DISABLE_REFSAFE = 1 << 12,
+    MJMLX_DISABLE_SENSOR = 1 << 13,
+    MJMLX_DISABLE_EULERDAMP = 1 << 15,
 } MjmlxDisableFlag;
 
 // Model dimensions (returned by mjmlx_model_info)

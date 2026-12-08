@@ -596,6 +596,15 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME gpu_vs_cpu_equality_joint COMMAND test_gpu_vs_cpu ${_M}/equality_joint.xml --seconds 2 --ctrl sin --tol-joint 1e-2)
     add_test(NAME gpu_vs_cpu_equality_tendon COMMAND test_gpu_vs_cpu ${_M}/equality_tendon.xml --seconds 2 --ctrl sin --tol-joint 1e-3)
     set_tests_properties(gpu_vs_cpu_equality_joint gpu_vs_cpu_equality_tendon PROPERTIES LABELS "correctness")
+
+    # <option><flag> の disable(gravity/contact/spring/damper/actuation/constraint)。flag有り(_off)と無し(_on)をCPU MuJoCoの軌道と比較する。
+    foreach(_t "gravity_off;--bodies;box;--ctrl;sin" "gravity_on;--bodies;box;--ctrl;sin" "contact_off;--bodies;ball;--ctrl;sin" "contact_on;--bodies;ball;--ctrl;sin"
+               "spring_off" "damper_off" "passive_on" "actuation_off;--ctrl;max" "actuation_on;--ctrl;max"
+               "constraint_off;--bodies;box;--ctrl;max" "constraint_on;--bodies;box;--ctrl;max")
+        list(POP_FRONT _t _name)
+        add_test(NAME gpu_vs_cpu_flag_${_name} COMMAND test_gpu_vs_cpu ${_M}/flag_${_name}.xml --seconds 1.5 --tol-joint 1e-3 --tol-pos 1e-3 --tol-rot 1e-2 ${_t})
+        set_tests_properties(gpu_vs_cpu_flag_${_name} PROPERTIES LABELS "correctness")
+    endforeach()
     # 等式拘束 connect(4節リンクの閉ループ+worldへのball)/ weld(アーム先端のボディ+worldへのweld, torquescale)のGPUバッチ vs MuJoCo C(mj_step)。
     # --min-effect: 等式無効のMuJoCo Cと十分違う(GPUが拘束を無視していない)こと。inactiveはactive=falseが壊れていない確認。
     add_test(NAME equality_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --min-effect 0.05)
