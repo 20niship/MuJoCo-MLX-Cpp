@@ -1,0 +1,32 @@
+<mujoco model="site gear_mix">
+  <option timestep="0.002" solver="Newton" iterations="50" tolerance="1e-10"/>
+  <worldbody>
+    <body name="b1" pos="0 0 1">
+      <joint name="sx" type="slide" axis="1 0 0" damping="2"/>
+      <geom type="box" size="0.05 0.05 0.05" mass="1" contype="0" conaffinity="0"/>
+      <body name="b2" pos="0.2 0 0">
+        <joint name="hz" type="hinge" axis="0 0 1" damping="0.3"/>
+        <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" mass="0.5" contype="0" conaffinity="0"/>
+        <site name="refc" pos="0.1 0.05 0" euler="30 0 10"/>
+        <body name="b3" pos="0.3 0 0">
+          <joint name="hy" type="hinge" axis="0 1 0" damping="0.3"/>
+          <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" mass="0.5" contype="0" conaffinity="0"/>
+          <site name="tip" pos="0.3 0 0.02" euler="10 20 30"/>
+          <body name="b4" pos="0.3 0 0">
+            <joint name="hx" type="hinge" axis="1 0 0" damping="0.1"/>
+            <geom type="box" size="0.03 0.03 0.03" mass="0.3" contype="0" conaffinity="0"/>
+          </body>
+        </body>
+      </body>
+    </body>
+    <body name="r" pos="0.5 0.3 0.8">
+      <joint name="rz" type="slide" axis="0 0 1" damping="1"/>
+      <geom type="box" size="0.03 0.03 0.03" mass="0.3" contype="0" conaffinity="0"/>
+      <site name="refr" pos="0 0 0.1" euler="0 40 50"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <general site="tip" gear="1 2 3 0.5 0.2 0.1" ctrlrange="-10 10"/>
+    <general site="refc" gear="0.3 -1 0.5 0 0.4 -0.2" ctrlrange="-10 10"/>
+  </actuator>
+</mujoco>

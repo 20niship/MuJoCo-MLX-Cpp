@@ -1,0 +1,23 @@
+<mujoco model="flag spring_off">
+  <option timestep="0.002" solver="Newton" iterations="50" tolerance="1e-10"><flag spring="disable"/></option>
+  <worldbody>
+    <body name="a" pos="0 0 1">
+      <joint name="h" type="hinge" axis="0 1 0" ref="0.8" stiffness="5" springref="0.1" damping="0.2"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" mass="0.5" contype="0" conaffinity="0"/>
+      <body name="b" pos="0.3 0 0">
+        <joint name="h2" type="hinge" axis="0 1 0" stiffness="2" damping="0.1"/>
+        <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" mass="0.3" contype="0" conaffinity="0"/>
+      </body>
+    </body>
+    <body name="s" pos="1 0 1">
+      <joint name="sl" type="slide" axis="0 0 1" ref="0.2" stiffness="30" damping="1"/>
+      <geom type="box" size="0.05 0.05 0.05" mass="0.4" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+  <tendon>
+    <fixed name="t" stiffness="3" damping="0.3" springlength="0.1">
+      <joint joint="h" coef="1"/>
+      <joint joint="h2" coef="0.5"/>
+    </fixed>
+  </tendon>
+</mujoco>

@@ -1,0 +1,19 @@
+<mujoco model="slidercrank">
+  <option timestep="0.002" solver="Newton" iterations="50" tolerance="1e-10"/>
+  <worldbody>
+    <body name="carriage" pos="0 0 1">
+      <joint name="cz" type="slide" axis="0 0 1" damping="2"/>
+      <geom type="box" size="0.05 0.05 0.05" mass="1" contype="0" conaffinity="0"/>
+      <site name="slider" pos="0 0 0" euler="0 90 0"/>
+    </body>
+    <body name="crank" pos="0 0 1">
+      <joint name="hc" type="hinge" axis="0 1 0" damping="0.1"/>
+      <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02" mass="0.5" contype="0" conaffinity="0"/>
+      <site name="crankend" pos="0.2 0 0"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <general cranksite="crankend" slidersite="slider" cranklength="0.5" gear="2" ctrlrange="-10 10"/>
+    <general cranksite="crankend" slidersite="slider" cranklength="0.3" gear="0.5" gaintype="affine" biastype="affine" gainprm="3 0 0" biasprm="0 -3 0" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

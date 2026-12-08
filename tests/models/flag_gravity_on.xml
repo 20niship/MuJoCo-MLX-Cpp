@@ -1,0 +1,17 @@
+<mujoco model="flag gravity_on">
+  <option timestep="0.002" solver="Newton" iterations="50" tolerance="1e-10"></option>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <body name="box" pos="0 0 0.3" euler="20 10 0">
+      <freejoint/>
+      <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+    </body>
+    <body name="arm" pos="1 0 1">
+      <joint name="h" type="hinge" axis="0 1 0" ref="0.8" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" mass="0.5" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="h" gear="1" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

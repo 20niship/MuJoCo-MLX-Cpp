@@ -3,7 +3,7 @@
 // Usage: test_gpu_vs_cpu <model.xml> [tol_1step] [tol_10step] [tol_T]   (T=100, 誤差は全envのmax|diff|)
 //
 // 軌道モード(--seconds指定時): mesh付き実ロボット向け。決定的な入力で数秒走らせ、関節角と指定bodyのワールド位置・姿勢(mj_kinematics)のCPU/GPU差の最大値を閾値判定する。
-// Usage: test_gpu_vs_cpu <model.xml> --seconds S [--lift dz] [--ctrl zero|sin] [--bodies a,b,..]
+// Usage: test_gpu_vs_cpu <model.xml> --seconds S [--lift dz] [--ctrl zero|sin|max] [--bodies a,b,..]
 //          [--tol-joint rad] [--tol-pos m] [--tol-rot rad] [--dump file] [--fps 30]
 // --dumpはscripts/render_compare.py用: int32 nq, int32 nframes, float32 fps のあとにCPU qpos[nframes*nq], GPU qpos[nframes*nq]。
 
@@ -35,7 +35,7 @@ static std::vector<std::string> split_csv(const char* s) {
 
 static int run_trajectory(int argc, char** argv) {
     double seconds = 0, lift = 0, tol_joint = 1e-2, tol_pos = 1e-2, tol_rot = 1e-2, fps = 30;
-    bool ctrl_sin = false;
+    bool ctrl_sin = false, ctrl_max = false;
     const char* dump = nullptr;
     std::vector<std::string> bodies;
     for (int i = 2; i < argc; i++) {
@@ -43,7 +43,7 @@ static int run_trajectory(int argc, char** argv) {
         auto next = [&]() -> const char* { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", argv[i]); exit(1); } return argv[++i]; };
         if (a == "--seconds") seconds = atof(next());
         else if (a == "--lift") lift = atof(next());
-        else if (a == "--ctrl") ctrl_sin = std::string(next()) == "sin";
+        else if (a == "--ctrl") { std::string c = next(); ctrl_sin = c == "sin"; ctrl_max = c == "max"; }
         else if (a == "--bodies") bodies = split_csv(next());
         else if (a == "--tol-joint") tol_joint = atof(next());
         else if (a == "--tol-pos") tol_pos = atof(next());
@@ -69,7 +69,7 @@ static int run_trajectory(int argc, char** argv) {
         if (id < 0) { fprintf(stderr, "FAIL: body %s not found\n", n.c_str()); return 1; }
         body_ids.push_back(id);
     }
-    printf("nq=%d nv=%d nu=%d dt=%g T=%d floating=%d ctrl=%s lift=%g\n", nq, nv, nu, mj->opt.timestep, T, (int)floating, ctrl_sin ? "sin" : "zero", lift);
+    printf("nq=%d nv=%d nu=%d dt=%g T=%d floating=%d ctrl=%s lift=%g\n", nq, nv, nu, mj->opt.timestep, T, (int)floating, ctrl_sin ? "sin" : ctrl_max ? "max" : "zero", lift);
 
     MjmlxBatchedConfig cg = {};
     cg.num_envs = B; cg.use_gpu = 1; cg.integrator = MJMLX_INTEGRATOR_EULER;
@@ -100,6 +100,8 @@ static int run_trajectory(int argc, char** argv) {
     std::vector<float> dump_c, dump_g;
     double max_joint = 0, max_pos = 0, max_rot = 0;
     bool finite = true;
+    if (ctrl_max)  // 全actuatorにctrlrangeの上限(無ければ1)を一定で送る(力の飽和・clampの検証用)
+        for (int j = 0; j < nu; j++) for (int e = 0; e < B; e++) ctrl[e * nu + j] = mj->actuator_ctrllimited[j] ? (float)mj->actuator_ctrlrange[2 * j + 1] : 1.0f;
     for (int t = 1; t <= T; t++) {
         if (ctrl_sin && nu > 0) {
             // 位置サーボは現在の関節角(qpos0)を中心に、t=0でちょうど中心になる正弦波(ctrlrange幅の15%、トルク直接指令のmotorは3%)を送る。
