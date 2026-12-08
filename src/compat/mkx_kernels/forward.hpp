@@ -449,7 +449,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
   if(any_damp) ss << "  if (dof_damp[di] != 0.0f) f -= dof_damp[di] DSC(di) * qvel[v_off+di];\n";
   ss << "  scratch[SCR_IDX(S_PASS+di)] = f;\n"
      << "}\n";
-  if(has_ten) emit_tendon_passive(ss, *th, nv);
+  if(has_ten) emit_tendon_passive(ss, *th, nv, rand & DR_TENDON_DAMPING);
 
   const bool ten_act = has_ten && th->has_tendon_actuator;
   const bool has_muscle = nu > 0 && lim && !lim->muscle.empty();
@@ -599,6 +599,7 @@ inline mkx::fast::Kernel<> make_forward_kernel(int nb, int nv, int nq, int nu, i
   if(r_arm) in_names.push_back("dof_arm_scale");
   if(r_stiff) in_names.push_back("dof_stiff_scale");
   if(r_grav) in_names.push_back("gravity_v");
+  if(rand & DR_TENDON_DAMPING) in_names.push_back("ten_damp_scale");
   return mkx::fast::compute_kernel("mjmlx_forward", in_names, out_names, src, header);
 }
 

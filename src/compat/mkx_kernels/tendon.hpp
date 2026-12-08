@@ -357,7 +357,7 @@ inline void emit_tendon_phase(std::ostringstream& ss, const TendonHost& th, int 
 }
 
 // passive: tendonのバネ/ダンパ力を J^T f で S_PASSへ加算(S_PASSは先にdofごとのパッシブ力で初期化済みであること)。
-inline void emit_tendon_passive(std::ostringstream& ss, const TendonHost& th, int nv) {
+inline void emit_tendon_passive(std::ostringstream& ss, const TendonHost& th, int nv, bool rand_damp = false) {
   using detail_tendon::flt;
   const int row = tendon_row_floats(nv);
   for(int t = 0; t < th.nten; t++) {
@@ -372,7 +372,7 @@ inline void emit_tendon_passive(std::ostringstream& ss, const TendonHost& th, in
          << "  if (L_ > " << flt(hi) << ") f += " << flt(k) << " * (" << flt(hi) << " - L_);\n"
          << "  else if (L_ < " << flt(lo) << ") f += " << flt(k) << " * (" << flt(lo) << " - L_);\n";
     }
-    if(c != 0.0f) ss << "  f -= " << flt(c) << " * " << V << ";\n";
+    if(c != 0.0f) ss << "  f -= " << flt(c) << (rand_damp ? " * ten_damp_scale[" + std::to_string(t) + "u*NBATCH+bid]" : std::string()) << " * " << V << ";\n";
     ss << "  for (int d=0; d<NV; d++) scratch[SCR_IDX(S_PASS+d)] += scratch[SCR_IDX(S_TEN+" << t * row << "+2+d)] * f;\n}\n";
   }
 }

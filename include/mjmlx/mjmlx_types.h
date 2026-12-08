@@ -95,6 +95,7 @@ enum {
     MJMLX_DR_CONTACT = 32,    // 接触のsolref/solimp(全geom共通の値を設定する)
     MJMLX_DR_GEOM_SIZE = 128, // sphere/capsule/boxのsizeをenv別にする(衝突のみ。質量/慣性は連動しないのでMJMLX_DR_BASEのmass_scaleで別途指定する)
     MJMLX_DR_JOINT_LIMIT = 256, // joint limitのsolref/solimpを関節ごとにenv別にする(hinge/slide/ball。tendon limitは対象外)
+    MJMLX_DR_TENDON_DAMPING = 512, // tendonごとのdampingスケール(Euler/RK4のみ。implicit系は未対応)
     MJMLX_DR_INVWEIGHT = 64,  // 質量スケールから接触のinvweightを 1/mass_scale で近似更新する(MJMLX_DR_BASEが必要。mj_setConstの再計算ではない)
 };
 
