@@ -586,8 +586,8 @@ struct EnvRand {
     std::vector<float> dscale, ascale, kscale, grav, csr;
     mx::array dscale_a = mx::array({}), ascale_a = mx::array({}), kscale_a = mx::array({}), grav_a = mx::array({}), csr_a = mx::array({});
     int nten = 0;
-    std::vector<float> tdscale;  // DR_TENDON_DAMPING (B,nten)。GPUはSoA
-    mx::array tdscale_a = mx::array({});
+    std::vector<float> tdscale, adscale;  // DR_TENDON_DAMPING (B,nten) / DR_ACT_DAMPING (B,nu)。GPUはSoA
+    mx::array tdscale_a = mx::array({}), adscale_a = mx::array({});
     int nlimj = 0;  // DR_JOINT_LIMIT: limited関節の数(hinge/slide→ballの順)
     std::vector<float> jlsr;  // (B,nlimj,7) solref(2)+solimp(5)。solverがworkgroup=envで読む
     mx::array jlsr_a = mx::array({});
