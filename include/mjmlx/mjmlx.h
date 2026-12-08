@@ -15,8 +15,7 @@
 // MuJoCo-MLX-Cpp public C API (GPU engine).
 //
 // GPU-accelerated (Vulkan) batched MuJoCo physics.
-// Batched simulation (the single-env pipeline was removed)
-// and differentiable physics.
+// Batched simulation (the single-env pipeline was removed).
 //
 // All handles are opaque. Data exchange uses float* pointers
 // into GPU array storage (host-visible memory).
@@ -275,16 +274,6 @@ MJMLX_API int mjmlx_batched_raycast(MjmlxBatchedSim* sim, const float* pnt, cons
 // Evaluate qpos + qvel in a single GPU fence. Call before get_qpos/get_qvel to
 // avoid two sequential GPU syncs.
 MJMLX_API void mjmlx_batched_eval_state(const MjmlxBatchedSim* sim);
-
-// ============================================================
-// Differentiable simulation (for empowerment, model-based RL)
-// ============================================================
-
-// Batched gradient: compute Jacobians for all environments.
-// grad_out: float[num_envs * nv * nu]
-MJMLX_API void mjmlx_batched_grad_step(
-    MjmlxBatchedSim* sim,
-    float* grad_out);
 
 // ============================================================
 // Camera sensor (Vulkan, GPU batched sim only)

@@ -244,7 +244,7 @@ mjb_batched_step(sim, controls);
 const float* qpos = mjb_batched_get_qpos(sim, &n);
 ```
 
-`mjb.h` works with either backend; `mjmlx.h` is the lower-level GPU-only API (`mjmlx_batched_*`, sensors, camera, packed read-back `mjmlx_batched_set_pack_spec/get_pack`). **The single-env pipeline (`mjmlx_step`, `mjmlx_forward`, ...) was removed from the header; use the batched API** (a batch of 1 is fine). `mjmlx_batched_grad_step` is a stub; differentiable physics is not implemented. See the headers in [`include/mjmlx/`](include/mjmlx/).
+`mjb.h` works with either backend; `mjmlx.h` is the lower-level GPU-only API (`mjmlx_batched_*`, sensors, camera, packed read-back `mjmlx_batched_set_pack_spec/get_pack`). **The single-env pipeline (`mjmlx_step`, `mjmlx_forward`, ...) was removed from the header; use the batched API** (a batch of 1 is fine). See the headers in [`include/mjmlx/`](include/mjmlx/).
 
 ## What is supported
 
@@ -254,7 +254,7 @@ Batched GPU path, checked against MuJoCo C. Full matrix and known gaps: [CONFORM
 - Contacts: pyramidal friction, condim 3/4/6, margin/gap; plane/sphere/capsule/box/cylinder/ellipsoid/mesh (GJK/EPA), analytic sphere/capsule-box, SDF vs SDF/mesh/plane/sphere/capsule/ellipsoid/cylinder/box.
 - Constraints: joint limits, DOF friction loss, fixed and spatial tendons (limits, friction loss, wrap).
 - Gravity compensation, TENDON/SITE transmission, contact forces (`cfrc_ext`), 19 sensor types (IMU, frame, joint, actuator, subtreecom).
-- Not supported in the batched path: equality constraints, actuator activation dynamics (FILTER/INTEGRATOR/MUSCLE), heightfield contacts (cameras do render hfields), inverse dynamics, islands/noslip/sleep, differentiable physics.
+- Not supported in the batched path: equality constraints, actuator activation dynamics (FILTER/INTEGRATOR/MUSCLE), heightfield contacts (cameras do render hfields), inverse dynamics, islands/noslip/sleep.
 
 ## Layout
 

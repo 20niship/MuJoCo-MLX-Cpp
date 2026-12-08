@@ -139,11 +139,4 @@ MJMLX_API int mjmlx_get_nefc(const MjmlxData* data) {
   return data->data.nefc;
 }
 
-MJMLX_API void mjmlx_batched_grad_step(
-    MjmlxBatchedSim* sim,
-    float* grad_out) {
-  (void)sim; (void)grad_out;
-  // TODO: Phase 3 -- batched differentiable physics
-}
-
 }  // extern "C"

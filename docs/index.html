@@ -272,7 +272,7 @@ just check-video-export           # CPU | GPU side-by-side video</code></pre>
   <h2>What is and isn't supported</h2>
   <div class="grid">
     <div class="card"><h3>Supported (checked against MuJoCo C)</h3><p>free / ball / hinge / slide joints; Euler integration; pyramidal friction (condim 3/4/6); plane / sphere / capsule / box / cylinder / ellipsoid / mesh (GJK/EPA) and SDF contacts; joint limits; friction loss; fixed and spatial tendons; gravity compensation; TENDON / SITE transmission; 19 sensor types; RGB + depth cameras.</p></div>
-    <div class="card"><h3>Not supported (yet)</h3><p>Equality constraints, actuator activation dynamics (FILTER / INTEGRATOR / MUSCLE), RK4, heightfield contacts (cameras do render hfields), islands / noslip / sleep, per-env physical models, differentiable physics.</p></div>
+    <div class="card"><h3>Not supported (yet)</h3><p>Equality constraints, actuator activation dynamics (FILTER / INTEGRATOR / MUSCLE), RK4, heightfield contacts (cameras do render hfields), islands / noslip / sleep, per-env physical models.</p></div>
     <div class="card"><h3>Good to know</h3><p>Constraint rows are capped at 72 per env on the shared-memory solver path (contacts beyond that are dropped; Go2 is fine). Long contact-rich rollouts diverge from MuJoCo chaotically, so accuracy is judged per control step (Go2: 3.6e-5 rad mean).</p></div>
   </div>
   <p class="note">Full matrix: <a href="https://github.com/20niship/MuJoCo-MLX-Cpp/blob/main/CONFORMANCE.md">CONFORMANCE.md</a>. Design notes: <a href="https://github.com/20niship/MuJoCo-MLX-Cpp/blob/main/ARCHITECTURE.md">ARCHITECTURE.md</a>.</p>
