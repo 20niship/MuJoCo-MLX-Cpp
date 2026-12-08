@@ -398,7 +398,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
   bool has_spherical = pair_data_host == nullptr;
   for (int p = 0; pair_data_host && p < npairs; p++) {
     int a = int(pair_data_host[p * 6 + 2]), b = int(pair_data_host[p * 6 + 3]);
-    if ((a == 2 || a == 3) && (b == 2 || b == 3)) has_spherical = true;
+    if (((a == 2 || a == 3) && (b == 2 || b == 3)) || (a == 2 && b == 5)) has_spherical = true;
   }
   if (has_spherical) ss << "#define MJMLX_HAS_SPHERICAL\n";
   // plane vs capsule/cylinder/box の解析多点接触(MuJoCo mjc_PlaneCapsule/PlaneCylinder/PlaneBox相当)も、該当ペアがあるモデルだけ含める。
@@ -602,6 +602,38 @@ for (int p = 0; p < NUM_PAIRS; p++) {
 
         bool sphere_box = ((t1 == 2 || t1 == 3) && t2 == 6) || (t1 == 6 && (t2 == 2 || t2 == 3));
 #ifdef MJMLX_HAS_SPHERICAL
+        // 球-円柱: MuJoCo mjc_SphereCylinder相当。球中心の円柱軸への射影で 側面(球-球) / 端面(平面-球) / 縁(点-球) に分ける(GJK/EPAだと縁や貫入で法線・接触点がずれる)。
+        if (t1 == 2 && t2 == 5) {
+            float r1 = size1.x, cr = size2.x, ch = size2.y;
+            vec3 cax = vec3(R2[2], R2[5], R2[8]);
+            vec3 rel = pos1 - pos2;
+            float xa = dot(cax, rel);
+            vec3 a_proj = cax * xa, p_proj = rel - a_proj;
+            float psq = dot(p_proj, p_proj);
+            bool side = abs(xa) < ch, cap = psq < cr * cr;
+            if (side && cap) { if (ch - abs(xa) < cr - sqrt(psq)) side = false; else cap = false; }
+            if (cap && !side) {
+                vec3 no = cax * (xa > 0.0 ? 1.0 : -1.0);   // 端面の外向き法線
+                float cd = dot(pos1 - (pos2 + no * ch), no);
+                if (cd < pair_margin + r1) {
+                    float sd = cd - r1;
+                    vec3 cp = pos1 - no * (sd * 0.5 + r1);
+                    MJMLX_EMIT(cp, -no, sd);
+                }
+            } else {
+                vec3 q; float r2c;
+                if (side) { q = pos2 + a_proj; r2c = cr; }
+                else { q = pos2 + cax * (xa > 0.0 ? ch : -ch) + p_proj * (cr / sqrt(psq)); r2c = 0.0; }
+                vec3 cd3 = q - pos1;
+                float cl = length(cd3);
+                vec3 nn = cl > 1e-12 ? cd3 / cl : vec3(1.0, 0.0, 0.0);
+                float sd = cl - r1 - r2c;
+                if (sd < pair_margin) {
+                    vec3 cp = pos1 + nn * (r1 + 0.5 * sd);
+                    MJMLX_EMIT(cp, nn, sd);
+                }
+            }
+        } else
         // 球-球 / 球-カプセル / カプセル-カプセル: MuJoCo mjc_SphereSphere/SphereCapsule/CapsuleCapsule相当の解析接触。法線はgeom1->geom2、平行カプセルは重なり区間の両端で最大2点。
         if ((t1 == 2 || t1 == 3) && (t2 == 2 || t2 == 3)) {
             float r1 = size1.x, r2 = size2.x;
