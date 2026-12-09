@@ -570,6 +570,13 @@ if(MJMLX_BUILD_TESTS)
     endforeach()
     set_tests_properties(gpu_vs_cpu_humanoid gpu_vs_cpu_high_dof gpu_vs_cpu_contact_stress gpu_vs_cpu_ball_after_arm PROPERTIES LABELS "correctness")
 
+    # solverのwarmstart(前stepのqaccとqacc_smoothのコスト比較。issue #53)。iterationsを絞ると warmstart の有無でCPUの結果が変わる。有効ならCPUと関節角/位置が1e-3以内で一致する(無効だと2e-2〜6e-3ずれる)。
+    # disabledは <flag warmstart="disable"/>: GPUはwarmstartを使わない従来の0始点なので、qacc_smoothから始めるCPUとの差が大きい(緩い閾値の回帰検知)。
+    add_test(NAME gpu_vs_cpu_warmstart_box COMMAND test_gpu_vs_cpu ${_M}/warmstart_box.xml --seconds 1 --bodies box --tol-joint 1e-3 --tol-pos 1e-3)
+    add_test(NAME gpu_vs_cpu_warmstart_box_elliptic COMMAND test_gpu_vs_cpu ${_M}/warmstart_box_elliptic.xml --seconds 1 --bodies box --tol-joint 1e-3 --tol-pos 1e-3)
+    add_test(NAME gpu_vs_cpu_warmstart_box_disabled COMMAND test_gpu_vs_cpu ${_M}/warmstart_box_disabled.xml --seconds 1 --bodies box --tol-joint 1e-2 --tol-pos 5e-2 --tol-rot 0.5)
+    set_tests_properties(gpu_vs_cpu_warmstart_box gpu_vs_cpu_warmstart_box_elliptic gpu_vs_cpu_warmstart_box_disabled PROPERTIES LABELS "correctness")
+
     # ball関節のlimit(range[1]=最大角のcone制約)のGPUバッチ vs MuJoCo C。limit無効のCPUとも違うこと。
     add_test(NAME ball_limit COMMAND test_ball_limit ${_M}/ball_limit.xml)
 

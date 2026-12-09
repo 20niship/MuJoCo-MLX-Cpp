@@ -1,0 +1,15 @@
+<!-- warmstartの検証用: 傾けた箱+球を床に落とし、反復回数を絞った(iterations=1)Newtonソルバで接触を解く。warmstartの有無でCPUの結果が変わる設定(issue #53)。 -->
+<mujoco model="warmstart_box">
+  <option timestep="0.002" iterations="1" solver="Newton"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <body name="box" pos="0 0 0.3" euler="20 15 0">
+      <freejoint/>
+      <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+    </body>
+    <body name="slider" pos="0.5 0 0.5">
+      <joint type="slide" axis="0 0 1"/>
+      <geom type="sphere" size="0.05" mass="0.5"/>
+    </body>
+  </worldbody>
+</mujoco>

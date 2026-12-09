@@ -136,8 +136,10 @@ inline int solver_h_floats(int nv) { return std::max(nv * nv, 3 * nv); }
 // elliptic=true(楕円錐)は錐のHessian(3*max_efc)と錐パラメータ(3*max_efc)の領域を末尾に足す。
 inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false) { return solver_h_floats(nv) + max_efc * nv + 7 * max_efc + 5 * nv + 3 * nv * nv + (elliptic ? 6 * max_efc : 0); }
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false) {
   using namespace detail_solver;
+  if(warmstart && !solver_use_shared(nv)) warmstart = false;  // 共有メモリ版のみ対応(非共有版は従来どおり0始点)
+  if(warmstart) export_qacc = true;  // 次stepの初期値にするため、拘束が無いenvでもqaccを必ず書く
   const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : 1e-6f;
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : 1e-10f;  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効
   const float newton_tol = getenv("MJMLX_NTOL") ? (float)atof(getenv("MJMLX_NTOL")) : 1e-4f;  // Newton減少量(g.s)がtrace(M)のこの倍未満なら収束とみなす(CPUとの差は1e-4でも変わらない)。0で無効
@@ -865,10 +867,12 @@ if (nefc == 0 && !EXPORT_QACC) {
     return;
 }
 
+WS_INIT
 // qacc=0から始めるので M*qacc=0、J*qacc=0(Jaref=-aref)。行ごとに独立なので全スレッドで並列に更新する。
 Ma(int(tid)) = 0.0f;
 ELL_JINIT
 barrier(); memoryBarrierBuffer();
+WS_END
 
 { float s; JTF(s);
   grad(int(tid)) = Ma(int(tid)) - QFS(int(tid)) - s; }
@@ -1132,6 +1136,59 @@ if (tid == 0u) {
   {
     static const int sabl = getenv("MJMLX_SABL") ? atoi(getenv("MJMLX_SABL")) : 0;  // 計測用: 1=拘束構築直後、2=初期勾配直後でqfrc_constraint=0を書いて終了
     std::string body = ss.str();
+    {  // warmstart(MuJoCo mj_fwdConstraint): 前stepのqaccとqacc_smooth(=M^-1 qfrc_smooth)のコスト(Gauss+拘束)が小さい方を初期値にする。無効時はWS_*を消すだけで従来と同じGLSL
+      auto rep_all = [&](const std::string& key, const std::string& with) { for(size_t q = body.find(key); q != std::string::npos; q = body.find(key, q + with.size())) body.replace(q, key.size(), with); };
+      if(warmstart) {
+        // qacc_smooth: 拘束なしのコレスキー(kDirectSolveから拘束行とcone項を除き、右辺を qfrc_smooth にしたもの)。結果はsearch_dに入る。
+        std::string chol = kDirectSolve;
+        auto sub = [&](const std::string& a, const std::string& b) { size_t q = chol.find(a); if(q == std::string::npos) throw std::logic_error("mjmlx solver: warmstart用コレスキーの置換元が見つからない: " + a); for(; q != std::string::npos; q = chol.find(a, q + b.size())) chol.replace(q, a.size(), b); };
+        sub("r2 < nefc", "r2 < 0");
+        sub("ELL_HB", "");
+        sub("-grad(int(tid))", "QFS(int(tid))");
+        std::string cone_c;
+        if(elliptic) {
+          cone_c = "for (int ci2 = int(tid); ci2 < tg_ncp; ci2 += NV) { int r0_ = tg_crow0[ci2]; if (tg_crow0[ci2+1] - r0_ != 3) continue; float c_; vec3 f_; mat3 H_; vec3 p_ = CONE_P3(r0_);\n"
+                   "        cone_fh(p_, CONE_X(r0_), c_, f_, H_); cw += c_; cone_fh(p_, vec3(efc_force(r0_), efc_force(r0_+1), efc_force(r0_+2)), c_, f_, H_); cs += c_; }";
+        }
+        const std::string init = "{  // warmstart\nqacc(int(tid)) = qacc_prev_in[uint(int(tid))*NBATCH+bid];\nbarrier();\n" + chol + R"GLSL(
+barrier();
+{ float s = 0.0f; for (int j = 0; j < NV; j++) s += QMV(int(tid)*NV + j)*qacc(j); Ma(int(tid)) = s; }
+for (int r2 = int(tid); r2 < nefc; r2 += NV) {
+    float jw = 0.0f, js = 0.0f;
+    for (int j = 0; j < NV; j++) { float jj = J(r2,j); jw += jj*qacc(j); js += jj*search_d(j); }
+    Jaref(r2) = jw - efc_aref(r2); efc_force(r2) = js - efc_aref(r2);  // efc_forceは直後のEFC_REFRESHで上書きする一時領域
+}
+barrier();
+{
+    float cw = 0.5f*qacc(int(tid))*Ma(int(tid)) - qacc(int(tid))*QFS(int(tid));
+    float cs = -0.5f*search_d(int(tid))*QFS(int(tid));
+    for (int r2 = int(tid); r2 < nefc; r2 += NV) { cw += efc_cost(efc_D(r2), Jaref(r2), efc_floss(r2)); cs += efc_cost(efc_D(r2), efc_force(r2), efc_floss(r2)); }
+    )GLSL" + cone_c + R"GLSL(
+    sh_red[int(tid)] = cw; sh_red[NV+int(tid)] = cs;
+}
+barrier();
+float sw_ = 0.0f, ss_ = 0.0f;
+for (int i = 0; i < NV; i++) { sw_ += sh_red[i]; ss_ += sh_red[NV+i]; }
+barrier();
+if (!(sw_ < ss_)) {  // 同値/NaNはqacc_smooth側
+    qacc(int(tid)) = search_d(int(tid)); Ma(int(tid)) = QFS(int(tid));
+    for (int r2 = int(tid); r2 < nefc; r2 += NV) Jaref(r2) = efc_force(r2);
+}
+barrier();
+for (int r2 = int(tid); r2 < nefc; r2 += NV) EFC_REFRESH(r2);
+barrier();
+}
+)GLSL";
+        rep_all("WS_INIT", init);
+        size_t b0 = body.find("WS_END\n");  // 従来の0始点初期化(コメント行からWS_ENDまで)を除く
+        size_t e0 = body.find("// qacc=0から始めるので");
+        if(b0 == std::string::npos || e0 == std::string::npos || e0 > b0) throw std::logic_error("mjmlx solver: warmstart用の置換位置が見つからない");
+        body.erase(e0, b0 + 7 - e0);
+      } else {
+        rep_all("WS_INIT\n", "");
+        rep_all("WS_END\n", "");
+      }
+    }
     // cfrc_wrench: 接触ごとの法線力ではなく、ワールド座標の接触力(法線+摩擦)とトルク(ねじり/転がり)[F(3),T(3)]を書く。cfrc_ext(MuJoCo mj_rnePostConstraint)用で、無効なら従来のGLSLのまま。
     if(cfrc_wrench) {
       if(elliptic) throw std::logic_error("mjmlx: cfrc_wrench(接触wrench)は楕円錐に未対応(cone=pyramidalを使うこと)");
@@ -1252,6 +1309,7 @@ if (tid == 0u) {
   if(rand & DR_CONTACT) in_names.push_back("con_sr");
   if(rand & DR_JOINT_LIMIT) in_names.push_back("jl_sr");
   if(rand & DR_INVWEIGHT) { in_names.push_back("body_iw"); in_names.push_back("mass_scale"); }
+  if(warmstart) in_names.push_back("qacc_prev_in");
   return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, ss.str(), header);
 }
 

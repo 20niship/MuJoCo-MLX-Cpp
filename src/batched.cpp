@@ -840,6 +840,7 @@ struct BatchedStepContext {
     std::optional<KernelFn> solver_kernel;
     std::optional<KernelFn> cfrc_ext_kernel;
     bool uses_gpu_solver = false;
+    bool solver_warmstart = false;  // 前stepのqaccをsolverの初期値候補にする(カーネル生成時に決まる。無効ならGLSL/バッファとも従来と同じ)
     bool cfrc_wrench = false;  // cfrc_extに摩擦力とトルクを含める(solverが接触ごとの6Dを書く)
     mx::array solver_pair_props = mx::zeros({1});
     mx::array solver_body_dof_masks = mx::zeros({1});
@@ -1171,8 +1172,12 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
 
         bool use_pyramidal = (m.opt.cone == ConeType::PYRAMIDAL) || (m.opt.cone == ConeType::ELLIPTIC && !use_elliptic);  // 楕円錐非対応のモデルはピラミッド錐にフォールバック
         bool refsafe = (m.opt.disableflags & DisableBit::REFSAFE) == 0;
+        // warmstart(MuJoCoのqacc_warmstart)。disable warmstartを尊重する。共有メモリ版のsolverのみ。RK4は各段のqaccでqacc_warmstartが上書きされるため未対応。
+        // モデルのiterationsがGPUの上限(si)以内のときだけ有効にする: CPUもsiと同じ回数で打ち切るので始点の違いが結果に出る(warmstartで合う)。
+        // iterationsが多いモデルはCPUが収束するので始点に依らず、GPUは上限(3回)で打ち切るため衝突直後などでwarmstart(qacc_smooth始点)の方が収束が遅く、有効にすると悪化する(flag_gravity_on等)。
+        ctx->solver_warmstart = !(m.opt.disableflags & DisableBit::WARMSTART) && mkx_kernels::solver_use_shared(m.nv) && !is_rk4 && si >= std::max(m.opt.iterations, 1) && !(getenv("MJMLX_SOLVER_WARMSTART") && atoi(getenv("MJMLX_SOLVER_WARMSTART")) == 0);
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
         if (!dis_contact)  // 接触が無ければcfrc_ext(接触力のbody別合計)も不要
             ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV)
@@ -1255,9 +1260,10 @@ make_rk4_step(const std::shared_ptr<BatchedStepContext>& ctx, int B, int nq, int
 
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override, const void* owner,
-                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, std::shared_ptr<MocapBuf> mocap, bool cfrc_wrench, std::shared_ptr<EqToggle> eq_toggle) {
+                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, std::shared_ptr<MocapBuf> mocap, bool cfrc_wrench, std::shared_ptr<EqToggle> eq_toggle, bool* warmstart_out) {
     m.init_cache();
     auto ctx = build_context(m, solver_iterations_override, env_rand, mocap, cfrc_wrench, eq_toggle);
+    if (warmstart_out) *warmstart_out = ctx->solver_warmstart;
     if (mocap && !ctx->kin_kernel) throw std::runtime_error("mocap needs the GPU kinematics kernel");
     if (env_rand && !ctx->uses_gpu_forward) throw std::runtime_error("domain_rand needs the GPU forward kernel (the model must have collision pairs)");
     int B = num_envs;
@@ -1359,7 +1365,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             // 4番目の入力qacc(B,nv)があればinverse dynamicsモード: forwardの後、衝突/ソルバを走らせずにqfrc_inverseだけ返す。
             // MuJoCo mj_inverseの qfrc_inverse = M*qacc + qfrc_bias - qfrc_passive - qfrc_constraint は、forwardの qfrc_smooth = passive + actuator + applied - bias を使うと
             // M*qacc - qfrc_smooth + qfrc_actuator(+applied=0) になる(actuatorはctrlによらず相殺する)。拘束力(接触・limit・等式・frictionloss)は含めない(自由空間のみ)。
-            const bool inv = state.size() > 3;
+            const bool inv = state.size() > (ctx->solver_warmstart ? 4u : 3u);  // warmstart時は入力[3]がqacc_prevなので、inverseは5入力(末尾はダミー)
             auto inverse_from_fwd = [&](const mx::array& qM_soa, const mx::array& qsmooth_soa, const mx::array& qact_aos) {
                 auto M = mx::reshape(mx::transpose(mx::reshape(qM_soa, {nv * nv, B})), {B, nv, nv});
                 auto qsm = mx::transpose(mx::reshape(qsmooth_soa, {nv, B}));
@@ -1539,6 +1545,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                                 if (rf & mkx_kernels::DR_JOINT_LIMIT) solver_in.push_back(ctx->er->jlsr_a);
                                 if (rf & mkx_kernels::DR_INVWEIGHT) { solver_in.push_back(ctx->er->body_iw); solver_in.push_back(ctx->er->mass_a); }
                             }
+                            if (ctx->solver_warmstart) solver_in.push_back(mx::astype(mx::flatten(state[3]), mx::float32));  // 前stepのqacc(SoA)
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
                                 mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
@@ -1652,6 +1659,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 out.push_back(con_cnt_o ? *con_cnt_o : mx::zeros({0}));
                 out.push_back(con_fn_o ? *con_fn_o : mx::zeros({0}));
             }
+            if (ctx->solver_warmstart) out.push_back(have_solver_qacc ? solver_qacc : mx::zeros({B * nv}));  // 次stepのqacc_prev(位置固定のため必ず末尾)
             return out;
         };
         };
@@ -2017,7 +2025,8 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 handle->sim.mocap = mc;
             }
             handle->sim.compiled_step = mjmlx::make_batched_step(
-                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, handle->sim.mocap, config->cfrc_wrench != 0, handle->sim.eq_toggle);
+                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, handle->sim.mocap, config->cfrc_wrench != 0, handle->sim.eq_toggle, &handle->sim.solver_warmstart);
+            if (handle->sim.solver_warmstart) handle->sim.qacc_prev = mx::zeros({B * model->model.nv});
             handle->mj_model = model->mj_model;
             handle->sim.sensor = mjmlx::make_sensor_ctx(model->mj_model, B);
             mjmlx::setup_activation(handle->sim, model->model);
@@ -2075,7 +2084,7 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
             ctrl_eff = ar[0];
             s.act = ar[1];
         }
-        auto results = s.compiled_step({s.qpos, s.qvel, ctrl_eff});
+        auto results = s.solver_warmstart ? s.compiled_step({s.qpos, s.qvel, ctrl_eff, s.qacc_prev}) : s.compiled_step({s.qpos, s.qvel, ctrl_eff});
         s.qpos = results[0];
         s.qvel = results[1];
         if (results.size() > 2) s.xpos = results[2];
@@ -2087,6 +2096,7 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
         if (results.size() > 8) s.cfrc_ext = results[8];
         if (results.size() > 10) { s.overflow_coll = results[9]; s.overflow_solver = results[10]; }
         if (results.size() > 13) { s.con_data = results[11]; s.con_cnt = results[12]; s.con_fn = results[13]; }
+        if (s.solver_warmstart) s.qacc_prev = results.back();  // warmstart時のみ、次のqacc_prevを末尾に持つ
         if (warn_overflow_on()) check_overflow_warn(s);
     }
 }
@@ -2113,7 +2123,9 @@ MJMLX_API void mjmlx_batched_inverse(MjmlxBatchedSim* sim, const float* qacc_in,
     auto& s = sim->sim;
     mx::eval(s.qpos, s.qvel);
     auto qacc = mx::reshape(mx::array(qacc_in, {B * nv}, mx::float32), {B, nv});
-    auto r = s.compiled_step({s.qpos, s.qvel, mx::zeros({B, std::max(1, s.model->nu)}), qacc});
+    std::vector<mx::array> inv_in = {s.qpos, s.qvel, mx::zeros({B, std::max(1, s.model->nu)}), qacc};
+    if (s.solver_warmstart) inv_in.push_back(mx::zeros({1}));  // warmstart時はinverseを5入力で区別する
+    auto r = s.compiled_step(inv_in);
     mx::eval(r[0]);
     std::copy(r[0].data<float>(), r[0].data<float>() + (size_t)B * nv, qfrc_out);
 }
@@ -2573,6 +2585,16 @@ MJMLX_API void mjmlx_batched_eval_state(const MjmlxBatchedSim* sim) {
     mx::eval({sim->sim.qpos, sim->sim.qvel});
 }
 
+// mj_resetData/mj_resetDataKeyframe と同じく、リセットするenvのqacc_warmstartを0に戻す(qacc_prevはSoA: i*B+env)
+static void ws_reset(mjmlx::BatchedSim& s, const int* mask) {
+    if (!s.solver_warmstart) return;
+    const int B = s.num_envs, nv = s.model->nv;
+    std::vector<float> keep(B);
+    for (int i = 0; i < B; i++) keep[i] = mask[i] ? 0.0f : 1.0f;
+    auto k = mx::reshape(mx::array(keep.data(), {B}, mx::float32), {1, B});
+    s.qacc_prev = mx::flatten(mx::where(mx::greater(k, mx::array(0.5f)), mx::reshape(s.qacc_prev, {nv, B}), mx::array(0.0f)));
+}
+
 MJMLX_API void mjmlx_batched_reset(MjmlxBatchedSim* sim, const int* reset_mask) {
     if (!sim || !reset_mask) return;
 
@@ -2590,6 +2612,7 @@ MJMLX_API void mjmlx_batched_reset(MjmlxBatchedSim* sim, const int* reset_mask) 
     int B = s.num_envs;
     int nq = s.model->nq, nv = s.model->nv;
     if (s.sensor) mjmlx::sensor_mark_reset(*s.sensor, reset_mask, B);
+    ws_reset(s, reset_mask);
 
     mx::eval(s.qpos, s.qvel);
     std::vector<float> qp(s.qpos.data<float>(), s.qpos.data<float>() + B * nq);
@@ -2723,6 +2746,7 @@ MJMLX_API int mjmlx_batched_reset_keyframe(MjmlxBatchedSim* sim, const int* key_
         }
     }
     if (s.sensor) mjmlx::sensor_mark_reset(*s.sensor, reset_one.data(), B);
+    ws_reset(s, reset_one.data());
     s.qpos = mx::reshape(mx::array(qp.data(), {B * nq}, mx::float32), {B, nq});
     s.qvel = mx::reshape(mx::array(qv.data(), {B * nv}, mx::float32), {B, nv});
     if (has_act) s.act = mx::reshape(mx::array(ac.data(), {B * na}, mx::float32), {B, na});

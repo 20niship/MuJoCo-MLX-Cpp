@@ -636,6 +636,9 @@ struct BatchedSim {
     mx::array cinert = mx::array({});        // (B, nbody, 10)
     mx::array cvel = mx::array({});          // (B, nbody, 6)
     mx::array qfrc_actuator = mx::array({}); // (B, nv)
+    // warmstart(MuJoCoのqacc_warmstart): 前stepのsolver qacc(SoA、B*nv)。solver_warmstartのときだけstepの入出力に使う。reset系で該当envを0に戻す
+    bool solver_warmstart = false;
+    mx::array qacc_prev = mx::zeros({1});
     mx::array cfrc_ext = mx::array({});      // (B, nbody, 6)
     mx::array overflow_coll = mx::array({}), overflow_solver = mx::array({});  // 直近stepで上限超過により落とした接触数(B)。GPU衝突+ソルバ経路のみ
 
@@ -726,7 +729,8 @@ std::pair<mx::array, mx::array> jac(const Model& m, const Data& d,
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
                   std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr,
-                  std::shared_ptr<EnvRand> env_rand = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false, std::shared_ptr<EqToggle> eq_toggle = nullptr);
+                  std::shared_ptr<EnvRand> env_rand = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false, std::shared_ptr<EqToggle> eq_toggle = nullptr,
+                  bool* warmstart_out = nullptr);  // warmstart_out: solverがwarmstartを使うなら true(stepは入力[3]にqacc_prev、出力の末尾に次のqacc_prevを持つ)
 
 // ── Vmap-compatible functions (pure MLX graph, no eval/data) ──
 
