@@ -10,5 +10,8 @@ constexpr int DR_STIFFNESS = 8;   // dofごとのstiffnessスケール
 constexpr int DR_GRAVITY = 16;    // 重力ベクトル
 constexpr int DR_CONTACT = 32;    // 接触のsolref/solimp
 constexpr int DR_GEOM_SIZE = 128; // sphere/capsule/boxのsize(衝突)
+constexpr int DR_JOINT_LIMIT = 256; // joint limitのsolref/solimp(関節ごと)
+constexpr int DR_TENDON_DAMPING = 512; // tendon damping(力 -c*速度)のスケール
+constexpr int DR_ACT_DAMPING = 1024;   // アクチュエータの速度項(biasprm[2]、位置アクチュエータのkv)のスケール
 constexpr int DR_INVWEIGHT = 64;  // 質量スケールからの接触invweightの近似更新(DR_BASEが必要)
 } // namespace mjmlx::mkx_kernels

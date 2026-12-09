@@ -585,6 +585,12 @@ struct EnvRand {
     // 拡張項目(dofごとの倍率はdamping/armature/stiffness、重力、接触のsolref(2)+solimp(5))。ホストはenv主、GPUはdof/重力がSoA、接触はenv主(solverがworkgroup=envで読む)。
     std::vector<float> dscale, ascale, kscale, grav, csr;
     mx::array dscale_a = mx::array({}), ascale_a = mx::array({}), kscale_a = mx::array({}), grav_a = mx::array({}), csr_a = mx::array({});
+    int nten = 0;
+    std::vector<float> tdscale, adscale;  // DR_TENDON_DAMPING (B,nten) / DR_ACT_DAMPING (B,nu)。GPUはSoA
+    mx::array tdscale_a = mx::array({}), adscale_a = mx::array({});
+    int nlimj = 0;  // DR_JOINT_LIMIT: limited関節の数(hinge/slide→ballの順)
+    std::vector<float> jlsr;  // (B,nlimj,7) solref(2)+solimp(5)。solverがworkgroup=envで読む
+    mx::array jlsr_a = mx::array({});
     mx::array body_iw = mx::array({});  // DR_INVWEIGHT: 名目のbody_invweight0(並進)
     // 自由関節ボール等の二乗空気抵抗: F=-k|v|v を自由関節の並進DOFへ掛ける。drag(B,nfree)は[N s^2/m^2]で既定0(抵抗なし)。free_dofは各自由関節の先頭DOF。
     int nfree = 0;

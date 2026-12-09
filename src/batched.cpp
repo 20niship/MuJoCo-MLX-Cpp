@@ -1450,6 +1450,8 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         if (rf & mkx_kernels::DR_ARMATURE) fwd_in.push_back(ctx->er->ascale_a);
                         if (rf & mkx_kernels::DR_STIFFNESS) fwd_in.push_back(ctx->er->kscale_a);
                         if (rf & mkx_kernels::DR_GRAVITY) fwd_in.push_back(ctx->er->grav_a);
+                        if (rf & mkx_kernels::DR_TENDON_DAMPING) fwd_in.push_back(ctx->er->tdscale_a);
+                        if (rf & mkx_kernels::DR_ACT_DAMPING) fwd_in.push_back(ctx->er->adscale_a);
                     }
                     auto fwd_raw = (*ctx->forward_kernel)(
                         mx::fast::kernel_inputs(fwd_in),
@@ -1534,6 +1536,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                                 const int rf = ctx->er->flags;
                                 if (rf & mkx_kernels::DR_BASE) solver_in.push_back(ctx->er->fric_a);
                                 if (rf & mkx_kernels::DR_CONTACT) solver_in.push_back(ctx->er->csr_a);
+                                if (rf & mkx_kernels::DR_JOINT_LIMIT) solver_in.push_back(ctx->er->jlsr_a);
                                 if (rf & mkx_kernels::DR_INVWEIGHT) { solver_in.push_back(ctx->er->body_iw); solver_in.push_back(ctx->er->mass_a); }
                             }
                             auto solver_raw = (*ctx->solver_kernel)(
@@ -1796,6 +1799,9 @@ void EnvRand::upload() {
     if (flags & mkx_kernels::DR_STIFFNESS) { kscale_a = soa(kscale, nv); ev.push_back(kscale_a); }
     if (flags & mkx_kernels::DR_GRAVITY) { grav_a = soa(grav, 3); ev.push_back(grav_a); }
     if (flags & mkx_kernels::DR_GEOM_SIZE) { gsize_a = soa(gsize, ng * 3); ev.push_back(gsize_a); }
+    if (flags & mkx_kernels::DR_TENDON_DAMPING) { tdscale_a = soa(tdscale, std::max(nten, 1)); ev.push_back(tdscale_a); }
+    if (flags & mkx_kernels::DR_ACT_DAMPING) { adscale_a = soa(adscale, std::max(nu, 1)); ev.push_back(adscale_a); }
+    if (flags & mkx_kernels::DR_JOINT_LIMIT) { jlsr_a = mx::array(jlsr.data(), {(int)jlsr.size()}, mx::float32); ev.push_back(jlsr_a); }
     if (flags & mkx_kernels::DR_CONTACT) { csr_a = mx::array(csr.data(), {(int)csr.size()}, mx::float32); ev.push_back(csr_a); }
     for (auto& a : ev) mx::eval(a);
 }
@@ -1923,10 +1929,15 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
             if (config->domain_rand) {
                 namespace dr = mjmlx::mkx_kernels;
                 static_assert(MJMLX_DR_BASE == dr::DR_BASE && MJMLX_DR_DAMPING == dr::DR_DAMPING && MJMLX_DR_ARMATURE == dr::DR_ARMATURE && MJMLX_DR_STIFFNESS == dr::DR_STIFFNESS &&
-                              MJMLX_DR_GRAVITY == dr::DR_GRAVITY && MJMLX_DR_CONTACT == dr::DR_CONTACT && MJMLX_DR_GEOM_SIZE == dr::DR_GEOM_SIZE && MJMLX_DR_INVWEIGHT == dr::DR_INVWEIGHT, "MJMLX_DR_*とカーネル側のビットがずれている");
+                              MJMLX_DR_GRAVITY == dr::DR_GRAVITY && MJMLX_DR_CONTACT == dr::DR_CONTACT && MJMLX_DR_GEOM_SIZE == dr::DR_GEOM_SIZE && MJMLX_DR_INVWEIGHT == dr::DR_INVWEIGHT && MJMLX_DR_JOINT_LIMIT == dr::DR_JOINT_LIMIT && MJMLX_DR_TENDON_DAMPING == dr::DR_TENDON_DAMPING && MJMLX_DR_ACT_DAMPING == dr::DR_ACT_DAMPING, "MJMLX_DR_*とカーネル側のビットがずれている");
                 const int flags = config->domain_rand;
                 if ((flags & dr::DR_INVWEIGHT) && !(flags & dr::DR_BASE)) {
                     fprintf(stderr, "mjmlx_batched_create error: MJMLX_DR_INVWEIGHT needs MJMLX_DR_BASE (mass scale)\n");
+                    delete handle;
+                    return nullptr;
+                }
+                if ((flags & (dr::DR_TENDON_DAMPING | dr::DR_ACT_DAMPING)) && (model->model.opt.integrator == mjmlx::IntegratorType::IMPLICIT || model->model.opt.integrator == mjmlx::IntegratorType::IMPLICITFAST)) {
+                    fprintf(stderr, "mjmlx_batched_create error: MJMLX_DR_TENDON_DAMPING / MJMLX_DR_ACT_DAMPING do not support implicit integrators (the dense D uses nominal damping)\n");
                     delete handle;
                     return nullptr;
                 }
@@ -1943,6 +1954,9 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 }
                 er->nfree = (int)er->free_dof.size();
                 er->drag.assign((size_t)B * er->nfree, 0.0f);
+                er->nten = model->model.ntendon;
+                er->tdscale.assign((size_t)B * std::max(er->nten, 1), 1.0f);
+                er->adscale.assign((size_t)B * std::max(er->nu, 1), 1.0f);
                 er->dscale.assign((size_t)B * nv, 1.0f);
                 er->ascale.assign((size_t)B * nv, 1.0f);
                 er->kscale.assign((size_t)B * nv, 1.0f);
@@ -1960,6 +1974,14 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                     if (!model->mj_model) { fprintf(stderr, "mjmlx_batched_create error: DR_GEOM_SIZE needs the mjModel\n"); delete handle; return nullptr; }
                     er->gsize.resize((size_t)B * er->ng * 3);
                     for (int e = 0; e < B; e++) for (int k = 0; k < er->ng * 3; k++) er->gsize[(size_t)e * er->ng * 3 + k] = (float)model->mj_model->geom_size[k];
+                }
+                if (flags & dr::DR_JOINT_LIMIT) {
+                    int nl = 0, nbl = 0;
+                    const auto lt = build_solver_limit_table(model->model, nl, nbl);  // solverが読む行(hinge/slide→ball)と同じ並び。5..11列がsolref(2)+solimp(5)
+                    er->nlimj = nl + nbl;
+                    er->jlsr.resize((size_t)B * er->nlimj * 7);
+                    for (int e = 0; e < B; e++) for (int l = 0; l < er->nlimj; l++) std::copy(lt.begin() + l * 13 + 5, lt.begin() + l * 13 + 12, er->jlsr.begin() + ((size_t)e * er->nlimj + l) * 7);
+                    if (er->jlsr.empty()) er->jlsr.push_back(0.0f);
                 }
                 er->csr.resize((size_t)B * 7);
                 for (int e = 0; e < B; e++) std::copy(c0, c0 + 7, er->csr.begin() + e * 7);
@@ -2120,6 +2142,8 @@ MJMLX_API int mjmlx_batched_set_env_params_ex(MjmlxBatchedSim* sim, const int* e
     if (!env_idx && n != er.B) return -1;
     for (int i = 0; i < n; i++) if (env_idx && (env_idx[i] < 0 || env_idx[i] >= er.B)) return -2;
     if ((p->dof_damping_scale && !(er.flags & dr::DR_DAMPING)) || (p->dof_armature_scale && !(er.flags & dr::DR_ARMATURE)) || (p->dof_stiffness_scale && !(er.flags & dr::DR_STIFFNESS)) ||
+        ((p->joint_limit_solref || p->joint_limit_solimp) && !(er.flags & dr::DR_JOINT_LIMIT)) ||
+        (p->tendon_damping_scale && !(er.flags & dr::DR_TENDON_DAMPING)) || (p->actuator_damping_scale && !(er.flags & dr::DR_ACT_DAMPING)) ||
         (p->gravity && !(er.flags & dr::DR_GRAVITY)) || (p->geom_size && !(er.flags & dr::DR_GEOM_SIZE)) || ((p->contact_solref || p->contact_solimp) && !(er.flags & dr::DR_CONTACT))) return -1;
     for (int i = 0; i < n; i++) {
         size_t e = env_idx ? (size_t)env_idx[i] : (size_t)i;
@@ -2128,7 +2152,13 @@ MJMLX_API int mjmlx_batched_set_env_params_ex(MjmlxBatchedSim* sim, const int* e
         cp(p->dof_armature_scale, er.nv, er.ascale);
         cp(p->dof_stiffness_scale, er.nv, er.kscale);
         cp(p->gravity, 3, er.grav);
+        cp(p->tendon_damping_scale, std::max(er.nten, 1), er.tdscale);
+        cp(p->actuator_damping_scale, std::max(er.nu, 1), er.adscale);
         cp(p->geom_size, er.ng * 3, er.gsize);
+        for (int l = 0; l < er.nlimj; l++) {
+            if (p->joint_limit_solref) std::copy(p->joint_limit_solref + ((size_t)i * er.nlimj + l) * 2, p->joint_limit_solref + ((size_t)i * er.nlimj + l + 1) * 2, er.jlsr.begin() + (e * er.nlimj + l) * 7);
+            if (p->joint_limit_solimp) std::copy(p->joint_limit_solimp + ((size_t)i * er.nlimj + l) * 5, p->joint_limit_solimp + ((size_t)i * er.nlimj + l + 1) * 5, er.jlsr.begin() + (e * er.nlimj + l) * 7 + 2);
+        }
         if (p->contact_solref) std::copy(p->contact_solref + (size_t)i * 2, p->contact_solref + (size_t)(i + 1) * 2, er.csr.begin() + e * 7);
         if (p->contact_solimp) std::copy(p->contact_solimp + (size_t)i * 5, p->contact_solimp + (size_t)(i + 1) * 5, er.csr.begin() + e * 7 + 2);
     }

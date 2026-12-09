@@ -247,6 +247,10 @@ typedef struct {
     const float* gravity;
     const float* contact_solref;
     const float* contact_solimp;
+    const float* joint_limit_solref;  // [n*nlimj*2] MJMLX_DR_JOINT_LIMIT。nlimj=limited関節の数。並びはjoint番号順のhinge/slide、続いてball。MuJoCoのjnt_solrefと同じ意味
+    const float* joint_limit_solimp;  // [n*nlimj*5] 同上(jnt_solimp)
+    const float* tendon_damping_scale;    // [n*ntendon] MJMLX_DR_TENDON_DAMPING。tendon_dampingを倍するのと同じ
+    const float* actuator_damping_scale;  // [n*nu] MJMLX_DR_ACT_DAMPING。actuator_biasprm[2](位置アクチュエータのkv、-kv*速度の項)を倍するのと同じ
     const float* geom_size;  // [n*ngeom*3] MJMLX_DR_GEOM_SIZE。sphere r / capsule (r,半長) / box 半幅。他の型と未使用成分は名目値のままにすること
 } MjmlxEnvParamsEx;
 MJMLX_API int mjmlx_batched_set_env_params_ex(MjmlxBatchedSim* sim, const int* env_idx, int n, const MjmlxEnvParamsEx* p);

@@ -1,0 +1,19 @@
+<mujoco model="env rand limit damping">
+  <compiler angle="radian"/>
+  <option gravity="0 0 -9.81" timestep="0.002" integrator="Euler" solver="Newton" iterations="50"/>
+  <worldbody>
+    <!-- ソルバカーネルを生成させるための衝突ペア(floorとa1のカプセル)。腕は高所にあり実際には接触しない -->
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <!-- h1: 重力で振れてrangeの上限に当たる(joint limitのsolref/solimp) -->
+    <body name="a1" pos="0 0 2"><joint name="h1" type="hinge" axis="0 1 0" range="-0.5 0.5" limited="true" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0.4 0 0" size="0.03" mass="1"/></body>
+    <!-- h2: tendonのdamping -->
+    <body name="a2" pos="1.5 0 2"><joint name="h2" type="hinge" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0.4 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/></body>
+    <!-- h3: 位置アクチュエータのkv(biasprm[2]) -->
+    <body name="a3" pos="3 0 2"><joint name="h3" type="hinge" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0.4 0 0" size="0.03" mass="1" contype="0" conaffinity="0"/></body>
+  </worldbody>
+  <tendon><fixed name="t2" damping="0.3"><joint joint="h2" coef="1"/></fixed></tendon>
+  <actuator><position name="p3" joint="h3" kp="20" kv="0.8"/></actuator>
+</mujoco>
