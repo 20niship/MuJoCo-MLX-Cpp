@@ -314,6 +314,12 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
+    add_executable(test_sleep_skip tests/test_sleep_skip.cpp)
+    target_link_libraries(test_sleep_skip PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_sleep_skip PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
     add_executable(test_tree_par tests/test_tree_par.cpp)
     target_link_libraries(test_tree_par PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_tree_par PRIVATE
@@ -602,6 +608,7 @@ if(MJMLX_BUILD_TESTS)
     # 接触数/拘束行の上限超過(issue #53): 貫入の深い接触を残す・超過カウンタ・警告。legacyは従来方式(MJMLX_OVERFLOW_PRIORITY=0)、warnはMJMLX_WARN_OVERFLOW=1。
     # GPUのsleep(静止物体を計算から外す): 静止した物体は眠って動かず、近づく物体に起こされ、sleepなしと同じ所に落ち着く
     add_test(NAME sleep COMMAND test_sleep)
+    add_test(NAME sleep_skip COMMAND test_sleep_skip)
     add_test(NAME tree_par COMMAND test_tree_par)
     add_test(NAME block_m COMMAND test_block_m)
     set_tests_properties(sleep PROPERTIES LABELS "correctness")

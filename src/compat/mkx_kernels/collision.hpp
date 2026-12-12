@@ -100,7 +100,7 @@ inline std::string make_hfield_function(int t2, int max_con, const std::string& 
 inline mkx::fast::Kernel<> make_collision_kernel(int ng, int npairs, int max_contacts_per_env = 128,
                                                 int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr,
                                                 const HfieldHost* hf = nullptr, int rand = 0,
-                                                const std::vector<int>* geom_slot = nullptr, int nslot = 0) {
+                                                const std::vector<int>* geom_slot = nullptr, int nslot = 0, bool skip_fast = false) {
   // geom_slot: sleep用。geomごとに 眠れる物体の番号(>=0) / -1 = 常に起きている(ロボットなど) / -2 = 静止物(床・壁)。nullptrならsleepなしで従来と同じGLSL。
   const int contact_stride = 8;
 
@@ -392,6 +392,8 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
      // contact_dataの全消去はしない(1env 1024float × スレッド単位の散らばった書き込みが支配的だった)。solver/cfrcは contact_count 個しか読まない。
      << "int ncon = 0, ndet = 0;\n\n"
      << (geom_slot ? "float WK[" + std::to_string(std::max(nslot, 1)) + "];\nfor (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) WK[s] = 0.0;\n\n" : std::string())
+     // MJMLX_SLEEP_SKIP: geomごとの「眠っているか」を最初に1回だけ読む(ペアごとにグローバルから読むと全ペアで遅い)
+     << (geom_slot && skip_fast ? "bool ZG[NG];\nfor (int g = 0; g < NG; g++) { int s_ = SLP_G[g]; ZG[g] = s_ == -2 || (s_ >= 0 && sleep_in[uint(s_)*NBATCH+bid] > 0.5); }\n\n" : std::string())
      << "const int PAIR_STRIDE = 6;\n\n"
      // geomの位置は全ペアで繰り返し使うので、最初に1回だけ(独立なloadをまとめて発行して)ローカルへ読む
      << "vec3 GP[NG];\n"
@@ -962,7 +964,12 @@ contact_overflow[bid] = float(ndet - ncon);
     for(int g = 0; g < std::max(ng, 1); g++) sl << (g < ng ? (*geom_slot)[g] : -1) << (g + 1 < std::max(ng, 1) ? "," : "");
     sl << ");\n";
     header += sl.str();
-    pair_load += R"GLSL(
+    if(skip_fast) {
+      // MJMLX_SLEEP_SKIP: ペア表の他の列を読む前に(g1,g2だけで)眠っている同士を落とし、起こす判定は半径和を読んだあとに回す。
+      const size_t nl = pair_load.find('\n');
+      pair_load = pair_load.substr(0, nl) + "\n    int s1_ = SLP_G[g1], s2_ = SLP_G[g2];\n    bool z1_ = ZG[g1], z2_ = ZG[g2];\n    if (z1_ && z2_) continue;" + pair_load.substr(nl) +
+                  "\n    if (z1_ != z2_) { int sl_ = z1_ ? s1_ : s2_; if (sl_ >= 0 && length(GP[g1] - GP[g2]) < rbound_sum + 0.01) WK[sl_] = 1.0; }";
+    } else pair_load += R"GLSL(
     {
         int s1_ = SLP_G[g1], s2_ = SLP_G[g2];
         bool z1_ = s1_ == -2 || (s1_ >= 0 && sleep_in[uint(s1_)*NBATCH+bid] > 0.5);

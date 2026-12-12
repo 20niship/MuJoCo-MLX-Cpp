@@ -436,6 +436,27 @@ static bool block_m_enabled() {
     return true;
 }
 
+// MJMLX_SLEEP_SKIP=1: 眠った木のkin/forward/euler/衝突の計算を飛ばす。MJMLX_TREE_PAR=1が前提(未設定なら警告して従来経路のまま)。
+static bool sleep_skip_enabled() {
+    if (!(getenv("MJMLX_SLEEP_SKIP") && atoi(getenv("MJMLX_SLEEP_SKIP")) == 1)) return false;
+    if (!tree_par_enabled()) { fprintf(stderr, "[mjmlx WARNING] MJMLX_SLEEP_SKIP=1はMJMLX_TREE_PAR=1が前提のため無視します(従来経路)\n"); return false; }
+    return true;
+}
+
+// 眠れる物体(free jointが1つだけの木)の(qpos先頭, dof先頭)と、bodyごとの番号(その木が眠れる物体でなければ-1)。
+static void compute_sleep_slots(const Model& m, std::vector<std::pair<int, int>>& dofs, std::vector<int>& slot_of_root) {
+    const auto& root = m.cache.body_rootid_vec;
+    const auto& dofbody = m.cache.dof_bodyid_vec;
+    std::vector<int> tree_dofs(m.nbody, 0);
+    slot_of_root.assign(m.nbody, -1);
+    dofs.clear();
+    for (int b : dofbody) tree_dofs[root[b]]++;
+    for (const auto& [qa, da] : m.cache.free_joints) {
+        const int b = dofbody[da];
+        if (root[b] == b && tree_dofs[b] == 6) { slot_of_root[b] = (int)dofs.size(); dofs.push_back({qa, da}); }
+    }
+}
+
 static int forward_scratch_per_env(const Model& m) {
     int nb = m.nbody, nv = m.nv;
     return nb*10 + nv*6 + nv*6 + nb*6 + nb*6 + nb*3 + nb + nv + nv + (m.ntendon > 0 ? mkx_kernels::tendon_scratch_floats(m.ntendon, nv) : 0);
@@ -794,6 +815,10 @@ struct BatchedStepContext {
     std::vector<int> sleep_geom_slot;                // geomごとの種別(>=0: 眠れる物体の番号、-1: 常に起きている、-2: 静止物)
     std::vector<std::pair<int, int>> sleep_dofs;     // 眠れる物体ごとの(qposの先頭, dofの先頭)
     std::optional<KernelFn> sleep_kernel;
+    // MJMLX_SLEEP_SKIP: 眠った木の計算を飛ばす。on=trueのときkin/forward/euler/衝突カーネルは眠り状態の入力を持つ(眠っていなければ全部計算するので結果は同じ)
+    mkx_kernels::SleepSkip skip;
+    mx::array skip_bslot = mx::zeros({1});           // bodyごとの眠れる物体の番号(なければ-1)
+    std::vector<int> skip_slot_of_dof;               // dof先頭 -> 眠れる物体の番号(-1なら眠れない)
     std::shared_ptr<EnvRand> er;  // nullptrならランダム化なし(カーネルは従来のまま)
     std::shared_ptr<EqToggle> et;  // nullptrなら等式のenv別on/offなし(カーネルは従来のまま)
     bool eq_toggle_in_kernel = false;  // 実際にsolverカーネルがeq_active入力を持つ(等式行が1本以上ある時)
@@ -879,10 +904,11 @@ struct BatchedStepContext {
 };
 
 // 運動学カーネルの入力(mocapがあるモデルだけ末尾にmocap配列を足す)
-static std::vector<mx::array> kin_inputs(const BatchedStepContext& c, const mx::array& qpos_flat) {
+static std::vector<mx::array> kin_inputs(const BatchedStepContext& c, const mx::array& qpos_flat, const mx::array& skip_sleep) {
     std::vector<mx::array> v = {c.body_parentid, c.body_pos, c.body_quat, c.body_ipos, c.body_iquat, c.body_jntadr, c.body_jntnum,
         c.jnt_type_arr, c.jnt_qposadr_arr, c.jnt_pos_arr, c.jnt_axis_arr, c.qpos0, c.geom_bodyid_arr, c.geom_pos_arr, c.geom_quat_arr, qpos_flat};
     if (c.mocap) v.push_back(c.mocap->arr);
+    if (c.skip.on) { v.push_back(c.skip_bslot); v.push_back(skip_sleep); }
     return v;
 }
 
@@ -933,9 +959,25 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     // DECISION: GPU kernel stack memory is limited (~24KB per thread). The kinematics
     // kernel needs ~7 floats per body (pos, quat) as working storage. If nbody is too
     // large, we skip the GPU kernel and fall back to the scalar CPU path.
+    // MJMLX_SLEEP_SKIP=1: 眠れる物体の番号を先に決める(kin/forward/eulerのカーネルが眠り状態を読むため)
+    if (sleep_tol > 0.0f && !m.cache.free_joints.empty() && m.opt.integrator != IntegratorType::RK4 && sleep_skip_enabled()) {
+        std::vector<std::pair<int, int>> dofs;
+        std::vector<int> slot_of;
+        compute_sleep_slots(m, dofs, slot_of);
+        if (!dofs.empty()) {
+            ctx->skip = {true, (int)dofs.size(), std::max(sleep_steps, 1)};
+            ctx->skip_slot_of_dof.assign(m.nv, -1);
+            for (size_t k = 0; k < dofs.size(); k++) ctx->skip_slot_of_dof[dofs[k].second] = (int)k;
+            std::vector<float> bs(m.nbody);
+            for (int b = 0; b < m.nbody; b++) bs[b] = (float)slot_of[m.cache.body_rootid_vec[b]];
+            ctx->skip_bslot = mx::array(bs.data(), {m.nbody}, mx::float32);
+            mx::eval(ctx->skip_bslot);
+        }
+    }
+    const mkx_kernels::SleepSkip* skp = ctx->skip.on ? &ctx->skip : nullptr;
     int stack_bytes = m.nbody * 7 * 4;
     if (stack_bytes <= 24000) {
-        ctx->kin_kernel = mkx_kernels::make_kinematics_kernel(m.nbody, m.njnt, m.nq, m.ngeom, mocap ? mocap->body : std::vector<int>{});
+        ctx->kin_kernel = mkx_kernels::make_kinematics_kernel(m.nbody, m.njnt, m.nq, m.ngeom, mocap ? mocap->body : std::vector<int>{}, skp);
     }
 
     // Extract joint integration plan (shared by both euler kernel variants)
@@ -1068,14 +1110,20 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             mx::eval(m.dof_parentid);
             E_tree = mkx_kernels::build_euler_tree(m.nv, std::vector<int>(m.dof_parentid.data<int>(), m.dof_parentid.data<int>() + m.nv), s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr);
             if (E_tree.ok && E_tree.maxD <= 64 && E_tree.T <= 1024) {
-                ctx->euler_devmem_kernel = mkx_kernels::make_euler_tree_kernel(E_tree, m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get());
+                if (skp) {  // 木ごとの眠れる物体の番号をtableの末尾に足す(木のdof範囲がちょうど6のものだけ)
+                    for (int t = 0; t < E_tree.T; t++) {
+                        const int d0 = (int)E_tree.table[t * 5], d1 = (int)E_tree.table[t * 5 + 1];
+                        E_tree.table.push_back((float)(d1 - d0 == 6 ? ctx->skip_slot_of_dof[d0] : -1));
+                    }
+                }
+                ctx->euler_devmem_kernel = mkx_kernels::make_euler_tree_kernel(E_tree, m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get(), false, skp);
                 ctx->euler_tree_T = E_tree.T;
                 ctx->euler_tree_tab = mx::array(E_tree.table.data(), {(int)E_tree.table.size()}, mx::float32);
                 mx::eval(ctx->euler_tree_tab);
                 // 質量行列をブロックで持つときは、木のdof範囲が一致するforward側が決まってから、ブロック版のeulerカーネルに作り直す
                 euler_block_rebuild = [&](const std::vector<int>& off) {
                     for (size_t t = 0; t < off.size(); t++) E_tree.table[t * 5 + 4] = static_cast<float>(off[t]);
-                    ctx->euler_devmem_kernel = mkx_kernels::make_euler_tree_kernel(E_tree, m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get(), true);
+                    ctx->euler_devmem_kernel = mkx_kernels::make_euler_tree_kernel(E_tree, m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get(), true, skp);
                     ctx->euler_tree_tab = mx::array(E_tree.table.data(), {(int)E_tree.table.size()}, mx::float32);
                     mx::eval(ctx->euler_tree_tab);
                 };
@@ -1131,9 +1179,11 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
                 ctx->forward_kernel = mkx_kernels::make_forward_tree_kernel(L, m.nbody, m.nv, m.nq, fwd_nu, m.njnt, fc.gravity, fc.body_parentid, fc.body_mass, fc.body_inertia,
                     fc.dof_bodyid, fc.dof_parentid, fc.dof_damping, fc.dof_armature, fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
                     fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
-                    fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, er ? er->flags : 0, &fc.act_lim, ctx->block_m_size > 0);
+                    fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, er ? er->flags : 0, &fc.act_lim, ctx->block_m_size > 0, skp);
                 ctx->fwd_tree_T = L.T;
-                auto tab = mkx_kernels::tree_forward_table(L, ctx->block_m_size > 0 ? &bp.fwd_off : nullptr);
+                std::vector<int> fslot;
+                if (skp) for (int t = 0; t < L.T; t++) fslot.push_back(L.d1[t] - L.d0[t] == 6 ? ctx->skip_slot_of_dof[L.d0[t]] : -1);
+                auto tab = mkx_kernels::tree_forward_table(L, ctx->block_m_size > 0 ? &bp.fwd_off : nullptr, skp ? &fslot : nullptr);
                 ctx->fwd_tree_tab = mx::array(tab.data(), {(int)tab.size()}, mx::float32);
                 mx::eval(ctx->fwd_tree_tab);
             }
@@ -1200,12 +1250,9 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             // 眠れるのは、free jointが1つだけの木(ばらばらの物体)。ロボットは常に起きている。床や壁など自由度のない木は静止物として扱う。
             const auto& root = m.cache.body_rootid_vec;
             const auto& dofbody = m.cache.dof_bodyid_vec;
-            std::vector<int> tree_dofs(m.nbody, 0), slot_of(m.nbody, -1);
+            std::vector<int> tree_dofs(m.nbody, 0), slot_of;
             for (int b : dofbody) tree_dofs[root[b]]++;
-            for (const auto& [qa, da] : m.cache.free_joints) {
-                const int b = dofbody[da];
-                if (root[b] == b && tree_dofs[b] == 6) { slot_of[b] = (int)ctx->sleep_dofs.size(); ctx->sleep_dofs.push_back({qa, da}); }
-            }
+            compute_sleep_slots(m, ctx->sleep_dofs, slot_of);
             mx::eval(m.geom_bodyid);
             const int* gb = m.geom_bodyid.data<int>();
             ctx->sleep_geom_slot.assign(m.ngeom, -1);
@@ -1223,7 +1270,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             m.ngeom, (int)m.cache.collision_pairs.size(), ctx->limits.max_con,
             m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>(),
             ctx->coll_has_hfield ? &hf_host : nullptr, er ? er->flags : 0,
-            ctx->sleep_slots > 0 ? &ctx->sleep_geom_slot : nullptr, ctx->sleep_slots);
+            ctx->sleep_slots > 0 ? &ctx->sleep_geom_slot : nullptr, ctx->sleep_slots, ctx->skip.on);
         ctx->uses_gpu_collision = true;
     }
 
@@ -1420,7 +1467,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                     (ng > 0) ? mx::Shape{B * ng * 3} : mx::Shape{1}, (ng > 0) ? mx::Shape{B * ng * 9} : mx::Shape{1},
                 };
                 auto raw = (*ctx->kin_kernel)(
-                    mx::fast::kernel_inputs(kin_inputs(*ctx, mx::astype(mx::flatten(qpos), mx::float32))),
+                    mx::fast::kernel_inputs(kin_inputs(*ctx, mx::astype(mx::flatten(qpos), mx::float32), ctx->skip.on ? mx::zeros({2 * ctx->skip.S * B}) : mx::zeros({1}))),
                     mx::fast::kernel_shapes(shapes),
                     std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "KIN", 64u), 1, 1});
                 return mx::fast::kernel_outputs(raw);
@@ -1492,6 +1539,9 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             };
 
             // ── Phase 1: GPU kinematics ──
+            // SLEEP_SKIP: 眠った木を飛ばすための眠り状態(inverseのときは全部起きている扱い)。skip無効なら使わない。
+            mx::array skip_sleep = mx::zeros({1});
+            if (ctx->skip.on) skip_sleep = (ctx->sleep_slots > 0 && !inv) ? state[3 + (ctx->solver_warmstart ? 1 : 0)] : mx::zeros({2 * ctx->skip.S * B});
             auto qpos_flat = mx::astype(mx::flatten(qpos_batch), mx::float32);
             std::vector<mx::Shape> kin_shapes = {
                 {B * nb * 3}, {B * nb * 4}, {B * nb * 9},
@@ -1502,7 +1552,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 (ng > 0) ? mx::Shape{B * ng * 9} : mx::Shape{1},
             };
             auto kin_raw = (*ctx->kin_kernel)(
-                mx::fast::kernel_inputs(kin_inputs(*ctx, qpos_flat)),
+                mx::fast::kernel_inputs(kin_inputs(*ctx, qpos_flat, skip_sleep)),
                 mx::fast::kernel_shapes(kin_shapes),
                 std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "KIN", 64u), 1, 1}
             );
@@ -1580,7 +1630,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         if (rf & mkx_kernels::DR_TENDON_DAMPING) fwd_in.push_back(ctx->er->tdscale_a);
                         if (rf & mkx_kernels::DR_ACT_DAMPING) fwd_in.push_back(ctx->er->adscale_a);
                     }
-                    if (ftT > 0) fwd_in.push_back(ctx->fwd_tree_tab);
+                    if (ftT > 0) { fwd_in.push_back(ctx->fwd_tree_tab); if (ctx->skip.on) fwd_in.push_back(skip_sleep); }
                     auto fwd_raw = (*ctx->forward_kernel)(
                         mx::fast::kernel_inputs(fwd_in),
                         mx::fast::kernel_shapes(fwd_shapes),
@@ -1761,6 +1811,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 euler = mx::fast::kernel_outputs(raw);
             } else if (ctx->euler_tree_T > 0) {
                 euler_inputs.push_back(ctx->euler_tree_tab);
+                if (ctx->skip.on) { euler_inputs.push_back(skip_sleep); euler_inputs.push_back(sleep_wake ? *sleep_wake : mx::ones({std::max(ctx->skip.S, 1) * B})); }  // 起こす印が無い経路では全部起こされた扱い(飛ばさない)
                 auto raw = (*ctx->euler_devmem_kernel)(mx::fast::kernel_inputs(euler_inputs), mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}}),
                     std::array<uint32_t, 3>{static_cast<uint32_t>(B * ctx->euler_tree_T), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(ctx->euler_tree_T), 1, 1});
                 MX_MARK_PERSISTENT(raw[0], owner);

@@ -11,6 +11,17 @@
 
 namespace mjmlx::mkx_kernels {
 
+// MJMLX_SLEEP_SKIP=1: 眠った木の計算(kin/forward/euler)を飛ばし、前stepの出力(永続バッファ)をそのまま使う。
+// 眠って2step目以降(cnt > steps+0.5)だけ飛ばす: 眠った直後の1stepは新しい位置で計算し直し、バッファが今のqposに対して新しい状態にする。
+struct SleepSkip {
+  bool on = false;
+  int S = 0, steps = 25;
+  // GLSL式: slot番号slotの物体が飛ばせるか。sleep_inは [カウンタ S本][眠っているか S本] x NB(SoA)
+  std::string cond(const std::string& slot, const std::string& nb, const std::string& env) const {
+    return "(sleep_in[uint(" + std::to_string(S) + "+" + slot + ")*" + nb + "+" + env + "] > 0.5 && sleep_in[uint(" + slot + ")*" + nb + "+" + env + "] > " + std::to_string(steps) + ".5)";
+  }
+};
+
 // slots: 眠れる物体ごとの(qposの先頭, dofの先頭)。状態(SoA): [カウンタ S本][眠っているか S本] x B。wakeは衝突カーネルが出す起こす印(SoA: 物体*B+env)。
 inline mkx::fast::Kernel<> make_sleep_kernel(int nq, int nv, const std::vector<std::pair<int, int>>& slots, float tol, int steps) {
   const int S = (int)slots.size();
