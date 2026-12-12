@@ -109,6 +109,9 @@ typedef struct {
     int domain_rand;                  // env別の物理ランダム化の項目をMJMLX_DR_*のビットで選ぶ(GPUパスのみ)。0 = 従来どおり。1 = 質量/COM/摩擦/ゲイン(mjmlx_batched_set_env_params)。無効な項目はバッファもGLSLも増えない
     int cfrc_wrench;                  // 1 = cfrc_extに摩擦力とトルク(ねじり/転がり)も含める(MuJoCo mj_rnePostConstraint相当。solverが接触ごとの6Dを書くぶん少し重い)。0 = 法線力のみ(従来)
     int eq_toggle;                    // 1 = 等式拘束のenv別on/off(mjmlx_batched_set_eq_active)を有効にする(GPUソルバのみ。拘束行のDにeq_activeを掛けるバッファ読みが増える)。0 = 従来どおり(追加コスト0)
+    int max_contacts;                 // 1envあたりの接触数の上限(GPUのみ)。0 = 自動(max(128, 8*free joint数)。環境変数MJMLX_MAX_CONでも指定可)
+    int max_constraints;              // 1envあたりの拘束行数の上限(GPUのみ)。0 = 自動(max(256, 24*free joint数)。nv<=32は72まで。環境変数MJMLX_MAX_EFCでも指定可)
+    int cg_iterations;                // Newton 1反復あたりのCG回数(GPUのnv>32経路)。0 = 自動(free joint 10個以下は30、超えると100。環境変数MJMLX_CGITERSでも指定可)
 } MjmlxBatchedConfig;
 
 

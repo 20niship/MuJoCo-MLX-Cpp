@@ -933,7 +933,8 @@ contact_overflow[bid] = float(ndet - ncon);
   header += push_fn;
   std::string pair_load = "int g1 = int(pair_data[pd+0]), g2 = int(pair_data[pd+1]);\n    int t1 = int(pair_data[pd+2]), t2 = int(pair_data[pd+3]);\n    float pair_margin = pair_data[pd+4];\n    float rbound_sum = pair_data[pd+5];";
   const int gen_n = std::max(nloop, 1);  // GLSLに長さ0の配列は作れない
-  if(pair_data_host && (hf || !getenv("MJMLX_COLL_GENERIC"))) {
+  // ペアが多いと定数配列がスレッドごとのprivateメモリに展開されて急に遅くなり(RTX3060で1000ペア超から50物体では約80倍)、シェーダも肥大してvkCreateComputePipelinesが失敗する(6643ペア)ので、512ペアまでだけ焼き込み、それ以上はバッファ読みにする(小さいシーンでは速度差なし)。
+  if(pair_data_host && (hf || (nloop <= 512 && !getenv("MJMLX_COLL_GENERIC")))) {
     std::ostringstream pc;
     pc.precision(9);
     auto arr_i = [&](const char* name, int k) { pc << "const int " << name << "[" << gen_n << "] = int[]("; for(int i = 0; i < gen_n; i++) pc << (nloop ? int(pair_data_host[keep[i] * 6 + k]) : 0) << (i + 1 < gen_n ? "," : ""); pc << ");\n"; };
