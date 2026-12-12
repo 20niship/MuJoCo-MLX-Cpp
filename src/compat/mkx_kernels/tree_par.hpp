@@ -65,10 +65,10 @@ inline TreeLayout build_tree_layout(int nb, int nv, const std::vector<int>& bpar
   return L;
 }
 
-// forwardカーネルに渡す木の表(float): 木ごとに b0,b1,d0,d1
-inline std::vector<float> tree_forward_table(const TreeLayout& L) {
+// forwardカーネルに渡す木の表(float): 木ごとに b0,b1,d0,d1,boff(boff=質量行列を木ごとのブロックで持つときの、そのブロックの先頭要素番号。密なときは使わない)
+inline std::vector<float> tree_forward_table(const TreeLayout& L, const std::vector<int>* boff = nullptr) {
   std::vector<float> v;
-  for(int t = 0; t < L.T; t++) for(int x : {L.b0[static_cast<size_t>(t)], L.b1[static_cast<size_t>(t)], L.d0[static_cast<size_t>(t)], L.d1[static_cast<size_t>(t)]}) v.push_back(static_cast<float>(x));
+  for(int t = 0; t < L.T; t++) for(int x : {L.b0[static_cast<size_t>(t)], L.b1[static_cast<size_t>(t)], L.d0[static_cast<size_t>(t)], L.d1[static_cast<size_t>(t)], boff ? (*boff)[static_cast<size_t>(t)] : 0}) v.push_back(static_cast<float>(x));
   return v;
 }
 
@@ -77,7 +77,7 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
                                                     const std::vector<int>& dof_bodyid, const std::vector<int>& dof_parentid, const std::vector<float>& dof_damping, const std::vector<float>& dof_armature, const std::vector<float>& dof_stiffness, const std::vector<int>& dof_qposadr,
                                                     const std::vector<float>& qpos_spring, const std::vector<float>& act_gain0, const std::vector<float>& act_bias0, const std::vector<int>& dof_jtype, const std::vector<int>& dof_rotaxis, const std::vector<int>& dof_jid,
                                                     const std::vector<float>& act_gain1, const std::vector<float>& act_gain2, const std::vector<float>& act_bias1, const std::vector<float>& act_bias2,
-                                                    const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, int rand, const ActLimits* lim) {
+                                                    const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, int rand, const ActLimits* lim, bool block_m = false) {
   using namespace detail_forward;
   const bool r_base = rand & DR_BASE, r_damp = rand & DR_DAMPING, r_arm = rand & DR_ARMATURE, r_stiff = rand & DR_STIFFNESS, r_grav = rand & DR_GRAVITY;
   const int T = L.T, MB = L.maxB, MD = L.maxD;
@@ -89,7 +89,7 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
      << "const int NB = " << nb << ";\nconst int NV = " << nv << ";\nconst int NQ = " << nq << ";\nconst int NU = " << nu << ";\n"
      << "const int MB = " << MB << ";\nconst int MD = " << MD << ";\n"
      << "uint q_off = bid * uint(NQ);\nuint v_off = bid * uint(NV);\nuint u_off = bid * uint(NU);\n"
-     << "int B0 = int(ftab[tid*4u]), B1 = int(ftab[tid*4u+1u]), D0 = int(ftab[tid*4u+2u]), D1 = int(ftab[tid*4u+3u]);\n\n";
+     << "int B0 = int(ftab[tid*5u]), B1 = int(ftab[tid*5u+1u]), D0 = int(ftab[tid*5u+2u]), D1 = int(ftab[tid*5u+3u]);\n\n";
 
   if(r_base) ss << "#define MSC(b) (mass_scale[uint(b)*NBATCH+bid])\n"
                 << "#define GSC(a) (gain_scale[uint(a)*NBATCH+bid])\n"
@@ -243,7 +243,10 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
      << "  int p = body_par[b] - B0;\n"
      << "  for (int k=0;k<10;k++) crb[p*10+k] += crb[(b-B0)*10+k];\n"
      << "}\n"
-     << "for (int i=D0;i<D1;i++) for (int j=0;j<NV;j++) qM_out[uint(i*NV+j)*NBATCH+bid] = 0.0f;\n"
+     << (block_m ? "int BO = int(ftab[tid*5u+4u]);\n"
+                   "#define QMB(i,j) qM_out[uint(BO + ((i)-D0)*((i)-D0+1)/2 + ((j)-D0))*NBATCH+bid]\n"
+                   "for (int e=0;e<(D1-D0)*(D1-D0+1)/2;e++) qM_out[uint(BO+e)*NBATCH+bid] = 0.0f;\n"
+               : "for (int i=D0;i<D1;i++) for (int j=0;j<NV;j++) qM_out[uint(i*NV+j)*NBATCH+bid] = 0.0f;\n")
      << "for (int i=D0;i<D1;i++) {\n"
      << "  int bi = dof_bodyid[i] - B0;\n"
      << "  float I00=crb[bi*10], I11=crb[bi*10+1], I22=crb[bi*10+2];\n"
@@ -265,12 +268,11 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
      << "      float ck = (k==0?cc0:k==1?cc1:k==2?cc2:k==3?cc3:k==4?cc4:cc5);\n"
      << "      dot += ck * cdl[(j-D0)*6+k];\n"
      << "    }\n"
-     << "    qM_out[uint(i*NV+j)*NBATCH+bid] = dot;\n"
-     << "    qM_out[uint(j*NV+i)*NBATCH+bid] = dot;\n"
+     << (block_m ? "    QMB(i,j) = dot;\n" : "    qM_out[uint(i*NV+j)*NBATCH+bid] = dot;\n    qM_out[uint(j*NV+i)*NBATCH+bid] = dot;\n")
      << "    j = dof_par[j];\n"
      << "  }\n"
      << "}\n"
-     << "for (int i=D0;i<D1;i++) qM_out[uint(i*NV+i)*NBATCH+bid] += dof_arm[i] ASC(i);\n\n";
+     << (block_m ? "for (int i=D0;i<D1;i++) QMB(i,i) += dof_arm[i] ASC(i);\n\n" : "for (int i=D0;i<D1;i++) qM_out[uint(i*NV+i)*NBATCH+bid] += dof_arm[i] ASC(i);\n\n");
 
   // ═══ Phase C: COM velocity(bodyごとにdofを種別でまとめて処理。freeは並進3→回転3、ballは回転3を同じcvelで) ═══
   ss << "for (int i=0;i<MD*6;i++) cdd[i]=0.0f;\n"
@@ -425,7 +427,7 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
 struct EulerTree {
   TreeLayout dof;  // d0/d1だけ使う(木はdof_parentidから)
   int T = 0, maxD = 1;
-  std::vector<float> table;  // [4T: d0,d1,j0,j1][3J: type,qa,da][2nv: dampTotal,dampJoint]
+  std::vector<float> table;  // [5T: d0,d1,j0,j1,boff][3J: type,qa,da][2nv: dampTotal,dampJoint]。boffは質量行列をブロックで持つときの先頭要素番号(密なときは0で未使用)
   bool ok = false;
 };
 
@@ -456,7 +458,7 @@ inline EulerTree build_euler_tree(int nv, const std::vector<int>& dof_parentid, 
       if(recs[jr].da < d0[static_cast<size_t>(t)]) return E;
       jr++;
     }
-    for(float x : {static_cast<float>(d0[static_cast<size_t>(t)]), static_cast<float>(d1[static_cast<size_t>(t)]), static_cast<float>(j0), static_cast<float>(jr)}) head.push_back(x);
+    for(float x : {static_cast<float>(d0[static_cast<size_t>(t)]), static_cast<float>(d1[static_cast<size_t>(t)]), static_cast<float>(j0), static_cast<float>(jr), 0.0f}) head.push_back(x);
     E.maxD = std::max(E.maxD, d1[static_cast<size_t>(t)] - d0[static_cast<size_t>(t)]);
   }
   if(jr != recs.size()) return E;
@@ -467,7 +469,7 @@ inline EulerTree build_euler_tree(int nv, const std::vector<int>& dof_parentid, 
   return E;
 }
 
-inline mkx::fast::Kernel<> make_euler_tree_kernel(const EulerTree& E, int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>* damp_joint, const ImplicitDense* dd) {
+inline mkx::fast::Kernel<> make_euler_tree_kernel(const EulerTree& E, int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>* damp_joint, const ImplicitDense* dd, bool block_m = false) {
   const int T = E.T, MD = E.maxD;
   size_t nj = simple_qa.size() + free_joints.size() + ball_joints.size();
   const std::string dt_str = euler_fmt_float(dt) + "f";
@@ -475,11 +477,13 @@ inline mkx::fast::Kernel<> make_euler_tree_kernel(const EulerTree& E, int nv, in
   ss << "uint env = gl_WorkGroupID.x;\nuint tid = gl_LocalInvocationID.x;\nuint NBATCH = gl_NumWorkGroups.x;\n"
      << "const int n = " << nv << ";\nconst int MD = " << MD << ";\n"
      << "uint voff = env * uint(n);\nuint qoff = env * " << nq << "u;\n"
-     << "int D0 = int(etab[tid*4u]), D1 = int(etab[tid*4u+1u]), J0 = int(etab[tid*4u+2u]), J1 = int(etab[tid*4u+3u]);\n"
-     << "const uint JB = " << 4 * T << "u; const uint DB = " << 4 * T + 3 * nj << "u;\n"
+     << "int D0 = int(etab[tid*5u]), D1 = int(etab[tid*5u+1u]), J0 = int(etab[tid*5u+2u]), J1 = int(etab[tid*5u+3u]);\n"
+     << "const uint JB = " << 5 * T << "u; const uint DB = " << 5 * T + 3 * nj << "u;\n"
+     << "uint BO = uint(etab[tid*5u+4u]);\n"
      << "int sz = D1 - D0;\n"
      << "float A[MD*MD];\n"
-     << "for (int i = 0; i < sz; i++) for (int k = 0; k <= i; k++) A[i*MD+k] = qM[uint((D0+i)*n+D0+k)*NBATCH+env];\n";
+     << (block_m ? "for (int i = 0; i < sz; i++) for (int k = 0; k <= i; k++) A[i*MD+k] = qM[(BO+uint(i*(i+1)/2+k))*NBATCH+env];\n"
+                 : "for (int i = 0; i < sz; i++) for (int k = 0; k <= i; k++) A[i*MD+k] = qM[uint((D0+i)*n+D0+k)*NBATCH+env];\n");
   if(damp_joint) {
     ss << "for (int i = 0; i < sz; i++) {\n"
        << "  float dT = etab[DB+uint(D0+i)*2u], dJ = etab[DB+uint(D0+i)*2u+1u];\n"
@@ -577,6 +581,37 @@ inline mkx::fast::Kernel<> make_euler_tree_kernel(const EulerTree& E, int nv, in
   if(dd && dd->uses_ctrl()) in_names.push_back("ctrl_in");
   in_names.push_back("etab");
   return mkx::fast::compute_kernel("mjmlx_euler_tree", in_names, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
+}
+
+// 質量行列を木ごとのブロック(下三角パック、n(n+1)/2個)で持つ配置。forward木とeuler木のdof範囲が一致するときだけ成立する(一致しなければ密のまま)。
+// 要素(i,j)(木内の相対番号、i>=j)は env を最内にして [(boff + i(i+1)/2 + j) * B + env]。
+struct BlockMPlan {
+  bool ok = false;
+  int mbs = 0;                    // 1envあたりの要素数
+  std::vector<int> fwd_off, eul_off;  // forward木・euler木ごとの先頭要素
+  std::vector<float> dof_tab;     // dofごと [木のd0, d1, boff](ソルバ用)
+};
+inline BlockMPlan plan_block_m(const TreeLayout& L, const EulerTree& E, int nv) {
+  BlockMPlan P;
+  std::vector<std::pair<int, int>> fr;
+  for(int t = 0; t < L.T; t++) if(L.d1[static_cast<size_t>(t)] > L.d0[static_cast<size_t>(t)]) fr.push_back({L.d0[static_cast<size_t>(t)], L.d1[static_cast<size_t>(t)]});
+  if(static_cast<int>(fr.size()) != E.T) return P;
+  for(int t = 0; t < E.T; t++) if(fr[static_cast<size_t>(t)].first != static_cast<int>(E.table[static_cast<size_t>(t) * 5]) || fr[static_cast<size_t>(t)].second != static_cast<int>(E.table[static_cast<size_t>(t) * 5 + 1])) return P;
+  P.eul_off.assign(static_cast<size_t>(E.T), 0);
+  P.fwd_off.assign(static_cast<size_t>(L.T), 0);
+  P.dof_tab.assign(static_cast<size_t>(nv) * 3, 0.0f);
+  int run = 0, k = 0;
+  for(int t = 0; t < L.T; t++) {
+    const int d0 = L.d0[static_cast<size_t>(t)], d1 = L.d1[static_cast<size_t>(t)], n = d1 - d0;
+    if(n <= 0) continue;
+    P.fwd_off[static_cast<size_t>(t)] = run;
+    P.eul_off[static_cast<size_t>(k++)] = run;
+    for(int d = d0; d < d1; d++) { P.dof_tab[static_cast<size_t>(d) * 3] = static_cast<float>(d0); P.dof_tab[static_cast<size_t>(d) * 3 + 1] = static_cast<float>(d1); P.dof_tab[static_cast<size_t>(d) * 3 + 2] = static_cast<float>(run); }
+    run += n * (n + 1) / 2;
+  }
+  P.mbs = std::max(run, 1);
+  P.ok = true;
+  return P;
 }
 
 } // namespace mjmlx::mkx_kernels

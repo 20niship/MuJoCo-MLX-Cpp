@@ -429,6 +429,13 @@ static bool tree_par_enabled() {
     return getenv("MJMLX_TREE_PAR") && atoi(getenv("MJMLX_TREE_PAR")) == 1;
 }
 
+// MJMLX_BLOCK_M=1: 質量行列を木ごとのブロック(下三角パック)で持つ。MJMLX_TREE_PAR=1が前提(未設定なら警告して従来経路のまま)。
+static bool block_m_enabled() {
+    if (!(getenv("MJMLX_BLOCK_M") && atoi(getenv("MJMLX_BLOCK_M")) == 1)) return false;
+    if (!tree_par_enabled()) { fprintf(stderr, "[mjmlx WARNING] MJMLX_BLOCK_M=1はMJMLX_TREE_PAR=1が前提のため無視します(従来経路)\n"); return false; }
+    return true;
+}
+
 static int forward_scratch_per_env(const Model& m) {
     int nb = m.nbody, nv = m.nv;
     return nb*10 + nv*6 + nv*6 + nb*6 + nb*6 + nb*3 + nb + nv + nv + (m.ntendon > 0 ? mkx_kernels::tendon_scratch_floats(m.ntendon, nv) : 0);
@@ -517,8 +524,8 @@ MJMLX_NO_VECTORIZE static mx::array build_collision_pair_data(const Model& m) {
 }
 
 // solverカーネルのscratchレイアウト(GLSL版はefc長の配列7本)以上でなければならない。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。
-static int solver_scratch_per_env(const Model& m, int max_efc, bool elliptic, bool fast) {
-    return mkx_kernels::solver_scratch_floats(m.nv, max_efc, elliptic, fast);
+static int solver_scratch_per_env(const Model& m, int max_efc, bool elliptic, bool fast, bool compact) {
+    return mkx_kernels::solver_scratch_floats(m.nv, max_efc, elliptic, fast, compact);
 }
 
 // 楕円錐(cone="elliptic")としてGPUソルバで解くか。対応はcondim 1/3のペアのみ(法線+接線2の錐)。condim 2/4/6のペアがあるモデルは警告してモデル全体をピラミッド錐で解く。
@@ -802,6 +809,8 @@ struct BatchedStepContext {
     bool uses_gpu_forward = false;
     // MJMLX_TREE_PAR=1: forward/eulerを木ごとに並列化(T>0なら有効。dispatchは1env=1ワークグループ、1スレッド=1本の木)
     int fwd_tree_T = 0, euler_tree_T = 0;
+    int block_m_size = 0;  // >0: 質量行列を木ごとのブロックで持つ(1envあたりの要素数)。0は密なnv x nv
+    mx::array block_m_dof_tab = mx::zeros({1}), block_m_idx = mx::zeros({1}, mx::int32);  // ソルバ用のdofごとの表 / ブロック->密の変換(inverse dynamics用)
     mx::array fwd_tree_tab = mx::zeros({1}), euler_tree_tab = mx::zeros({1});
 
     mx::array body_parentid = mx::zeros({1}, mx::int32);
@@ -1036,6 +1045,8 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     // Build Euler kernel — two tiers:
     //   nv ≤ 80:   thread-local kernel (fastest, everything in registers/stack)
     //   nv ≤ 2048: device-memory kernel (L in global GPU memory, vectors thread-local)
+    mkx_kernels::EulerTree E_tree;
+    std::function<void(const std::vector<int>&)> euler_block_rebuild;  // 木ごと並列のeulerをブロック版の質量行列に作り直す(forward側が決まってから呼ぶ)
     int euler_stack = 2 * m.nv * m.nv + 4 * m.nv + m.nq;
     if (euler_stack * 4 <= 24000 && m.nv <= 80) {
         ctx->euler_kernel = mkx_kernels::make_euler_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get());
@@ -1055,12 +1066,19 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get(), fz_static.empty() ? nullptr : &fz_static);
         if (tree_par_enabled() && !is_rk4 && idd->tens.empty()) {
             mx::eval(m.dof_parentid);
-            auto E = mkx_kernels::build_euler_tree(m.nv, std::vector<int>(m.dof_parentid.data<int>(), m.dof_parentid.data<int>() + m.nv), s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr);
-            if (E.ok && E.maxD <= 64 && E.T <= 1024) {
-                ctx->euler_devmem_kernel = mkx_kernels::make_euler_tree_kernel(E, m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get());
-                ctx->euler_tree_T = E.T;
-                ctx->euler_tree_tab = mx::array(E.table.data(), {(int)E.table.size()}, mx::float32);
+            E_tree = mkx_kernels::build_euler_tree(m.nv, std::vector<int>(m.dof_parentid.data<int>(), m.dof_parentid.data<int>() + m.nv), s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr);
+            if (E_tree.ok && E_tree.maxD <= 64 && E_tree.T <= 1024) {
+                ctx->euler_devmem_kernel = mkx_kernels::make_euler_tree_kernel(E_tree, m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get());
+                ctx->euler_tree_T = E_tree.T;
+                ctx->euler_tree_tab = mx::array(E_tree.table.data(), {(int)E_tree.table.size()}, mx::float32);
                 mx::eval(ctx->euler_tree_tab);
+                // 質量行列をブロックで持つときは、木のdof範囲が一致するforward側が決まってから、ブロック版のeulerカーネルに作り直す
+                euler_block_rebuild = [&](const std::vector<int>& off) {
+                    for (size_t t = 0; t < off.size(); t++) E_tree.table[t * 5 + 4] = static_cast<float>(off[t]);
+                    ctx->euler_devmem_kernel = mkx_kernels::make_euler_tree_kernel(E_tree, m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get(), true);
+                    ctx->euler_tree_tab = mx::array(E_tree.table.data(), {(int)E_tree.table.size()}, mx::float32);
+                    mx::eval(ctx->euler_tree_tab);
+                };
             }
         }
         ctx->uses_devmem_euler = true;
@@ -1091,12 +1109,31 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         if (fwd_tree_ok) {
             auto L = mkx_kernels::build_tree_layout(m.nbody, m.nv, fc.body_parentid, fc.body_rootid, fc.dof_bodyid);
             if (L.ok && L.maxD <= 64 && L.maxB <= 64 && L.T <= 512) {
+                // 質量行列をブロックで持てるのは、eulerも木ごと並列で、両者の木のdof範囲が一致するとき
+                mkx_kernels::BlockMPlan bp;
+                if (block_m_enabled() && ctx->euler_tree_T > 0 && euler_block_rebuild) {
+                    bp = mkx_kernels::plan_block_m(L, E_tree, m.nv);
+                    if (!bp.ok && getenv("MJMLX_PROF")) fprintf(stderr, "[prof] block_m: 木のdof範囲がforwardとeulerで一致せず密のまま\n");
+                    if (bp.ok) {
+                        euler_block_rebuild(bp.eul_off);
+                        ctx->block_m_size = bp.mbs;
+                        ctx->block_m_dof_tab = mx::array(bp.dof_tab.data(), {(int)bp.dof_tab.size()}, mx::float32);
+                        // ブロック->密(inverse dynamics用): 密(i,j)のブロック内の要素番号。ブロック外は末尾の0を指す
+                        std::vector<int> idx((size_t)m.nv * m.nv, bp.mbs);
+                        for (int i = 0; i < m.nv; i++) {
+                            const int d0 = (int)bp.dof_tab[i * 3], d1 = (int)bp.dof_tab[i * 3 + 1], bo = (int)bp.dof_tab[i * 3 + 2];
+                            for (int j = d0; j < d1; j++) { const int a = i - d0, b = j - d0; idx[(size_t)i * m.nv + j] = bo + (a >= b ? a * (a + 1) / 2 + b : b * (b + 1) / 2 + a); }
+                        }
+                        ctx->block_m_idx = mx::array(idx.data(), {(int)idx.size()}, mx::int32);
+                        mx::eval(ctx->block_m_dof_tab, ctx->block_m_idx);
+                    }
+                }
                 ctx->forward_kernel = mkx_kernels::make_forward_tree_kernel(L, m.nbody, m.nv, m.nq, fwd_nu, m.njnt, fc.gravity, fc.body_parentid, fc.body_mass, fc.body_inertia,
                     fc.dof_bodyid, fc.dof_parentid, fc.dof_damping, fc.dof_armature, fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
                     fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
-                    fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, er ? er->flags : 0, &fc.act_lim);
+                    fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, er ? er->flags : 0, &fc.act_lim, ctx->block_m_size > 0);
                 ctx->fwd_tree_T = L.T;
-                auto tab = mkx_kernels::tree_forward_table(L);
+                auto tab = mkx_kernels::tree_forward_table(L, ctx->block_m_size > 0 ? &bp.fwd_off : nullptr);
                 ctx->fwd_tree_tab = mx::array(tab.data(), {(int)tab.size()}, mx::float32);
                 mx::eval(ctx->fwd_tree_tab);
             }
@@ -1112,7 +1149,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er ? er->flags : 0, er ? er->free_dof : std::vector<int>{}, &fc.act_lim, fluid_host.on ? &fluid_host : nullptr);
         ctx->fwd_site_xpos = fwd_nu > 0 && !fc.act_lim.site.empty() && !ctx->ten.has_spatial;
         ctx->uses_gpu_forward = true;
-        if (tree_par_enabled() && getenv("MJMLX_PROF")) fprintf(stderr, "[prof] tree_par: forward trees=%d euler trees=%d (0=従来経路)\n", ctx->fwd_tree_T, ctx->euler_tree_T);
+        if (tree_par_enabled() && getenv("MJMLX_PROF")) fprintf(stderr, "[prof] tree_par: forward trees=%d euler trees=%d (0=従来経路) block_m=%d(1envあたり要素数、0=密)\n", ctx->fwd_tree_T, ctx->euler_tree_T, ctx->block_m_size);
     }
 
     // disable flag: contactまたはconstraint無効なら衝突カーネルは作らず、(constraint無効なら)ソルバも作らない。
@@ -1231,8 +1268,8 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         if (use_elliptic && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 8));
         // 物体が多いシーン(fast経路)は接触が多く、8回では静止摩擦が足りず箱や円柱まで滑る(piperのピッキングで確認。20回でCPU MuJoCoと同じ挙動)。収束したenvは早期に抜ける。
         if (ctx->limits.fast && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 20));
-        ctx->solver_scratch_size = solver_scratch_per_env(m, ctx->limits.max_efc, use_elliptic, ctx->limits.fast);
-        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, ctx->limits.max_efc, use_elliptic, ctx->limits.fast)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
+        ctx->solver_scratch_size = solver_scratch_per_env(m, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0);
+        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
         ctx->solver_pair_props = build_solver_pair_props(m);
         ctx->solver_body_dof_masks = build_body_dof_masks(m);
         ctx->solver_body_rootid = build_body_rootid(m);
@@ -1252,7 +1289,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // iterationsが多いモデルはCPUが収束するので始点に依らず、GPUは上限(3回)で打ち切るため衝突直後などでwarmstart(qacc_smooth始点)の方が収束が遅く、有効にすると悪化する(flag_gravity_on等)。
         ctx->solver_warmstart = !(m.opt.disableflags & DisableBit::WARMSTART) && mkx_kernels::solver_use_shared(m.nv) && !is_rk4 && si >= std::max(m.opt.iterations, 1) && !(getenv("MJMLX_SOLVER_WARMSTART") && atoi(getenv("MJMLX_SOLVER_WARMSTART")) == 0);
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
         if (!dis_contact)  // 接触が無ければcfrc_ext(接触力のbody別合計)も不要
             ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, ctx->limits.max_con)
@@ -1444,7 +1481,11 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             const size_t n_extra = (ctx->solver_warmstart ? 1u : 0u) + (ctx->sleep_slots > 0 ? 1u : 0u);  // 入力[3..]のwarmstart(qacc_prev)とsleep状態
             const bool inv = state.size() > 3u + n_extra;  // warmstart時は入力[3]がqacc_prevなので、inverseは5入力(末尾はダミー)
             auto inverse_from_fwd = [&](const mx::array& qM_soa, const mx::array& qsmooth_soa, const mx::array& qact_aos) {
-                auto M = mx::reshape(mx::transpose(mx::reshape(qM_soa, {nv * nv, B})), {B, nv, nv});
+                mx::array M = mx::zeros({1});
+                if (ctx->block_m_size > 0) {  // ブロック形式 -> 密(ブロック外は末尾に足した0を指す)
+                    auto blk = mx::concatenate({mx::reshape(qM_soa, {ctx->block_m_size, B}), mx::zeros({1, B})}, 0);
+                    M = mx::reshape(mx::transpose(mx::take(blk, ctx->block_m_idx, 0)), {B, nv, nv});
+                } else M = mx::reshape(mx::transpose(mx::reshape(qM_soa, {nv * nv, B})), {B, nv, nv});
                 auto qsm = mx::transpose(mx::reshape(qsmooth_soa, {nv, B}));
                 auto Mqacc = mx::sum(mx::multiply(M, mx::reshape(mx::astype(state[3], mx::float32), {B, 1, nv})), 2);
                 return std::vector<mx::array>{mx::add(mx::subtract(Mqacc, qsm), qact_aos)};
@@ -1521,7 +1562,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                          mx::flatten(qpos_batch), mx::flatten(qvel_batch), mx::flatten(ctrl_batch),
                          ctx->act_moment};
                     const int ftT = ctx->fwd_tree_T;
-                    std::vector<mx::Shape> fwd_shapes = {{B * nv * nv}, {B * nv}, {B * nb * 3},
+                    std::vector<mx::Shape> fwd_shapes = {{B * (ctx->block_m_size > 0 ? ctx->block_m_size : nv * nv)}, {B * nv}, {B * nb * 3},
                          {B * nb * 10}, {B * nb * 6}, {B * nv},
                          {ftT > 0 ? B : B * scratchSz}, {B * nv * 6}};
                     if (has_ten) {
@@ -1631,6 +1672,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                                 if (rf & mkx_kernels::DR_INVWEIGHT) { solver_in.push_back(ctx->er->body_iw); solver_in.push_back(ctx->er->mass_a); }
                             }
                             if (ctx->solver_warmstart) solver_in.push_back(mx::astype(mx::flatten(state[3]), mx::float32));  // 前stepのqacc(SoA)
+                            if (ctx->block_m_size > 0) solver_in.push_back(ctx->block_m_dof_tab);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
                                 mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * ctx->limits.max_con * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),

@@ -320,6 +320,12 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
+    add_executable(test_block_m tests/test_block_m.cpp)
+    target_link_libraries(test_block_m PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_block_m PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
 
     add_executable(test_fluid_gpu tests/test_fluid_gpu.cpp)
     target_link_libraries(test_fluid_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
@@ -597,6 +603,7 @@ if(MJMLX_BUILD_TESTS)
     # GPUのsleep(静止物体を計算から外す): 静止した物体は眠って動かず、近づく物体に起こされ、sleepなしと同じ所に落ち着く
     add_test(NAME sleep COMMAND test_sleep)
     add_test(NAME tree_par COMMAND test_tree_par)
+    add_test(NAME block_m COMMAND test_block_m)
     set_tests_properties(sleep PROPERTIES LABELS "correctness")
 
     add_test(NAME contact_overflow COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml)
