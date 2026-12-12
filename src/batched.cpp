@@ -61,6 +61,7 @@ static uint32_t env_threadgroup(int B, const char* kernel = "", uint32_t def = 6
 #include "compat/mkx_kernels/euler_devmem.hpp"
 #include "compat/mkx_kernels/sleep.hpp"
 #include "compat/mkx_kernels/forward.hpp"
+#include "compat/mkx_kernels/tree_par.hpp"
 #include "compat/mkx_kernels/activation.hpp"
 #include "compat/mkx_kernels/collision.hpp"
 #include "compat/mkx_kernels/solver.hpp"
@@ -423,6 +424,11 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
     k.jnt_dofadr0 = (njnt > 0) ? jda_ptr[0] : 0;
     return k;
 }
+// 環境変数MJMLX_TREE_PAR=1のときだけ木ごと並列のforward/eulerを使う(既定は従来経路)。
+static bool tree_par_enabled() {
+    return getenv("MJMLX_TREE_PAR") && atoi(getenv("MJMLX_TREE_PAR")) == 1;
+}
+
 static int forward_scratch_per_env(const Model& m) {
     int nb = m.nbody, nv = m.nv;
     return nb*10 + nv*6 + nv*6 + nb*6 + nb*6 + nb*3 + nb + nv + nv + (m.ntendon > 0 ? mkx_kernels::tendon_scratch_floats(m.ntendon, nv) : 0);
@@ -794,6 +800,9 @@ struct BatchedStepContext {
     bool uses_devmem_euler = false;
     bool euler_uses_ten = false, euler_uses_ctrl = false;  // implicit/implicitfastでtendon経由のD(ten_out)/gain2(ctrl)をEulerカーネルに渡す(無ければ従来の5入力)
     bool uses_gpu_forward = false;
+    // MJMLX_TREE_PAR=1: forward/eulerを木ごとに並列化(T>0なら有効。dispatchは1env=1ワークグループ、1スレッド=1本の木)
+    int fwd_tree_T = 0, euler_tree_T = 0;
+    mx::array fwd_tree_tab = mx::zeros({1}), euler_tree_tab = mx::zeros({1});
 
     mx::array body_parentid = mx::zeros({1}, mx::int32);
     mx::array body_pos = mx::zeros({1});
@@ -1044,6 +1053,16 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             for (int i = 0; i < m.nv; i++) fz_static[i] = par[i] < 0 ? i : fz_static[par[i]];
         }
         ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get(), fz_static.empty() ? nullptr : &fz_static);
+        if (tree_par_enabled() && !is_rk4 && idd->tens.empty()) {
+            mx::eval(m.dof_parentid);
+            auto E = mkx_kernels::build_euler_tree(m.nv, std::vector<int>(m.dof_parentid.data<int>(), m.dof_parentid.data<int>() + m.nv), s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr);
+            if (E.ok && E.maxD <= 64 && E.T <= 1024) {
+                ctx->euler_devmem_kernel = mkx_kernels::make_euler_tree_kernel(E, m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get());
+                ctx->euler_tree_T = E.T;
+                ctx->euler_tree_tab = mx::array(E.table.data(), {(int)E.table.size()}, mx::float32);
+                mx::eval(ctx->euler_tree_tab);
+            }
+        }
         ctx->uses_devmem_euler = true;
     }
 
@@ -1068,6 +1087,21 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         const mkx_kernels::FluidHost fluid_host = build_fluid_host(m);
         // actuation無効: nu=0で生成するとアクチュエータ力のコード(gain/bias/clamp/muscle)は一切出ない(qfrc_actuator=0)
         const int fwd_nu = (m.opt.disableflags & DisableBit::ACTUATION) ? 0 : m.nu;
+        const bool fwd_tree_ok = tree_par_enabled() && ctx->ten.nten == 0 && !fluid_host.on && fc.act_lim.muscle.empty() && fc.act_lim.site.empty() && !(er && (er->flags & mkx_kernels::DR_BASE) && !er->free_dof.empty()) && !(er && (er->flags & mkx_kernels::DR_TENDON_DAMPING));
+        if (fwd_tree_ok) {
+            auto L = mkx_kernels::build_tree_layout(m.nbody, m.nv, fc.body_parentid, fc.body_rootid, fc.dof_bodyid);
+            if (L.ok && L.maxD <= 64 && L.maxB <= 64 && L.T <= 512) {
+                ctx->forward_kernel = mkx_kernels::make_forward_tree_kernel(L, m.nbody, m.nv, m.nq, fwd_nu, m.njnt, fc.gravity, fc.body_parentid, fc.body_mass, fc.body_inertia,
+                    fc.dof_bodyid, fc.dof_parentid, fc.dof_damping, fc.dof_armature, fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
+                    fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
+                    fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, er ? er->flags : 0, &fc.act_lim);
+                ctx->fwd_tree_T = L.T;
+                auto tab = mkx_kernels::tree_forward_table(L);
+                ctx->fwd_tree_tab = mx::array(tab.data(), {(int)tab.size()}, mx::float32);
+                mx::eval(ctx->fwd_tree_tab);
+            }
+        }
+        if (ctx->fwd_tree_T == 0)
         ctx->forward_kernel = mkx_kernels::make_forward_kernel(
             m.nbody, m.nv, m.nq, fwd_nu, m.njnt, m.opt.timestep, fc.gravity,
             fc.body_parentid, fc.body_rootid, fc.body_mass, fc.body_inertia,
@@ -1078,6 +1112,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er ? er->flags : 0, er ? er->free_dof : std::vector<int>{}, &fc.act_lim, fluid_host.on ? &fluid_host : nullptr);
         ctx->fwd_site_xpos = fwd_nu > 0 && !fc.act_lim.site.empty() && !ctx->ten.has_spatial;
         ctx->uses_gpu_forward = true;
+        if (tree_par_enabled() && getenv("MJMLX_PROF")) fprintf(stderr, "[prof] tree_par: forward trees=%d euler trees=%d (0=従来経路)\n", ctx->fwd_tree_T, ctx->euler_tree_T);
     }
 
     // disable flag: contactまたはconstraint無効なら衝突カーネルは作らず、(constraint無効なら)ソルバも作らない。
@@ -1485,9 +1520,10 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                          mx::flatten(xanchor), mx::flatten(xaxis), mx::flatten(xmat),
                          mx::flatten(qpos_batch), mx::flatten(qvel_batch), mx::flatten(ctrl_batch),
                          ctx->act_moment};
+                    const int ftT = ctx->fwd_tree_T;
                     std::vector<mx::Shape> fwd_shapes = {{B * nv * nv}, {B * nv}, {B * nb * 3},
                          {B * nb * 10}, {B * nb * 6}, {B * nv},
-                         {B * scratchSz}, {B * nv * 6}};
+                         {ftT > 0 ? B : B * scratchSz}, {B * nv * 6}};
                     if (has_ten) {
                         fwd_shapes.push_back({B * mkx_kernels::tendon_scratch_floats(ctx->ten.nten, nv)});
                         if (ctx->ten.has_spatial) { fwd_in.push_back(mx::flatten(xpos)); fwd_in.push_back(mx::flatten(kin[7])); fwd_in.push_back(mx::flatten(kin[8])); }
@@ -1503,10 +1539,11 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         if (rf & mkx_kernels::DR_TENDON_DAMPING) fwd_in.push_back(ctx->er->tdscale_a);
                         if (rf & mkx_kernels::DR_ACT_DAMPING) fwd_in.push_back(ctx->er->adscale_a);
                     }
+                    if (ftT > 0) fwd_in.push_back(ctx->fwd_tree_tab);
                     auto fwd_raw = (*ctx->forward_kernel)(
                         mx::fast::kernel_inputs(fwd_in),
                         mx::fast::kernel_shapes(fwd_shapes),
-                        std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "FWD", 64u), 1, 1}
+                        std::array<uint32_t, 3>{static_cast<uint32_t>(ftT > 0 ? B * ftT : B), 1, 1}, std::array<uint32_t, 3>{ftT > 0 ? static_cast<uint32_t>(ftT) : env_threadgroup(B, "FWD", 64u), 1, 1}
                     );
                     // shapeは毎step固定のため全出力永続化(issue #14: alloc/free churn削減)。
                     MX_MARK_PERSISTENT(fwd_raw[0], owner);
@@ -1676,6 +1713,14 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 euler = mx::fast::kernel_outputs(raw);
             } else if (ctx->euler_kernel.has_value()) {
                 auto raw = (*ctx->euler_kernel)(mx::fast::kernel_inputs(euler_inputs), mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}}), grid, tgroup);
+                MX_MARK_PERSISTENT(raw[0], owner);
+                MX_MARK_PERSISTENT(raw[1], owner);
+                MX_MARK_PERSISTENT(raw[2], owner);
+                euler = mx::fast::kernel_outputs(raw);
+            } else if (ctx->euler_tree_T > 0) {
+                euler_inputs.push_back(ctx->euler_tree_tab);
+                auto raw = (*ctx->euler_devmem_kernel)(mx::fast::kernel_inputs(euler_inputs), mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}}),
+                    std::array<uint32_t, 3>{static_cast<uint32_t>(B * ctx->euler_tree_T), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(ctx->euler_tree_T), 1, 1});
                 MX_MARK_PERSISTENT(raw[0], owner);
                 MX_MARK_PERSISTENT(raw[1], owner);
                 MX_MARK_PERSISTENT(raw[2], owner);
