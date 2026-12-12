@@ -40,10 +40,10 @@ inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, co
      ;
   // fz_static: 各行の最初の非零列(木ごとのブロック対角の先頭dof)。あれば質量行列は下三角のブロック内だけ読み(物体が多いとn^2回の読み書きが支配的になる)、無ければ全要素を読んで実行時に調べる。
   if(fz_static) {
-    ss << "const int FZ0[" << n << "] = int[](";
-    for(int i = 0; i < n; i++) ss << (*fz_static)[static_cast<size_t>(i)] << (i + 1 < n ? "," : "");
-    ss << ");\n"
-       << "for (uint i = 0u; i < n; i++) for (uint k = uint(FZ0[i] + int(batch_idx >> 30u)); k <= i; k++) L_scratch[moff + i*n+k] = qM[uint(i*n+k)*NBATCH+batch_idx];\n";
+    // 定数配列FZ0を作らず、行ごとの文で書く(定数配列版はnv=128のときドライバ側で結果が壊れた)
+    ss << "int fz[" << n << "];\n";
+    for(int i = 0; i < n; i++) ss << "fz[" << i << "] = " << (*fz_static)[static_cast<size_t>(i)] << " + int(batch_idx >> 30u);\n";
+    ss << "for (uint i = 0u; i < n; i++) for (uint k = uint(fz[i]); k <= i; k++) L_scratch[moff + i*n+k] = qM[uint(i*n+k)*NBATCH+batch_idx];\n";
   } else {
     ss << "for (uint i = 0u; i < n * n; i++) L_scratch[moff + i] = qM[uint(i)*NBATCH+batch_idx];\n";
   }
@@ -70,9 +70,9 @@ inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, co
 
      // 質量行列は木ごとのブロック対角(物体が多いシーンではほぼ空)なので、各行の最初の非零列fz[i]から先だけを計算するスカイライン・コレスキーにする。
      // コレスキーのfill-inは各行のfz[i]より左に出ないので、飛ばすのは厳密に0の項だけで結果は密な実装と同じ。
-     << "int fz[" << n << "];\n";
-  if(fz_static) ss << "for (uint i = 0u; i < n; i++) fz[i] = FZ0[i] + int(batch_idx >> 30u);\n";  // 実行時の値に見せて、コンパイラがn^2回のループを完全展開しないようにする
-  else ss << "for (uint i = 0u; i < n; i++) { uint f = 0u; while (f < i && L_scratch[moff + i*n+f] == 0.0f) f++; fz[i] = int(f); }\n";
+;
+  if(!fz_static) ss << "int fz[" << n << "];\n"
+     << "for (uint i = 0u; i < n; i++) { uint f = 0u; while (f < i && L_scratch[moff + i*n+f] == 0.0f) f++; fz[i] = int(f); }\n";
   ss
 
      << "for (uint j = 0u; j < n; j++) {\n"

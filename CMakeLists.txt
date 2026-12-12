@@ -308,6 +308,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(test_sleep tests/test_sleep.cpp)
+    target_link_libraries(test_sleep PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_sleep PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_fluid_gpu tests/test_fluid_gpu.cpp)
     target_link_libraries(test_fluid_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_fluid_gpu PRIVATE
@@ -581,6 +588,10 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME ball_limit COMMAND test_ball_limit ${_M}/ball_limit.xml)
 
     # 接触数/拘束行の上限超過(issue #53): 貫入の深い接触を残す・超過カウンタ・警告。legacyは従来方式(MJMLX_OVERFLOW_PRIORITY=0)、warnはMJMLX_WARN_OVERFLOW=1。
+    # GPUのsleep(静止物体を計算から外す): 静止した物体は眠って動かず、近づく物体に起こされ、sleepなしと同じ所に落ち着く
+    add_test(NAME sleep COMMAND test_sleep)
+    set_tests_properties(sleep PROPERTIES LABELS "correctness")
+
     add_test(NAME contact_overflow COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml)
     add_test(NAME contact_overflow_legacy COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml legacy)
     add_test(NAME contact_overflow_warn COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml warn)

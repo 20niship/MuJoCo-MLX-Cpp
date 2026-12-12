@@ -264,6 +264,8 @@ MJMLX_API int mjmlx_batched_set_eq_active(MjmlxBatchedSim* sim, int env_idx, int
 MJMLX_API int mjmlx_batched_get_eq_active(const MjmlxBatchedSim* sim, int env_idx, int eq_id);  // 0/1、負=エラー(set_eq_activeと同じ)
 MJMLX_API int mjmlx_batched_num_eq(const MjmlxBatchedSim* sim);  // mjModelのneq(eq_toggle無効なら0)
 MJMLX_API int mjmlx_batched_num_free_joints(const MjmlxBatchedSim* sim);
+// sleep有効時(sleep_tolerance>0)の、眠っている物体の印を out[env * 物体数 + k] (眠っていれば1、起きていれば0)に書く。out の長さは num_envs * 戻り値。戻り値は眠れる物体の数(sleepが無効なら0)。
+MJMLX_API int mjmlx_batched_sleep_state(MjmlxBatchedSim* sim, float* out, int out_len);
 
 // ホスト読み戻しは配列ごとに遅い(ステージングが非キャッシュ)ので、[qpos, qvel, 指定bodyの接触力ノルム, 指定dof範囲のqfrc_actuatorの二乗和と絶対値和]を1転送にまとめる。set_pack_specはstrideを返す(失敗-1)。
 MJMLX_API int mjmlx_batched_set_pack_spec(MjmlxBatchedSim* sim, const int* body_ids, int nbody_sel, int dof_lo, int ndof);

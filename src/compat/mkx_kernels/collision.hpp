@@ -99,7 +99,9 @@ inline std::string make_hfield_function(int t2, int max_con, const std::string& 
 
 inline mkx::fast::Kernel<> make_collision_kernel(int ng, int npairs, int max_contacts_per_env = 128,
                                                 int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr,
-                                                const HfieldHost* hf = nullptr, int rand = 0) {
+                                                const HfieldHost* hf = nullptr, int rand = 0,
+                                                const std::vector<int>* geom_slot = nullptr, int nslot = 0) {
+  // geom_slot: sleep用。geomごとに 眠れる物体の番号(>=0) / -1 = 常に起きている(ロボットなど) / -2 = 静止物(床・壁)。nullptrならsleepなしで従来と同じGLSL。
   const int contact_stride = 8;
 
   // 接触バッファ(MAX_CON個)が満杯のとき、貫入が最も浅い(dist最大)既存接触より新規が深ければ入れ替える(既定on)。MJMLX_OVERFLOW_PRIORITY=0で従来(後から来た接触を捨てる)。
@@ -389,6 +391,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
      << "uint con_off = bid * MAX_CON * STRIDE;\n\n"
      // contact_dataの全消去はしない(1env 1024float × スレッド単位の散らばった書き込みが支配的だった)。solver/cfrcは contact_count 個しか読まない。
      << "int ncon = 0, ndet = 0;\n\n"
+     << (geom_slot ? "float WK[" + std::to_string(std::max(nslot, 1)) + "];\nfor (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) WK[s] = 0.0;\n\n" : std::string())
      << "const int PAIR_STRIDE = 6;\n\n"
      // geomの位置は全ペアで繰り返し使うので、最初に1回だけ(独立なloadをまとめて発行して)ローカルへ読む
      << "vec3 GP[NG];\n"
@@ -952,6 +955,25 @@ contact_overflow[bid] = float(ndet - ncon);
     header += "float mjmlx_rb(int t, vec3 s) { return t == 2 ? s.x : (t == 3 || t == 5 ? length(s.xy) : (t == 6 ? length(s) : (t == 4 ? max(s.x, max(s.y, s.z)) : 0.0))); }\n";
     pair_load += "\n    rbound_sum += mjmlx_rb(t1, GSIZE(g1)) - mjmlx_rb(t1, GSIZE_NOM(g1)) + mjmlx_rb(t2, GSIZE(g2)) - mjmlx_rb(t2, GSIZE_NOM(g2));";
   }
+  if(geom_slot) {
+    // 眠っている物体どうし(静止物を含む)のペアは計算しない。眠っている物体に起きている物体が近づいたら起こす(次のstepで眠りが解ける)。
+    std::ostringstream sl;
+    sl << "const int SLP_G[" << std::max(ng, 1) << "] = int[](";
+    for(int g = 0; g < std::max(ng, 1); g++) sl << (g < ng ? (*geom_slot)[g] : -1) << (g + 1 < std::max(ng, 1) ? "," : "");
+    sl << ");\n";
+    header += sl.str();
+    pair_load += R"GLSL(
+    {
+        int s1_ = SLP_G[g1], s2_ = SLP_G[g2];
+        bool z1_ = s1_ == -2 || (s1_ >= 0 && sleep_in[uint(s1_)*NBATCH+bid] > 0.5);
+        bool z2_ = s2_ == -2 || (s2_ >= 0 && sleep_in[uint(s2_)*NBATCH+bid] > 0.5);
+        if (z1_ && z2_) continue;
+        if (z1_ != z2_) {
+            int sl_ = z1_ ? s1_ : s2_;
+            if (sl_ >= 0 && length(GP[g1] - GP[g2]) < rbound_sum + 0.01) WK[sl_] = 1.0;
+        }
+    })GLSL";
+  }
   { size_t q = body.find("PAIR_LOAD"); if(q != std::string::npos) body.replace(q, 9, pair_load); }
 
   body = gsize_def + body;
@@ -1011,7 +1033,15 @@ vec3 mjmlx_hf_prism_support(vec3 PV[6], vec3 d) {
     body.insert(q, call.str());
   }
   if(rand & DR_GEOM_SIZE) inputs.push_back("gsize_env");
-  return mkx::fast::compute_kernel("mjmlx_collision", inputs, {"contact_data", "contact_count", "contact_overflow"}, body, header);
+  std::vector<std::string> outputs = {"contact_data", "contact_count", "contact_overflow"};
+  if(geom_slot) {
+    inputs.push_back("sleep_in");
+    outputs.push_back("sleep_wake");
+    const std::string key = "contact_count[bid] = float(ncon);";
+    size_t q = body.find(key);
+    body.insert(q + key.size(), "\nfor (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) sleep_wake[uint(s)*NBATCH+bid] = WK[s];");
+  }
+  return mkx::fast::compute_kernel("mjmlx_collision", inputs, outputs, body, header);
 }
 
 } // namespace mjmlx::mkx_kernels

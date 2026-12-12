@@ -122,6 +122,14 @@ struct RlBatchedSim {
         if (rc != 0) throw std::runtime_error("mjmlx_rl: set_free_drag failed (create_batched(domain_rand=True) is required; the model needs a free joint)");
     }
     int num_free_joints() { return mjmlx_batched_num_free_joints(handle); }
+    // (num_envs, 眠れる物体数): 眠っていれば1。create_batched(sleep_tolerance>0)の時だけ(無効なら(num_envs, 0))
+    nb::ndarray<nb::numpy, float> sleeping() {
+        int s = mjmlx_batched_sleep_state(handle, nullptr, 0);
+        float* buf = new float[static_cast<size_t>(std::max(s * num_envs, 1))];
+        if (s > 0) mjmlx_batched_sleep_state(handle, buf, s * num_envs);
+        nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<float*>(p); });
+        return nb::ndarray<nb::numpy, float>(buf, {static_cast<size_t>(num_envs), static_cast<size_t>(s)}, owner);
+    }
 
     // 等式拘束のenv別on/off(create_batched(eq_toggle=True)の時のみ)。env_idx<0で全env
     void set_eq_active(int env_idx, int eq_id, bool active) {
@@ -278,6 +286,7 @@ NB_MODULE(vkmujoco, m) {
              nb::arg("com_delta") = nb::none(), nb::arg("friction_scale") = nb::none(), nb::arg("gain_scale") = nb::none())
         .def("set_free_drag", &RlBatchedSim::set_free_drag, nb::arg("drag_k"), nb::arg("env_idx") = nb::none())
         .def_prop_ro("num_free_joints", [](RlBatchedSim& s) { return s.num_free_joints(); })
+        .def("sleeping", &RlBatchedSim::sleeping, "Sleep flags (num_envs, sleepable bodies): 1 = asleep. Needs create_batched(sleep_tolerance>0).")
         .def("set_eq_active", &RlBatchedSim::set_eq_active, nb::arg("env_idx"), nb::arg("eq_id"), nb::arg("active"))
         .def("get_eq_active", &RlBatchedSim::get_eq_active, nb::arg("env_idx"), nb::arg("eq_id"))
         .def_prop_ro("num_eq", [](RlBatchedSim& s) { return mjmlx_batched_num_eq(s.handle); })
@@ -334,7 +343,7 @@ NB_MODULE(vkmujoco, m) {
 
     m.def("create_batched", [](std::shared_ptr<RlModel> model, int num_envs, int frame_skip,
                                 bool use_gpu, int solver_iterations, bool domain_rand, bool eq_toggle,
-                                int max_contacts, int max_constraints, int cg_iterations) -> std::shared_ptr<RlBatchedSim> {
+                                int max_contacts, int max_constraints, int cg_iterations, float sleep_tolerance, int sleep_steps) -> std::shared_ptr<RlBatchedSim> {
         MjmlxBatchedConfig cfg{};
         cfg.num_envs           = num_envs;
         cfg.integrator         = MJMLX_INTEGRATOR_EULER;
@@ -345,6 +354,8 @@ NB_MODULE(vkmujoco, m) {
         cfg.max_contacts       = max_contacts;
         cfg.max_constraints    = max_constraints;
         cfg.cg_iterations      = cg_iterations;
+        cfg.sleep_tolerance    = sleep_tolerance;
+        cfg.sleep_steps        = sleep_steps;
         (void)frame_skip; // frame skipping is done by calling step() repeatedly from Python
 
         auto sim = std::make_shared<RlBatchedSim>();
@@ -357,7 +368,7 @@ NB_MODULE(vkmujoco, m) {
         return sim;
     }, nb::arg("model"), nb::arg("num_envs"), nb::arg("frame_skip") = 1,
        nb::arg("use_gpu") = true, nb::arg("solver_iterations") = 0, nb::arg("domain_rand") = false, nb::arg("eq_toggle") = false,
-       nb::arg("max_contacts") = 0, nb::arg("max_constraints") = 0, nb::arg("cg_iterations") = 0);
+       nb::arg("max_contacts") = 0, nb::arg("max_constraints") = 0, nb::arg("cg_iterations") = 0, nb::arg("sleep_tolerance") = 0.0f, nb::arg("sleep_steps") = 0);
 
     m.def("version", []() -> std::string { return mjmlx_version(); });
     m.attr("__version__") = mjmlx_version();
