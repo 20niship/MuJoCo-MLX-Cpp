@@ -9,7 +9,7 @@
 
 struct Result { std::vector<float> q, v, ovf_c, ovf_s; int rc = -1; };
 
-static Result run_gpu(const char* path, int B, int steps) {
+static Result run_gpu(const char* path, int B, int steps, int max_contacts = 0) {
     Result r;
     auto* model = mjmlx_load_model(path);
     if (!model) { fprintf(stderr, "load failed: %s\n", path); exit(1); }
@@ -17,6 +17,7 @@ static Result run_gpu(const char* path, int B, int steps) {
     const int nq = m->nq, nv = m->nv;
     MjmlxBatchedConfig cg = {};
     cg.num_envs = B; cg.use_gpu = 1; cg.integrator = MJMLX_INTEGRATOR_EULER;
+    cg.max_contacts = max_contacts;
     auto* gpu = mjmlx_batched_create(model, &cg);
     std::vector<int> mask(B, 1);
     mjmlx_batched_reset(gpu, mask.data());
@@ -103,6 +104,12 @@ int main(int argc, char** argv) {
     TEST_BEGIN("overflow_deterministic");
     CHECK(g.q == g2.q && g.v == g2.v, "同じ入力・同じモデルで結果がビット一致しない");
     CHECK(g.q[nq + 2] == g.q[2], "env間で結果が異なる(全env同条件)");
+    TEST_END();
+
+    TEST_BEGIN("max_contacts_config_removes_collision_overflow");
+    auto big = run_gpu(argv[1], B, steps, cpu_ncon + 16);
+    CHECK(big.rc == 0 && big.ovf_c[0] == 0.f && big.ovf_c[1] == 0.f, "max_contactsを増やしても衝突バッファが溢れる");
+    CHECK_NO_NAN(big.q.data(), (int)big.q.size(), "qpos");
     TEST_END();
 
     if (mode == "legacy") {

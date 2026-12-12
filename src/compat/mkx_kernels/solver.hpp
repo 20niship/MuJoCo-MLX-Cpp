@@ -122,33 +122,48 @@ inline std::string gen_cw_block(const std::vector<EqCwSpec>& cw, int nv, int row
 } // namespace detail_solver
 
 // ホスト側のscratch確保量(batched.cppのsolver_scratch_per_env)と一致させる責務を持つ、カーネルが1envあたり使うfloat数。
-// 1envあたりの拘束行数の上限。小さいほどscratchが小さくキャッシュに載りやすい(超過分の接触は落ちる)。MJMLX_MAX_EFCで上書き。
-inline int solver_max_efc() { static const int v = getenv("MJMLX_MAX_EFC") ? atoi(getenv("MJMLX_MAX_EFC")) : 256; return v; }
 // 小さいモデル(nv<=32)は拘束行列などをworkgroup共有メモリに置く。globalメモリのレイテンシ(数百cycle)が直列部分を支配するため。
 // 共有メモリに載せるため拘束行数の上限を下げる(超過分の接触は落ちる)。MJMLX_SOLVER_SHARED=0で無効。
 inline bool solver_use_shared(int nv) { static const bool on = !getenv("MJMLX_SOLVER_SHARED") || atoi(getenv("MJMLX_SOLVER_SHARED")) != 0; return on && nv <= 32; }
 // 拘束行が溢れたとき、接触を貫入の深い順に残す(既定on)。MJMLX_OVERFLOW_PRIORITY=0で従来(接触の並び順で打ち切り)。溢れない場合はどちらも同じ。
 inline bool solver_overflow_priority() { static const bool on = !getenv("MJMLX_OVERFLOW_PRIORITY") || atoi(getenv("MJMLX_OVERFLOW_PRIORITY")) != 0; return on; }
-inline int solver_max_efc_for(int nv) { return solver_use_shared(nv) ? std::min(solver_max_efc(), 72) : solver_max_efc(); }
+// 1envあたりの接触数・拘束行数の上限(超過分の接触は落ちる)。小さいほどscratchが小さくキャッシュに載りやすい。
+// 指定値(config)>0ならそれ、次に環境変数MJMLX_MAX_CON/MJMLX_MAX_EFC、どちらも無ければfree joint数から決める(10個以下は従来の128/256のまま)。
+// cg_iters: Newton 1反復あたりのCG回数。物体が多いとnvが大きく、30回ではimpratioが大きいモデルが収束せず発散する(50物体+impratio=10で確認)ので100にする。
+// fast: 物体が多いシーン(free jointが11個以上)向けの並列化版solver(globalメモリ版のみ)。10個以下は従来と同じカーネルを使う。MJMLX_SOLVER_FAST=0/1で強制。
+inline bool solver_fast_default(int nfree) { return getenv("MJMLX_SOLVER_FAST") ? atoi(getenv("MJMLX_SOLVER_FAST")) != 0 : nfree > 10; }
+struct SolverLimits { int max_con, max_efc, cg_iters; bool fast = false; };
+inline SolverLimits solver_limits(int nv, int nfree, int req_con = 0, int req_efc = 0, int req_cg = 0) {
+  auto pick = [](int req, const char* env, int def) { return req > 0 ? req : getenv(env) ? atoi(getenv(env)) : def; };
+  const int con = std::max(1, pick(req_con, "MJMLX_MAX_CON", std::max(128, 8 * nfree)));
+  const int efc = std::max(16, pick(req_efc, "MJMLX_MAX_EFC", std::max(256, 24 * nfree)));
+  const int cg = pick(req_cg, "MJMLX_CGITERS", nfree > 10 ? 100 : 30);
+  return {con, solver_use_shared(nv) ? std::min(efc, 72) : efc, cg, solver_fast_default(nfree) && !solver_use_shared(nv)};
+}
 
 // H領域はCGの作業ベクトル(r,p,Ap)3本=3*nvも兼ねるため、nv<3でもあふれないようmax(nv*nv, 3*nv)とる。
 inline int solver_h_floats(int nv) { return std::max(nv * nv, 3 * nv); }
 // elliptic=true(楕円錐)は錐のHessian(3*max_efc)と錐パラメータ(3*max_efc)の領域を末尾に足す。
-inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false) { return solver_h_floats(nv) + max_efc * nv + 7 * max_efc + 5 * nv + 3 * nv * nv + (elliptic ? 6 * max_efc : 0); }
+// fast版: 拘束行ごとの非零列リスト(最大SP_KR本)と、dofごとの非零行リスト(最大SP_KC本)、Jacobi前処理の対角を末尾に足す(物体が多いとJは疎なので密行列の積を避ける)。
+constexpr int SP_KR = 24, SP_KC = 48;
+inline int solver_fast_floats(int nv, int max_efc) { return max_efc * (SP_KR + 1) + nv * (SP_KC + 2); }
+inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false, bool fast = false) { return solver_h_floats(nv) + max_efc * nv + 7 * max_efc + 5 * nv + 3 * nv * nv + (elliptic ? 6 * max_efc : 0) + (fast ? solver_fast_floats(nv, max_efc) : 0); }
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false, SolverLimits limits = {128, 256, 30}) {
   using namespace detail_solver;
   if(warmstart && !solver_use_shared(nv)) warmstart = false;  // 共有メモリ版のみ対応(非共有版は従来どおり0始点)
   if(warmstart) export_qacc = true;  // 次stepの初期値にするため、拘束が無いenvでもqaccを必ず書く
-  const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : 1e-6f;
+  // fast版は前処理付きCGの打ち切りを緩める(1e-6だと反復上限まで回り、1e-3でも物体の挙動(高さ・速度)は変わらず約1.6倍速い)。
+  const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : (limits.fast && !solver_use_shared(nv) ? 1e-3f : 1e-6f);
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : 1e-10f;  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効
   const float newton_tol = getenv("MJMLX_NTOL") ? (float)atof(getenv("MJMLX_NTOL")) : 1e-4f;  // Newton減少量(g.s)がtrace(M)のこの倍未満なら収束とみなす(CPUとの差は1e-4でも変わらない)。0で無効
   // tendonの拘束行があるモデルは、スレッドごとに判定する早期打ち切り(Newtonのbreakと同じ理由)を出さない。CIのlavapipeで一部のスレッドだけ抜けてbarrierがずれ、qvelが発散した。
   const float ls_tol = (ntlim + ntfl + nteq > 0) ? 0.0f : (getenv("MJMLX_LSTOL") ? (float)atof(getenv("MJMLX_LSTOL")) : 1e-3f);  // 直線探索の二分法を、導関数が初期勾配のこの割合未満で打ち切る。0で無効
-  const int max_efc              = solver_max_efc_for(nv);
+  const int max_efc              = limits.max_efc;
   const bool use_shared          = solver_use_shared(nv);
+  const bool fast                = limits.fast && !use_shared;
   const int contact_stride       = 8;
-  const int max_contacts_per_env = 128;
+  const int max_contacts_per_env = limits.max_con;
 
   int S_H             = 0;
   int S_J             = S_H + solver_h_floats(nv);
@@ -167,10 +182,16 @@ inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float time
   int S_FLOSS         = S_JACP + nv * 3 * nv;  // 接触を並列に組むためスレッド(dof)ごとに3*nvを持つ
   int S_CH            = S_FLOSS + max_efc;  // 楕円錐: 接触ごとの3x3 Hessian(行r,列k -> S_CH + 3r+k)
   int S_CP            = S_CH + (elliptic ? 3 * max_efc : 0);  // 楕円錐: 先頭行に (D0, 摩擦1, 摩擦2)
-  int SCRATCH_PER_ENV = S_CP + (elliptic ? 3 * max_efc : 0);
-  if(SCRATCH_PER_ENV != solver_scratch_floats(nv, max_efc, elliptic)) throw std::logic_error("mjmlx solver: scratchレイアウトとsolver_scratch_floatsが不一致");
+  int S_RIDX          = S_CP + (elliptic ? 3 * max_efc : 0);
+  int S_RNNZ          = S_RIDX + (fast ? max_efc * SP_KR : 0);
+  int S_CIDX          = S_RNNZ + (fast ? max_efc : 0);
+  int S_CNNZ          = S_CIDX + (fast ? nv * SP_KC : 0);
+  int S_PREC          = S_CNNZ + (fast ? nv : 0);
+  int SCRATCH_PER_ENV = S_PREC + (fast ? nv : 0);
+  if(SCRATCH_PER_ENV != solver_scratch_floats(nv, max_efc, elliptic, fast)) throw std::logic_error("mjmlx solver: scratchレイアウトとsolver_scratch_floatsが不一致");
 
-  std::string header = R"GLSL(
+  std::string header = "#define MAX_CON_P1 " + std::to_string(max_contacts_per_env + 1) + "\n";
+  header += R"GLSL(
 vec3 msl_cross(vec3 a, vec3 b) { return cross(a, b); }
 float msl_dot(vec3 a, vec3 b) { return dot(a, b); }
 float msl_len(vec3 a) { return length(a); }
@@ -189,7 +210,7 @@ float efc_cost(float D, float x, float fl) {
 }
 shared int tg_nefc;
 shared int tg_ncp;
-shared int tg_crow0[129];  // 接触ciの拘束行は [tg_crow0[ci], tg_crow0[ci+1])
+shared int tg_crow0[MAX_CON_P1];  // 接触ciの拘束行は [tg_crow0[ci], tg_crow0[ci+1])
 shared float tg_ba;
 shared float tg_g0;
 shared float tg_ntol;
@@ -198,6 +219,8 @@ shared int tg_done;  // 1ならこのenvは収束したのでNewton反復を打�
 shared float tg_rr;
 shared float tg_pAp;
 )GLSL";
+  header += use_shared ? "#define BARB() barrier()\n" : "#define BARB() { barrier(); memoryBarrierBuffer(); }\n";
+  if(fast) header += "shared float sh_red[6*" + std::to_string(nv) + "];\n";
 
   if(elliptic) {
     // 楕円錐(condim=3: 法線+接線2)1接触分のコスト・力・Hessian(MuJoCo engine_solver.cのPrimalUpdateConstraint/HessianConeと同じ3領域)。
@@ -368,10 +391,23 @@ shared float tg_pAp;
      << "uint con_off = bid * MAX_CON * CON_STRIDE;\n"
      << "uint qfc_off = bid * NV;\n\n";
 
-  // J^T f: 依存したFMAの鎖が行数だけ続くと遅いので、4本の独立した累積に分ける
-  ss << "#define JTF(S) { float a0_ = 0.0f, a1_ = 0.0f, a2_ = 0.0f, a3_ = 0.0f; int q_ = 0; "
-     << "for (; q_ + 3 < nefc; q_ += 4) { a0_ += J(q_,int(tid))*efc_force(q_); a1_ += J(q_+1,int(tid))*efc_force(q_+1); a2_ += J(q_+2,int(tid))*efc_force(q_+2); a3_ += J(q_+3,int(tid))*efc_force(q_+3); } "
-     << "for (; q_ < nefc; q_++) a0_ += J(q_,int(tid))*efc_force(q_); S = (a0_ + a1_) + (a2_ + a3_); }\n";
+  // J^T f: 依存したFMAの鎖が行数だけ続くと遅いので、4本の独立した累積に分ける(fast版は非零行リストで足す)
+  if(fast) {
+    int p2 = 1; while(p2 * 2 < nv) p2 *= 2;
+    ss << "#define RIDX(r,k) solver_scratch[s_off + " << S_RIDX << " + (r)*" << SP_KR << " + (k)]\n"
+       << "#define RNNZ(r) int(solver_scratch[s_off + " << S_RNNZ << " + (r)])\n"
+       << "#define CIDX(d,k) solver_scratch[s_off + " << S_CIDX << " + (d)*" << SP_KC << " + (k)]\n"
+       << "#define CNNZ(d) int(solver_scratch[s_off + " << S_CNNZ << " + (d)])\n"
+       << "#define PREC(d) solver_scratch[s_off + " << S_PREC << " + (d)]\n"
+       << "const int SP_KR = " << SP_KR << ";\nconst int SP_KC = " << SP_KC << ";\n"
+       // ワークグループ内の総和(木構造、全スレッドが同じ結果を得る)。共有配列だけなのでbarrier()で足りる。
+       << "#define BLOCKSUM2(v, w, out, out2) { sh_red[int(tid)] = (v); sh_red[NV+int(tid)] = (w); barrier(); for (int s_ = " << p2 << "; s_ > 0; s_ >>= 1) { if (int(tid) + s_ < NV && int(tid) < s_) { sh_red[int(tid)] += sh_red[int(tid)+s_]; sh_red[NV+int(tid)] += sh_red[NV+int(tid)+s_]; } barrier(); } out = sh_red[0]; out2 = sh_red[NV]; barrier(); }\n"
+       << "#define JTF(S) { float a_ = 0.0f; int cn_ = CNNZ(int(tid)); if (cn_ >= 0) { for (int k_ = 0; k_ < cn_; k_++) { int r_ = int(CIDX(int(tid),k_)); a_ += J(r_,int(tid))*efc_force(r_); } } else { for (int q_ = 0; q_ < nefc; q_++) a_ += J(q_,int(tid))*efc_force(q_); } S = a_; }\n";
+  } else {
+    ss << "#define JTF(S) { float a0_ = 0.0f, a1_ = 0.0f, a2_ = 0.0f, a3_ = 0.0f; int q_ = 0; "
+       << "for (; q_ + 3 < nefc; q_ += 4) { a0_ += J(q_,int(tid))*efc_force(q_); a1_ += J(q_+1,int(tid))*efc_force(q_+1); a2_ += J(q_+2,int(tid))*efc_force(q_+2); a3_ += J(q_+3,int(tid))*efc_force(q_+3); } "
+       << "for (; q_ < nefc; q_++) a0_ += J(q_,int(tid))*efc_force(q_); S = (a0_ + a1_) + (a2_ + a3_); }\n";
+  }
   ss << (elliptic ? "#define EFC_REFRESH_G(r) { float fl_ = efc_floss(r); float jr_ = Jaref(r); " : "#define EFC_REFRESH(r) { float fl_ = efc_floss(r); float jr_ = Jaref(r); ")
      << "if (fl_ < 0.0f) { act(r) = 1.0f; efc_force(r) = efc_D(r) * (-jr_); } else if (fl_ > 0.0f) { float fd_ = efc_D(r) * jr_; if (abs(fd_) < fl_) { act(r) = 1.0f; efc_force(r) = -fd_; } else { act(r) = 0.0f; efc_force(r) = (jr_ > 0.0f) ? -fl_ : fl_; } } "
      << "else { act(r) = (jr_ < 0.0f) ? 1.0f : 0.0f; efc_force(r) = efc_D(r) * (-jr_) * act(r); } }\n";
@@ -867,6 +903,7 @@ if (nefc == 0 && !EXPORT_QACC) {
     return;
 }
 
+SP_BUILD
 WS_INIT
 // qacc=0から始めるので M*qacc=0、J*qacc=0(Jaref=-aref)。行ごとに独立なので全スレッドで並列に更新する。
 Ma(int(tid)) = 0.0f;
@@ -927,7 +964,7 @@ CG_BEGIN
     }
 CG_END
     SABL3
-    { float s = 0.0f; for (int j = 0; j < NV; j++) s += QMV(int(tid)*NV + j)*search_d(j); Mv_arr(int(tid)) = s; }
+    MV_SEARCH
     barrier(); memoryBarrierBuffer();
 
 LS_BEGIN
@@ -1061,6 +1098,83 @@ if (tid == 0u) {
     barrier();
 )GLSL";
 
+  // fast版(物体が多いシーン): 行・列の非零リストでJ積を疎にし、Mは木ごとのブロック対角なので非零範囲だけ掛ける。CGのdotは木構造の並列総和、前処理はJacobi(M+J^T D Jの対角)。
+  const std::string kSpBuild = R"GLSL(
+    int mlo = NV, mhi = -1;
+    for (int j = 0; j < NV; j++) { if (QMV(int(tid)*NV + j) != 0.0f) { mlo = min(mlo, j); mhi = max(mhi, j); } }
+    if (mhi < 0) { mlo = int(tid); mhi = int(tid); }
+    for (int r2 = int(tid); r2 < nefc; r2 += NV) {
+        int c = 0;
+        for (int j = 0; j < NV; j++) { if (J(r2,j) != 0.0f) { if (c < SP_KR) RIDX(r2,c) = float(j); c++; } }
+        solver_scratch[s_off + RNNZ_OFF + r2] = float(c <= SP_KR ? c : -1);
+    }
+    {
+        int c = 0;
+        for (int r2 = 0; r2 < nefc; r2++) { if (J(r2,int(tid)) != 0.0f) { if (c < SP_KC) CIDX(int(tid),c) = float(r2); c++; } }
+        solver_scratch[s_off + CNNZ_OFF + int(tid)] = float(c <= SP_KC ? c : -1);
+    }
+    barrier(); memoryBarrierBuffer();
+)GLSL";
+  const std::string kPrec = R"GLSL(
+    {   // Jacobi前処理: M+J^T(D act)Jの対角(楕円錐の行はそのHessianの対角)
+        float dg = QMV(int(tid)*NV + int(tid));
+        int cn_ = CNNZ(int(tid));
+        int nn_ = cn_ >= 0 ? cn_ : nefc;
+        for (int k_ = 0; k_ < nn_; k_++) {
+            int r_ = cn_ >= 0 ? int(CIDX(int(tid),k_)) : k_;
+            float jr_ = J(r_, int(tid));
+            float w_ = efc_D(r_)*act(r_);
+            PREC_CONE
+            dg += w_*jr_*jr_;
+        }
+        PREC(int(tid)) = 1.0f / max(dg, 1e-8f);
+    }
+    BARB();
+)GLSL";
+  const std::string kCgFast = R"GLSL(
+    search_d(int(tid)) = 0.0f;
+    cg_r(int(tid)) = -grad(int(tid));
+)GLSL" + kPrec + R"GLSL(
+    float rr, rz;
+    {
+        float z0_ = cg_r(int(tid))*PREC(int(tid));
+        cg_p(int(tid)) = z0_;
+        BLOCKSUM2(cg_r(int(tid))*cg_r(int(tid)), cg_r(int(tid))*z0_, rr, rz)
+    }
+    const float rr0 = rr;
+    BARB();
+    for (int cg_it = 0; cg_it < CG_ITERS; cg_it++) {
+        if (rr < 1e-20f || rr < CG_TOL * rr0) break;
+        float mp = MJMINVAL_SV * cg_p(int(tid));
+        for (int j = mlo; j <= mhi; j++) mp += QMV(int(tid)*NV + j) * cg_p(j);
+        for (int r2 = int(tid); r2 < nefc; r2 += NV) {
+            float s = 0.0f;
+            int rn = RNNZ(r2);
+            if (rn >= 0) { for (int k = 0; k < rn; k++) { int j = int(RIDX(r2,k)); s += J(r2,j)*cg_p(j); } }
+            else { for (int j = 0; j < NV; j++) s += J(r2,j)*cg_p(j); }
+            ELL_CGJV
+        }
+        BARB();
+        ELL_CG2
+        float jt = 0.0f;
+        { int cn = CNNZ(int(tid));
+          if (cn >= 0) { for (int k = 0; k < cn; k++) { int r2 = int(CIDX(int(tid),k)); jt += J(r2,int(tid))*Jv_arr(r2); } }
+          else { for (int r2 = 0; r2 < nefc; r2++) jt += J(r2,int(tid))*Jv_arr(r2); } }
+        cg_Ap(int(tid)) = mp + jt;
+        float pAp_, unused_;
+        BLOCKSUM2(cg_p(int(tid))*cg_Ap(int(tid)), 0.0f, pAp_, unused_)
+        float alpha_cg = rz / max(pAp_, 1e-30f);
+        search_d(int(tid)) += alpha_cg * cg_p(int(tid));
+        cg_r(int(tid)) -= alpha_cg * cg_Ap(int(tid));
+        float z_ = cg_r(int(tid))*PREC(int(tid));
+        float rzn;
+        BLOCKSUM2(cg_r(int(tid))*cg_r(int(tid)), cg_r(int(tid))*z_, rr, rzn)
+        float beta_cg = rzn / max(rz, 1e-30f);
+        rz = rzn;
+        cg_p(int(tid)) = z_ + beta_cg * cg_p(int(tid));
+        BARB();
+    }
+)GLSL";
   const std::string kLineSearchParallel = R"GLSL(
     // 直線探索を全スレッドで並列に行う(共有メモリ版)。行(拘束)はスレッドに割り当て、合計は共有配列に書いてbarrier後に全スレッドが同じ順で足すので結果は全スレッドで一致する。
     for (int r2 = int(tid); r2 < nefc; r2 += NV) { float s = 0.0f; for (int j = 0; j < NV; j++) s += J(r2,j)*search_d(j); Jv_arr(r2) = s; }
@@ -1245,9 +1359,29 @@ barrier();
     rep("SABL3", sabl == 3, "search_d(int(tid))");
     rep("SABL4", sabl == 4, "tg_ba + search_d(int(tid))");
     {
+      auto rep_all2 = [&](const std::string& key, const std::string& with) { for(size_t q = body.find(key); q != std::string::npos; q = body.find(key, q + with.size())) body.replace(q, key.size(), with); };
+      std::string spb = kSpBuild;
+      rep_all2("RNNZ_OFF", std::to_string(S_RNNZ)); rep_all2("CNNZ_OFF", std::to_string(S_CNNZ));
+      auto rs = [&](std::string& t, const std::string& k, const std::string& w) { for(size_t q = t.find(k); q != std::string::npos; q = t.find(k, q + w.size())) t.replace(q, k.size(), w); };
+      rs(spb, "RNNZ_OFF", std::to_string(S_RNNZ)); rs(spb, "CNNZ_OFF", std::to_string(S_CNNZ));
+      rep_all2("SP_BUILD\n", fast ? spb : "");
+      rep_all2("MV_SEARCH", fast ? "{ float s = 0.0f; for (int j = mlo; j <= mhi; j++) s += QMV(int(tid)*NV + j)*search_d(j); Mv_arr(int(tid)) = s; }"
+                                 : "{ float s = 0.0f; for (int j = 0; j < NV; j++) s += QMV(int(tid)*NV + j)*search_d(j); Mv_arr(int(tid)) = s; }");
+    }
+    {
       size_t b0 = body.find("LS_BEGIN\n"), e0 = body.find("LS_END\n");
       if(b0 != std::string::npos && e0 != std::string::npos) {
-        if(use_shared) body.replace(b0, e0 + 7 - b0, kLineSearchParallel);
+        if(use_shared || fast) {
+          std::string ls = kLineSearchParallel;  // globalメモリ版はbarrier後にバッファの可視性も要る(BARB)
+          for(size_t q = ls.find("barrier();"); q != std::string::npos; q = ls.find("barrier();", q + 7)) ls.replace(q, 10, "BARB();");
+          if(fast) {  // Jvを疎な行リストで計算
+            const std::string dense = "for (int j = 0; j < NV; j++) s += J(r2,j)*search_d(j); Jv_arr(r2) = s;";
+            size_t q = ls.find(dense);
+            if(q == std::string::npos) throw std::logic_error("mjmlx solver: fast直線探索の置換位置が見つからない");
+            ls.replace(q, dense.size(), "int rn = RNNZ(r2); if (rn >= 0) { for (int k = 0; k < rn; k++) { int j = int(RIDX(r2,k)); s += J(r2,j)*search_d(j); } } else { for (int j = 0; j < NV; j++) s += J(r2,j)*search_d(j); } Jv_arr(r2) = s;");
+          }
+          body.replace(b0, e0 + 7 - b0, ls);
+        }
         else { body.erase(e0, 7); body.erase(b0, 9); }
       }
     }
@@ -1256,6 +1390,12 @@ barrier();
       size_t b0 = body.find("CG_BEGIN\n"), e0 = body.find("CG_END\n");
       if(b0 != std::string::npos && e0 != std::string::npos) {
         if(use_shared && !use_cg) body.replace(b0, e0 + 7 - b0, kDirectSolve);
+        else if(fast) {
+          std::string cg = kCgFast;
+          const std::string key = "PREC_CONE", w = elliptic ? "if (efc_floss(r_) < -1.5f) { int k0_ = (efc_floss(r_) > -2.5f) ? 0 : ((efc_floss(r_-1) > -2.5f) ? 1 : 2); w_ = CH(r_, k0_); }" : "";  // 楕円錐の行: Hessianの対角(法線行=floss -2はCH(r,0)、接線行は先頭行からの距離で1か2)
+          cg.replace(cg.find(key), key.size(), w);
+          body.replace(b0, e0 + 7 - b0, cg);
+        }
         else { body.erase(e0, 7); body.erase(b0, 9); }
       }
     }
@@ -1277,14 +1417,14 @@ barrier();
         {"ELL_S_DD", "", "for (int ci2 = 0; ci2 < tg_ncp; ci2++) { int r0_ = tg_crow0[ci2]; if (tg_crow0[ci2+1] - r0_ != 3) continue; float c_; vec3 f_; mat3 H_; vec3 v_ = CONE_V(r0_); cone_fh(CONE_P3(r0_), CONE_X(r0_) + mid*v_, c_, f_, H_); dd -= dot(f_, v_); }"},
         {"ELL_S_C0", "", "for (int ci2 = 0; ci2 < tg_ncp; ci2++) { int r0_ = tg_crow0[ci2]; if (tg_crow0[ci2+1] - r0_ != 3) continue; float c_; vec3 f_; mat3 H_; cone_fh(CONE_P3(r0_), CONE_X(r0_), c_, f_, H_); cc2 += c_; }"},
         {"ELL_S_CA", "", "for (int ci2 = 0; ci2 < tg_ncp; ci2++) { int r0_ = tg_crow0[ci2]; if (tg_crow0[ci2+1] - r0_ != 3) continue; float c_; vec3 f_; mat3 H_; cone_fh(CONE_P3(r0_), CONE_X(r0_) + a*CONE_V(r0_), c_, f_, H_); tc2 += c_; }"},
-        {"ELL_P_BAR", "", "barrier();"},
+        {"ELL_P_BAR", "", "BARB();"},
         {"ELL_P_QC", "", "for (int ci2 = int(tid); ci2 < tg_ncp; ci2 += NV) { int r0_ = tg_crow0[ci2]; if (tg_crow0[ci2+1] - r0_ != 3) continue; vec3 v_ = CONE_V(r0_); qc_p += 0.5f*dot(v_, CONE_HV(r0_, v_)); }"},
         {"ELL_P_DD", "", "for (int ci2 = int(tid); ci2 < tg_ncp; ci2 += NV) { int r0_ = tg_crow0[ci2]; if (tg_crow0[ci2+1] - r0_ != 3) continue; float c_; vec3 f_; mat3 H_; vec3 v_ = CONE_V(r0_); cone_fh(CONE_P3(r0_), CONE_X(r0_) + mid*v_, c_, f_, H_); dd_p -= dot(f_, v_); }"},
         {"ELL_P_C", "", "for (int ci2 = int(tid); ci2 < tg_ncp; ci2 += NV) { int r0_ = tg_crow0[ci2]; if (tg_crow0[ci2+1] - r0_ != 3) continue; float c_; vec3 f_; mat3 H_; vec3 x_ = CONE_X(r0_), v_ = CONE_V(r0_); vec3 p_ = CONE_P3(r0_);\n"
                            "            cone_fh(p_, x_, c_, f_, H_); cc_p += c_; cone_fh(p_, x_ + als[0]*v_, c_, f_, H_); tc_p0 += c_; cone_fh(p_, x_ + als[1]*v_, c_, f_, H_); tc_p1 += c_; cone_fh(p_, x_ + als[2]*v_, c_, f_, H_); tc_p2 += c_;\n"
                            "            cone_fh(p_, x_ + als[3]*v_, c_, f_, H_); tc_p3 += c_; cone_fh(p_, x_ + als[4]*v_, c_, f_, H_); tc_p4 += c_; }"},
         {"ELL_P_UPD", "for (int r2 = int(tid); r2 < nefc; r2 += NV) { Jaref(r2) += ba_local*Jv_arr(r2); EFC_REFRESH(r2); }",
-                      "for (int r2 = int(tid); r2 < nefc; r2 += NV) Jaref(r2) += ba_local*Jv_arr(r2);\n    barrier();\n    for (int r2 = int(tid); r2 < nefc; r2 += NV) EFC_REFRESH(r2);"},
+                      "for (int r2 = int(tid); r2 < nefc; r2 += NV) Jaref(r2) += ba_local*Jv_arr(r2);\n    BARB();\n    for (int r2 = int(tid); r2 < nefc; r2 += NV) EFC_REFRESH(r2);"},
         {"ELL_HB", "", "for (int ci2 = 0; ci2 < tg_ncp; ci2++) { int r0_ = tg_crow0[ci2]; if (tg_crow0[ci2+1] - r0_ != 3) continue;\n"
                        "            vec3 jt_ = vec3(J(r0_, int(tid)), J(r0_+1, int(tid)), J(r0_+2, int(tid)));\n"
                        "            vec3 w_ = vec3(dot(jt_, vec3(CH(r0_,0), CH(r0_+1,0), CH(r0_+2,0))), dot(jt_, vec3(CH(r0_,1), CH(r0_+1,1), CH(r0_+2,1))), dot(jt_, vec3(CH(r0_,2), CH(r0_+1,2), CH(r0_+2,2))));\n"

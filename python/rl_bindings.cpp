@@ -333,7 +333,8 @@ NB_MODULE(vkmujoco, m) {
     }, nb::arg("xml_path"), nb::arg("self_collision") = true, nb::arg("max_condim") = 0);
 
     m.def("create_batched", [](std::shared_ptr<RlModel> model, int num_envs, int frame_skip,
-                                bool use_gpu, int solver_iterations, bool domain_rand, bool eq_toggle) -> std::shared_ptr<RlBatchedSim> {
+                                bool use_gpu, int solver_iterations, bool domain_rand, bool eq_toggle,
+                                int max_contacts, int max_constraints, int cg_iterations) -> std::shared_ptr<RlBatchedSim> {
         MjmlxBatchedConfig cfg{};
         cfg.num_envs           = num_envs;
         cfg.integrator         = MJMLX_INTEGRATOR_EULER;
@@ -341,6 +342,9 @@ NB_MODULE(vkmujoco, m) {
         cfg.solver_iterations  = solver_iterations;
         cfg.domain_rand        = domain_rand ? 1 : 0;
         cfg.eq_toggle          = eq_toggle ? 1 : 0;
+        cfg.max_contacts       = max_contacts;
+        cfg.max_constraints    = max_constraints;
+        cfg.cg_iterations      = cg_iterations;
         (void)frame_skip; // frame skipping is done by calling step() repeatedly from Python
 
         auto sim = std::make_shared<RlBatchedSim>();
@@ -352,7 +356,8 @@ NB_MODULE(vkmujoco, m) {
         sim->nq = info.nq; sim->nv = info.nv; sim->nu = info.nu; sim->nbody = info.nbody;
         return sim;
     }, nb::arg("model"), nb::arg("num_envs"), nb::arg("frame_skip") = 1,
-       nb::arg("use_gpu") = true, nb::arg("solver_iterations") = 0, nb::arg("domain_rand") = false, nb::arg("eq_toggle") = false);
+       nb::arg("use_gpu") = true, nb::arg("solver_iterations") = 0, nb::arg("domain_rand") = false, nb::arg("eq_toggle") = false,
+       nb::arg("max_contacts") = 0, nb::arg("max_constraints") = 0, nb::arg("cg_iterations") = 0);
 
     m.def("version", []() -> std::string { return mjmlx_version(); });
     m.attr("__version__") = mjmlx_version();

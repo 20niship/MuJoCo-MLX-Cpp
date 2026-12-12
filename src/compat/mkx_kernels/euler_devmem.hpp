@@ -25,7 +25,7 @@ inline std::string euler_devmem_fmt_float(float x) {
   return s;
 }
 
-inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals, const std::vector<float>* damp_joint = nullptr, const ImplicitDense* dd = nullptr) {
+inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, const std::vector<int>& simple_qa, const std::vector<int>& simple_da, const std::vector<std::pair<int, int>>& free_joints, const std::vector<std::pair<int, int>>& ball_joints, const std::vector<float>& dof_damping_vals, const std::vector<float>* damp_joint = nullptr, const ImplicitDense* dd = nullptr, const std::vector<int>* fz_static = nullptr) {
   int n              = nv;
   std::string dt_str = euler_devmem_fmt_float(dt);
   std::ostringstream ss;
@@ -37,7 +37,16 @@ inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, co
      << "uint voff = batch_idx * n;\n"
      << "uint qoff = batch_idx * " << nq << "u;\n"
 
-     << "for (uint i = 0u; i < n * n; i++) L_scratch[moff + i] = qM[uint(i)*NBATCH+batch_idx];\n";
+     ;
+  // fz_static: 各行の最初の非零列(木ごとのブロック対角の先頭dof)。あれば質量行列は下三角のブロック内だけ読み(物体が多いとn^2回の読み書きが支配的になる)、無ければ全要素を読んで実行時に調べる。
+  if(fz_static) {
+    ss << "const int FZ0[" << n << "] = int[](";
+    for(int i = 0; i < n; i++) ss << (*fz_static)[static_cast<size_t>(i)] << (i + 1 < n ? "," : "");
+    ss << ");\n"
+       << "for (uint i = 0u; i < n; i++) for (uint k = uint(FZ0[i] + int(batch_idx >> 30u)); k <= i; k++) L_scratch[moff + i*n+k] = qM[uint(i*n+k)*NBATCH+batch_idx];\n";
+  } else {
+    ss << "for (uint i = 0u; i < n * n; i++) L_scratch[moff + i] = qM[uint(i)*NBATCH+batch_idx];\n";
+  }
 
   if(!damp_joint) for(int i = 0; i < nv; i++) {
     if(dof_damping_vals[static_cast<size_t>(i)] != 0.0f) {
@@ -59,15 +68,24 @@ inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, co
   ss << "float rhs[" << n << "];\n"
      << "for (uint i = 0u; i < n; i++) rhs[i] = qfrc_smooth[uint(i)*NBATCH+batch_idx] + qfrc_constraint[voff+i];\n"
 
+     // 質量行列は木ごとのブロック対角(物体が多いシーンではほぼ空)なので、各行の最初の非零列fz[i]から先だけを計算するスカイライン・コレスキーにする。
+     // コレスキーのfill-inは各行のfz[i]より左に出ないので、飛ばすのは厳密に0の項だけで結果は密な実装と同じ。
+     << "int fz[" << n << "];\n";
+  if(fz_static) ss << "for (uint i = 0u; i < n; i++) fz[i] = FZ0[i] + int(batch_idx >> 30u);\n";  // 実行時の値に見せて、コンパイラがn^2回のループを完全展開しないようにする
+  else ss << "for (uint i = 0u; i < n; i++) { uint f = 0u; while (f < i && L_scratch[moff + i*n+f] == 0.0f) f++; fz[i] = int(f); }\n";
+  ss
+
      << "for (uint j = 0u; j < n; j++) {\n"
      << "  float s = 0.0f;\n"
-     << "  for (uint k = 0u; k < j; k++) { float v = L_scratch[moff + j*n+k]; s += v*v; }\n"
+     << "  int fj = fz[j];\n"
+     << "  for (uint k = uint(fj); k < j; k++) { float v = L_scratch[moff + j*n+k]; s += v*v; }\n"
      << "  float diagv = L_scratch[moff + j*n+j] - s;\n"
      << "  diagv = sqrt(max(diagv, 1e-6f));\n"
      << "  L_scratch[moff + j*n+j] = diagv;\n"
      << "  for (uint i = j+1u; i < n; i++) {\n"
+     << "    if (fz[i] > int(j)) continue;\n"
      << "    float s2 = 0.0f;\n"
-     << "    for (uint k = 0u; k < j; k++) s2 += L_scratch[moff + i*n+k] * L_scratch[moff + j*n+k];\n"
+     << "    for (uint k = uint(max(fz[i], fj)); k < j; k++) s2 += L_scratch[moff + i*n+k] * L_scratch[moff + j*n+k];\n"
      << "    L_scratch[moff + i*n+j] = (L_scratch[moff + i*n+j] - s2) / diagv;\n"
      << "  }\n"
      << "}\n"
@@ -75,14 +93,14 @@ inline mkx::fast::Kernel<> make_euler_devmem_kernel(int nv, int nq, float dt, co
      << "float y[" << n << "];\n"
      << "for (uint i = 0u; i < n; i++) {\n"
      << "  float s = 0.0f;\n"
-     << "  for (uint k = 0u; k < i; k++) s += L_scratch[moff + i*n+k] * y[k];\n"
+     << "  for (uint k = uint(fz[i]); k < i; k++) s += L_scratch[moff + i*n+k] * y[k];\n"
      << "  y[i] = (rhs[i] - s) / L_scratch[moff + i*n+i];\n"
      << "}\n"
 
      << "float qacc[" << n << "];\n"
      << "for (int i = " << (n - 1) << "; i >= 0; i--) {\n"
      << "  float s = 0.0f;\n"
-     << "  for (uint k = uint(i)+1u; k < n; k++) s += L_scratch[moff + k*n+uint(i)] * qacc[k];\n"
+     << "  for (uint k = uint(i)+1u; k < n; k++) { if (fz[k] <= i) s += L_scratch[moff + k*n+uint(i)] * qacc[k]; }\n"
      << "  qacc[i] = (y[i] - s) / L_scratch[moff + i*n+i];\n"
      << "}\n"
 

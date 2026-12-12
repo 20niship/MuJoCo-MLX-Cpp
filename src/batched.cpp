@@ -429,7 +429,6 @@ static int forward_scratch_per_env(const Model& m) {
 
 // ── Backend-agnostic host data builders for GLSL (mkx_kernels) collision/solver dispatch ──
 static const int CONTACT_STRIDE = 8;
-static const int MAX_CONTACTS_PER_ENV = 128;
 
 // MJMLX_PROF=1: 各段(kin/forward/collision/solver/cfrc/euler)の直後に評価して区間時間を集計し、50step毎に標準エラーへ出す。
 static void prof_stage(const char* name, const std::vector<mx::array>& outs) {
@@ -511,10 +510,8 @@ MJMLX_NO_VECTORIZE static mx::array build_collision_pair_data(const Model& m) {
 }
 
 // solverカーネルのscratchレイアウト(GLSL版はefc長の配列7本)以上でなければならない。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。
-static int solver_scratch_per_env(const Model& m, bool elliptic) {
-    int nv = m.nv;
-    const int MAX_EFC = mkx_kernels::solver_max_efc_for(nv);
-    return mkx_kernels::solver_scratch_floats(nv, MAX_EFC, elliptic);
+static int solver_scratch_per_env(const Model& m, int max_efc, bool elliptic, bool fast) {
+    return mkx_kernels::solver_scratch_floats(m.nv, max_efc, elliptic, fast);
 }
 
 // 楕円錐(cone="elliptic")としてGPUソルバで解くか。対応はcondim 1/3のペアのみ(法線+接線2の錐)。condim 2/4/6のペアがあるモデルは警告してモデル全体をピラミッド錐で解く。
@@ -776,6 +773,7 @@ static mx::array build_body_rootid(const Model& m) {
 using KernelFn = mkx::fast::Kernel<>;
 
 struct BatchedStepContext {
+    mkx_kernels::SolverLimits limits{128, 256, 30};  // 1envあたりの接触数・拘束行数の上限とCG回数
     std::shared_ptr<EnvRand> er;  // nullptrならランダム化なし(カーネルは従来のまま)
     std::shared_ptr<EqToggle> et;  // nullptrなら等式のenv別on/offなし(カーネルは従来のまま)
     bool eq_toggle_in_kernel = false;  // 実際にsolverカーネルがeq_active入力を持つ(等式行が1本以上ある時)
@@ -863,8 +861,10 @@ static std::vector<mx::array> kin_inputs(const BatchedStepContext& c, const mx::
     return v;
 }
 
-static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false, std::shared_ptr<EqToggle> et = nullptr) {
+static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false, std::shared_ptr<EqToggle> et = nullptr, mkx_kernels::SolverLimits limits = {128, 256, 30}) {
     auto ctx = std::make_shared<BatchedStepContext>();
+    ctx->limits = limits;
+    ctx->limits.fast = mkx_kernels::solver_fast_default((int)m.cache.free_joints.size()) && !mkx_kernels::solver_use_shared(m.nv);
     ctx->er = er;
     ctx->mocap = mocap;
     ctx->et = et;
@@ -1028,7 +1028,15 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         if (no_implicit && mkx_kernels::solver_use_shared(m.nv) && !getenv("MJMLX_EULER_EXACT"))
             ctx->euler_acc_kernel = mkx_kernels::make_euler_from_qacc_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj);
     } else if (m.nv <= EULER_DEVMEM_MAX_NV) {
-        ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get());
+        // 質量行列は木ごとのブロック対角なので、各dofの木の先頭dofを行の最初の非零列にする(陰的なtendon項は木をまたいで結合するので、その場合は実行時に調べる)。
+        std::vector<int> fz_static;
+        if (idd->tens.empty()) {
+            mx::eval(m.dof_parentid);
+            const int* par = m.dof_parentid.data<int>();
+            fz_static.assign(m.nv, 0);
+            for (int i = 0; i < m.nv; i++) fz_static[i] = par[i] < 0 ? i : fz_static[par[i]];
+        }
+        ctx->euler_devmem_kernel = mkx_kernels::make_euler_devmem_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get(), fz_static.empty() ? nullptr : &fz_static);
         ctx->uses_devmem_euler = true;
     }
 
@@ -1111,7 +1119,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
 
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] collision: ngeom=%d pairs=%d\n", m.ngeom, (int)m.cache.collision_pairs.size());
         ctx->collision_kernel = mkx_kernels::make_collision_kernel(
-            m.ngeom, (int)m.cache.collision_pairs.size(), MAX_CONTACTS_PER_ENV,
+            m.ngeom, (int)m.cache.collision_pairs.size(), ctx->limits.max_con,
             m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>(),
             ctx->coll_has_hfield ? &hf_host : nullptr, er ? er->flags : 0);
         ctx->uses_gpu_collision = true;
@@ -1151,13 +1159,13 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // モデル既定のiterations(CPU厳密Cholesky向けに100等)はGPUのCGソルバでは過大なので3で頭打ちにする。呼び出し側がsolver_iterationsで明示した値は尊重する(接触が複数重なると3回では収束せず速度が発散する場合がある)。
         // SDF接触は1ペアで多数点(sdf_initpoints)になり剛性も高いため、3回ではNewtonが収束せず発散/脱落する(SDFギアは5回以上で一致)。
         int si = (solver_iters_override > 0) ? solver_iters_override : std::min(raw_si, m.has_sdf ? 10 : 3);
-        int cgi = getenv("MJMLX_CGITERS") ? atoi(getenv("MJMLX_CGITERS")) : 30;  // CPUとの差を小さくするため十分に回す(CG_TOLで早期終了する)
+        const int cgi = ctx->limits.cg_iters;  // CPUとの差を小さくするため十分に回す(CG_TOLで早期終了する)
         // frictionloss拘束(区分二次で飽和する)は有効/無効の切り替わりを反復で辿るため、3回では静止付近で1e-2級のずれが残る(8回で1e-4)。速度優先ならconfigのsolver_iterationsで下げられる。
         if (ctx->solver_nfl > 0 || ctx->solver_ntfl > 0) si = std::max(si, std::min(raw_si, 8));
         // 楕円錐は摩擦の側面/頂点/底面の切り替わりを反復で辿る(非共有メモリ版のCG近似Newtonでは3回だと静止摩擦が1e-2級ずれ、6回で厳密に一致する)。
         if (use_elliptic && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 8));
-        ctx->solver_scratch_size = solver_scratch_per_env(m, use_elliptic);
-        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, mkx_kernels::solver_max_efc_for(m.nv), use_elliptic)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
+        ctx->solver_scratch_size = solver_scratch_per_env(m, ctx->limits.max_efc, use_elliptic, ctx->limits.fast);
+        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, ctx->limits.max_efc, use_elliptic, ctx->limits.fast)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
         ctx->solver_pair_props = build_solver_pair_props(m);
         ctx->solver_body_dof_masks = build_body_dof_masks(m);
         ctx->solver_body_rootid = build_body_rootid(m);
@@ -1177,11 +1185,11 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // iterationsが多いモデルはCPUが収束するので始点に依らず、GPUは上限(3回)で打ち切るため衝突直後などでwarmstart(qacc_smooth始点)の方が収束が遅く、有効にすると悪化する(flag_gravity_on等)。
         ctx->solver_warmstart = !(m.opt.disableflags & DisableBit::WARMSTART) && mkx_kernels::solver_use_shared(m.nv) && !is_rk4 && si >= std::max(m.opt.iterations, 1) && !(getenv("MJMLX_SOLVER_WARMSTART") && atoi(getenv("MJMLX_SOLVER_WARMSTART")) == 0);
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
         if (!dis_contact)  // 接触が無ければcfrc_ext(接触力のbody別合計)も不要
-            ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV)
-                                               : mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, MAX_CONTACTS_PER_ENV);
+            ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, ctx->limits.max_con)
+                                               : mkx_kernels::make_cfrc_ext_kernel(m.nbody, CONTACT_STRIDE, ctx->limits.max_con);
         ctx->uses_gpu_solver = true;
         }
     }
@@ -1260,15 +1268,15 @@ make_rk4_step(const std::shared_ptr<BatchedStepContext>& ctx, int B, int nq, int
 
 std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override, const void* owner,
-                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, std::shared_ptr<MocapBuf> mocap, bool cfrc_wrench, std::shared_ptr<EqToggle> eq_toggle, bool* warmstart_out) {
+                  std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out, std::shared_ptr<EnvRand> env_rand, std::shared_ptr<MocapBuf> mocap, bool cfrc_wrench, std::shared_ptr<EqToggle> eq_toggle, bool* warmstart_out, int max_con, int max_efc, int cg_iters) {
     m.init_cache();
-    auto ctx = build_context(m, solver_iterations_override, env_rand, mocap, cfrc_wrench, eq_toggle);
+    auto ctx = build_context(m, solver_iterations_override, env_rand, mocap, cfrc_wrench, eq_toggle, {max_con, max_efc, cg_iters});
     if (warmstart_out) *warmstart_out = ctx->solver_warmstart;
     if (mocap && !ctx->kin_kernel) throw std::runtime_error("mocap needs the GPU kinematics kernel");
     if (env_rand && !ctx->uses_gpu_forward) throw std::runtime_error("domain_rand needs the GPU forward kernel (the model must have collision pairs)");
     int B = num_envs;
     if (ctx->uses_gpu_solver && !ctx->uses_gpu_collision) {  // contact無効でソルバだけ走る: 空の接触バッファを1度だけ作る
-        ctx->zero_con = mx::zeros({B * MAX_CONTACTS_PER_ENV * CONTACT_STRIDE}); ctx->zero_cnt = mx::zeros({B});
+        ctx->zero_con = mx::zeros({B * ctx->limits.max_con * CONTACT_STRIDE}); ctx->zero_cnt = mx::zeros({B});
         mx::eval(ctx->zero_con, ctx->zero_cnt);
     }
 
@@ -1497,7 +1505,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                     auto geom_xpos_flat = mx::flatten(kin_view(7, ng * 3, {B, ng, 3}, true));
                     auto geom_xmat_flat = mx::flatten(kin_view(8, ng * 9, {B, ng, 3, 3}, true));
 
-                    int con_buf_sz = B * MAX_CONTACTS_PER_ENV * CONTACT_STRIDE;
+                    int con_buf_sz = B * ctx->limits.max_con * CONTACT_STRIDE;
                     std::vector<mx::array> coll;
                     if (!ctx->uses_gpu_collision) coll = {ctx->zero_con, ctx->zero_cnt};  // contact無効: 衝突はディスパッチしない
                     else {
@@ -1513,7 +1521,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             mx::fast::kernel_shapes({{con_buf_sz}, {B}, {B}}),
                             std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
                         );
-                        // shapeはcon_buf_sz(=B*MAX_CONTACTS_PER_ENV*CONTACT_STRIDE)固定のため永続化(issue #14)。
+                        // shapeはcon_buf_sz(=B*max_con*CONTACT_STRIDE)固定のため永続化(issue #14)。
                         MX_MARK_PERSISTENT(coll_raw[0], owner);
                         MX_MARK_PERSISTENT(coll_raw[1], owner);
                         MX_MARK_PERSISTENT(coll_raw[2], owner);
@@ -1548,7 +1556,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             if (ctx->solver_warmstart) solver_in.push_back(mx::astype(mx::flatten(state[3]), mx::float32));  // 前stepのqacc(SoA)
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
-                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * MAX_CONTACTS_PER_ENV * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
+                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * ctx->limits.max_con * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
                                 std::array<uint32_t, 3>{static_cast<uint32_t>(B * nv), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(nv), 1, 1}
                             );
                             // shapeは毎step固定のため永続化(issue #14)。
@@ -2024,8 +2032,11 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 mc->upload();
                 handle->sim.mocap = mc;
             }
+            model->model.init_cache();
+            const auto limits = mjmlx::mkx_kernels::solver_limits(nv, (int)model->model.cache.free_joints.size(), config->max_contacts, config->max_constraints, config->cg_iterations);
+            handle->sim.max_contacts = limits.max_con;
             handle->sim.compiled_step = mjmlx::make_batched_step(
-                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, handle->sim.mocap, config->cfrc_wrench != 0, handle->sim.eq_toggle, &handle->sim.solver_warmstart);
+                model->model, B, config->use_gpu, config->solver_iterations, &handle->sim, &handle->sim.kinematics, handle->sim.env_rand, handle->sim.mocap, config->cfrc_wrench != 0, handle->sim.eq_toggle, &handle->sim.solver_warmstart, limits.max_con, limits.max_efc, limits.cg_iters);
             if (handle->sim.solver_warmstart) handle->sim.qacc_prev = mx::zeros({B * model->model.nv});
             handle->mj_model = model->mj_model;
             handle->sim.sensor = mjmlx::make_sensor_ctx(model->mj_model, B);
@@ -2050,7 +2061,7 @@ static void check_overflow_warn(const mjmlx::BatchedSim& s) {
     for (int e = 0; e < s.num_envs; e++) { tc += c.data<float>()[e]; tv += v.data<float>()[e]; if (c.data<float>()[e] + v.data<float>()[e] > 0) ne++; }
     if (tc + tv > 0) {
         warned = true;
-        fprintf(stderr, "[mjmlx WARNING] contact overflow: %d env(s), %.0f contact(s) dropped by collision buffer (max %d/env), %.0f by solver rows (shallowest penetrations dropped first). Raise MJMLX_MAX_EFC or reduce contacts. See mjmlx_batched_get_contact_overflow.\n", ne, tc, mjmlx::MAX_CONTACTS_PER_ENV, tv);
+        fprintf(stderr, "[mjmlx WARNING] contact overflow: %d env(s), %.0f contact(s) dropped by collision buffer (max %d/env), %.0f by solver rows (shallowest penetrations dropped first). Raise max_contacts/max_constraints (env: MJMLX_MAX_CON/MJMLX_MAX_EFC) or reduce contacts. See mjmlx_batched_get_contact_overflow.\n", ne, tc, s.max_contacts, tv);
     }
 }
 
@@ -2340,7 +2351,7 @@ MJMLX_API const float* mjmlx_batched_get_qfrc_actuator(const MjmlxBatchedSim* si
     return (sim->sim.qfrc_actuator.size() > 0) ? sim->sim.qfrc_actuator.data<float>() : nullptr;
 }
 
-// 直近のstepで上限超過のため落とした接触数をenv別に返す。coll_out: 衝突カーネルのバッファ(128/env)あふれ、solver_out: ソルバの拘束行(72/256)あふれ(各B要素、不要ならNULL)。
+// 直近のstepで上限超過のため落とした接触数をenv別に返す。coll_out: 衝突カーネルのバッファ(max_contacts/env)あふれ、solver_out: ソルバの拘束行(max_constraints)あふれ(各B要素、不要ならNULL)。
 // 呼ぶとevalして同期するので毎stepは呼ばないこと。戻り値: 0=成功, -1=無効(CPUモード/GPU衝突+ソルバ経路でない)。
 MJMLX_API int mjmlx_batched_get_contact_overflow(const MjmlxBatchedSim* sim, float* coll_out, float* solver_out) {
     if (!sim || sim->cpu_mode) return -1;
