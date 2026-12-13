@@ -436,6 +436,9 @@ static bool block_m_enabled() {
     return true;
 }
 
+// MJMLX_SLEEP_VRAM_FIX=1: solverのscratchを永続バッファで使い回す(既定は従来経路)。
+static bool vram_fix_enabled() { return getenv("MJMLX_SLEEP_VRAM_FIX") && atoi(getenv("MJMLX_SLEEP_VRAM_FIX")) == 1; }
+
 // MJMLX_SLEEP_SKIP=1: 眠った木のkin/forward/euler/衝突の計算を飛ばす。MJMLX_TREE_PAR=1が前提(未設定なら警告して従来経路のまま)。
 static bool sleep_skip_enabled() {
     if (!(getenv("MJMLX_SLEEP_SKIP") && atoi(getenv("MJMLX_SLEEP_SKIP")) == 1)) return false;
@@ -899,6 +902,10 @@ struct BatchedStepContext {
     int solver_nblim = 0;  // ball関節のlimit本数(lim_tabのhinge/slide行の後ろ)
     int solver_nfl = 0;
     int solver_scratch_size = 0;
+    // MJMLX_SLEEP_VRAM_FIX=1: solverのscratch出力は誰も使わず、出力ノードが先に破棄されると永続バッファに割り当たらずstepごとに一時確保(解放はsyncまで遅延)になる。
+    // 出力を握って永続バッファを使い回し、VRAMを「同期間隔のstep数 x scratch」から「scratch 1つ」にする。
+    bool keep_scratch = false;
+    std::vector<mx::array> keep_alive;
 
     int nbody = 0, njnt = 0, nq = 0, nv = 0, nu = 0, ngeom = 0;
 };
@@ -1315,6 +1322,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         if (use_elliptic && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 8));
         // 物体が多いシーン(fast経路)は接触が多く、8回では静止摩擦が足りず箱や円柱まで滑る(piperのピッキングで確認。20回でCPU MuJoCoと同じ挙動)。収束したenvは早期に抜ける。
         if (ctx->limits.fast && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 20));
+        ctx->keep_scratch = vram_fix_enabled();
         ctx->solver_scratch_size = solver_scratch_per_env(m, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0);
         if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
         ctx->solver_pair_props = build_solver_pair_props(m);
@@ -1735,6 +1743,11 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             MX_MARK_PERSISTENT(solver_raw[3], owner);
                             MX_MARK_PERSISTENT(solver_raw[4], owner);
                             solver = mx::fast::kernel_outputs(solver_raw);
+                            if (ctx->keep_scratch) {  // 評価済みの分は手放し、まだ評価前(syncまで溜まっている)stepの出力だけ握る
+                                auto& ka = ctx->keep_alive;
+                                ka.erase(std::remove_if(ka.begin(), ka.end(), [](const mx::array& a) { return a.node()->evaluated; }), ka.end());
+                                ka.push_back(solver[1]);
+                            }
                             solver_qacc = solver[3];
                             ovf_solver = solver[4];
                             have_solver_qacc = true;
@@ -2818,6 +2831,12 @@ MJMLX_API int mjmlx_batched_raycast(MjmlxBatchedSim* sim, const float* pnt, cons
 MJMLX_API void mjmlx_batched_eval_state(const MjmlxBatchedSim* sim) {
     if (!sim || sim->cpu_mode) return;
     mx::eval({sim->sim.qpos, sim->sim.qvel});
+    if (mjmlx::vram_fix_enabled()) {  // 状態配列が全stepの履歴を保持し続けないよう、評価済みの入力参照を切る
+        mx::cut_history(sim->sim.qpos);
+        mx::cut_history(sim->sim.qvel);
+        if (sim->sim.sleep_slots > 0) mx::cut_history(sim->sim.sleep_state);
+        if (sim->sim.solver_warmstart) mx::cut_history(sim->sim.qacc_prev);
+    }
 }
 
 // mj_resetData/mj_resetDataKeyframe と同じく、リセットするenvのqacc_warmstartを0に戻す(qacc_prevはSoA: i*B+env)

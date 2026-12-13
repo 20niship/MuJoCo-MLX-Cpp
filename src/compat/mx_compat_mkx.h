@@ -399,6 +399,14 @@ inline void eval(std::initializer_list<array> arrs) {
 #define MX_MARK_PERSISTENT(arr, owner) mkx::mark_permanent<mx::Backend>((arr).node(), mkx::persistent_location_hash(__FILE__, __LINE__), (owner))
 inline void release_persistent_for_owner(const void* owner) { Backend::release_persistent_for_owner(owner); }
 
+// 評価済みノードの入力参照を切る(前stepの入力ノード、GPUバッファ付きの一時ノードを手放す)。切らないと状態配列(qpos/sleep状態など)が全stepの履歴をつないだまま保持する。
+// 評価済みノードはtopo_sortで葉として扱われるので、切っても後続の評価は変わらない。Viewは入力側のバッファを辿って読むので、View自身の入力は残して先の実体ノードで切る。
+inline void cut_history(const array& a) {
+    mkx::OpNode<Backend>* n = a.node().get();
+    while (n && n->evaluated && (n->type == mkx::OpType::Reshape || n->type == mkx::OpType::Flatten) && !n->inputs.empty()) n = n->inputs[0].get();
+    if (n && n->evaluated) n->inputs.clear();
+}
+
 // 要素単位演算+形状変換をoperator fusionする(mkx::eval一本化済み、他は従来通り個別dispatch)。
 template <class Fn> auto compile(Fn fn) {
     return [fn](const std::vector<array>& inputs) -> std::vector<array> {
