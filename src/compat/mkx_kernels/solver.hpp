@@ -146,13 +146,17 @@ inline int solver_h_floats(int nv) { return std::max(nv * nv, 3 * nv); }
 // elliptic=true(楕円錐)は錐のHessian(3*max_efc)と錐パラメータ(3*max_efc)の領域を末尾に足す。
 // fast版: 拘束行ごとの非零列リスト(最大SP_KR本)と、dofごとの非零行リスト(最大SP_KC本)、Jacobi前処理の対角を末尾に足す(物体が多いとJは疎なので密行列の積を避ける)。
 constexpr int SP_KR = 24, SP_KC = 48;
-inline int solver_fast_floats(int nv, int max_efc) { return max_efc * (SP_KR + 1) + nv * (SP_KC + 2); }
+// sparse(MJMLX_SOLVER_SPARSE=1): ヤコビアンを密(max_efc x nv)で持たず、行ごとの(列番号,値)リストと列ごとの(行番号,値)リストだけで持つ。列のリスト長はSP_KC_Sまで(超えた列は行を走査して引く)。
+constexpr int SP_KC_S = 64;
+inline int solver_fast_floats(int nv, int max_efc, bool sparse = false) { return sparse ? max_efc * (2 * SP_KR + 1) + nv * (2 * SP_KC_S + 2) : max_efc * (SP_KR + 1) + nv * (SP_KC + 2); }
 // compact(質量行列をブロックで持つとき=MJMLX_BLOCK_M=1)の非共有メモリ版は、nv*nvの領域を持たない: Hはcg_r/p/Apの3*nvだけ(密なコレスキーは共有メモリ版のみ)、接触ヤコビアンの作業領域jacp_tmpはfast版ならスレッドのlocal配列。
 inline int solver_h_scratch(int nv, bool compact) { return (compact && !solver_use_shared(nv)) ? 3 * nv : solver_h_floats(nv); }
 inline int solver_jacp_floats(int nv, bool fast, bool compact) { return (compact && fast) ? 0 : 3 * nv * nv; }
-inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false, bool fast = false, bool compact = false) { return solver_h_scratch(nv, compact) + max_efc * nv + 7 * max_efc + 5 * nv + solver_jacp_floats(nv, fast, compact) + (elliptic ? 6 * max_efc : 0) + (fast ? solver_fast_floats(nv, max_efc) : 0); }
+inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false, bool fast = false, bool compact = false, bool sparse = false) { return solver_h_scratch(nv, compact) + (sparse ? 0 : max_efc * nv) + 7 * max_efc + 5 * nv + solver_jacp_floats(nv, fast, compact) + (elliptic ? 6 * max_efc : 0) + (fast ? solver_fast_floats(nv, max_efc, sparse) : 0); }
+// sparse用: 接触ペアごとの関与dofリスト(pair_dofs: 1ペア SP_KR+1 float = [個数, dof昇順...])。sparse可能かの判定のため、ペアあたりの最大dof数も返す。
+constexpr int SP_PD = SP_KR + 1;
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false, SolverLimits limits = {128, 256, 30}, bool block_m = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false, SolverLimits limits = {128, 256, 30}, bool block_m = false, bool sparse = false) {
   using namespace detail_solver;
   if(warmstart && !solver_use_shared(nv)) warmstart = false;  // 共有メモリ版のみ対応(非共有版は従来どおり0始点)
   if(warmstart) export_qacc = true;  // 次stepの初期値にするため、拘束が無いenvでもqaccを必ず書く
@@ -165,12 +169,14 @@ inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float time
   const int max_efc              = limits.max_efc;
   const bool use_shared          = solver_use_shared(nv);
   const bool fast                = limits.fast && !use_shared;
+  if(sparse && !(fast && block_m && ntlim + ntfl + nteq == 0 && cw.empty() && nblim == 0 && !warmstart)) throw std::logic_error("mjmlx solver: sparseはfast+block_m・tendon/connect/weld/ball limit無し・warmstart無しが前提");
+  const int sp_kc                = sparse ? SP_KC_S : SP_KC;
   const int contact_stride       = 8;
   const int max_contacts_per_env = limits.max_con;
 
   int S_H             = 0;
   int S_J             = S_H + solver_h_scratch(nv, block_m);
-  int S_D             = S_J + max_efc * nv;
+  int S_D             = S_J + (sparse ? 0 : max_efc * nv);
   int S_AREF          = S_D + max_efc;
   int S_FORCE         = S_AREF + max_efc;
   int S_GRAD          = S_FORCE + max_efc;
@@ -186,12 +192,14 @@ inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float time
   int S_CH            = S_FLOSS + max_efc;  // 楕円錐: 接触ごとの3x3 Hessian(行r,列k -> S_CH + 3r+k)
   int S_CP            = S_CH + (elliptic ? 3 * max_efc : 0);  // 楕円錐: 先頭行に (D0, 摩擦1, 摩擦2)
   int S_RIDX          = S_CP + (elliptic ? 3 * max_efc : 0);
-  int S_RNNZ          = S_RIDX + (fast ? max_efc * SP_KR : 0);
+  int S_RVAL          = S_RIDX + (fast ? max_efc * SP_KR : 0);  // sparseのみ: 行リストの値
+  int S_RNNZ          = S_RVAL + (sparse ? max_efc * SP_KR : 0);
   int S_CIDX          = S_RNNZ + (fast ? max_efc : 0);
-  int S_CNNZ          = S_CIDX + (fast ? nv * SP_KC : 0);
+  int S_CVAL          = S_CIDX + (fast ? nv * sp_kc : 0);  // sparseのみ: 列リストの値
+  int S_CNNZ          = S_CVAL + (sparse ? nv * sp_kc : 0);
   int S_PREC          = S_CNNZ + (fast ? nv : 0);
   int SCRATCH_PER_ENV = S_PREC + (fast ? nv : 0);
-  if(SCRATCH_PER_ENV != solver_scratch_floats(nv, max_efc, elliptic, fast, block_m)) throw std::logic_error("mjmlx solver: scratchレイアウトとsolver_scratch_floatsが不一致");
+  if(SCRATCH_PER_ENV != solver_scratch_floats(nv, max_efc, elliptic, fast, block_m, sparse)) throw std::logic_error("mjmlx solver: scratchレイアウトとsolver_scratch_floatsが不一致");
 
   std::string header = "#define MAX_CON_P1 " + std::to_string(max_contacts_per_env + 1) + "\n";
   header += R"GLSL(
@@ -379,7 +387,7 @@ float qm_rowt(int bo, int i, int j, uint bid, uint NB) {
     ss << "#define CDOF(i)      cdof_in[uint(i)*NBATCH+bid]\n";
     ss << "#define SCOM(i)      subtree_com_in[uint(i)*NBATCH+bid]\n";
     ss << "#define H(i)         solver_scratch[s_off + " << S_H << " + (i)]\n"
-       << "#define J(r,c)       solver_scratch[s_off + " << S_J << " + (r)*NV+(c)]\n"
+       << (sparse ? "" : "#define J(r,c)       solver_scratch[s_off + " + std::to_string(S_J) + " + (r)*NV+(c)]\n")
        << "#define efc_D(i)     solver_scratch[s_off + " << S_D << " + (i)]\n"
        << "#define efc_aref(i)  solver_scratch[s_off + " << S_AREF << " + (i)]\n"
        << "#define efc_force(i) solver_scratch[s_off + " << S_FORCE << " + (i)]\n"
@@ -417,13 +425,20 @@ float qm_rowt(int bo, int i, int j, uint bid, uint NB) {
     int p2 = 1; while(p2 * 2 < nv) p2 *= 2;
     ss << "#define RIDX(r,k) solver_scratch[s_off + " << S_RIDX << " + (r)*" << SP_KR << " + (k)]\n"
        << "#define RNNZ(r) int(solver_scratch[s_off + " << S_RNNZ << " + (r)])\n"
-       << "#define CIDX(d,k) solver_scratch[s_off + " << S_CIDX << " + (d)*" << SP_KC << " + (k)]\n"
+       << "#define CIDX(d,k) solver_scratch[s_off + " << S_CIDX << " + (d)*" << sp_kc << " + (k)]\n"
        << "#define CNNZ(d) int(solver_scratch[s_off + " << S_CNNZ << " + (d)])\n"
        << "#define PREC(d) solver_scratch[s_off + " << S_PREC << " + (d)]\n"
-       << "const int SP_KR = " << SP_KR << ";\nconst int SP_KC = " << SP_KC << ";\n"
+       << "const int SP_KR = " << SP_KR << ";\nconst int SP_KC = " << sp_kc << ";\n"
+       << (sparse ? "#define RVAL(r,k) solver_scratch[s_off + " + std::to_string(S_RVAL) + " + (r)*" + std::to_string(SP_KR) + " + (k)]\n"
+                    "#define CVAL(d,k) solver_scratch[s_off + " + std::to_string(S_CVAL) + " + (d)*" + std::to_string(sp_kc) + " + (k)]\n"
+                    "#define RNNZ_SET(r,n) solver_scratch[s_off + " + std::to_string(S_RNNZ) + " + (r)] = float(n)\n"
+                    "const int SP_PD = " + std::to_string(SP_PD) + ";\n"
+                    // 列dの(行r)の値をrの行リストから引く(列リストに載り切らなかった列用の遅い経路)
+                    "#define JFIND(R,C,OUT) { OUT = 0.0f; int n_ = RNNZ(R); for (int k_ = 0; k_ < n_; k_++) if (int(RIDX(R,k_)) == (C)) OUT = RVAL(R,k_); }\n" : "")
        // ワークグループ内の総和(木構造、全スレッドが同じ結果を得る)。共有配列だけなのでbarrier()で足りる。
        << "#define BLOCKSUM2(v, w, out, out2) { sh_red[int(tid)] = (v); sh_red[NV+int(tid)] = (w); barrier(); for (int s_ = " << p2 << "; s_ > 0; s_ >>= 1) { if (int(tid) + s_ < NV && int(tid) < s_) { sh_red[int(tid)] += sh_red[int(tid)+s_]; sh_red[NV+int(tid)] += sh_red[NV+int(tid)+s_]; } barrier(); } out = sh_red[0]; out2 = sh_red[NV]; barrier(); }\n"
-       << "#define JTF(S) { float a_ = 0.0f; int cn_ = CNNZ(int(tid)); if (cn_ >= 0) { for (int k_ = 0; k_ < cn_; k_++) { int r_ = int(CIDX(int(tid),k_)); a_ += J(r_,int(tid))*efc_force(r_); } } else { for (int q_ = 0; q_ < nefc; q_++) a_ += J(q_,int(tid))*efc_force(q_); } S = a_; }\n";
+       << (sparse ? "#define JTF(S) { float a_ = 0.0f; int cn_ = CNNZ(int(tid)); if (cn_ >= 0) { for (int k_ = 0; k_ < cn_; k_++) { a_ += CVAL(int(tid),k_)*efc_force(int(CIDX(int(tid),k_))); } } else { for (int q_ = 0; q_ < nefc; q_++) { float jv_; JFIND(q_,int(tid),jv_); a_ += jv_*efc_force(q_); } } S = a_; }\n"
+                    : "#define JTF(S) { float a_ = 0.0f; int cn_ = CNNZ(int(tid)); if (cn_ >= 0) { for (int k_ = 0; k_ < cn_; k_++) { int r_ = int(CIDX(int(tid),k_)); a_ += J(r_,int(tid))*efc_force(r_); } } else { for (int q_ = 0; q_ < nefc; q_++) a_ += J(q_,int(tid))*efc_force(q_); } S = a_; }\n");
   } else {
     ss << "#define JTF(S) { float a0_ = 0.0f, a1_ = 0.0f, a2_ = 0.0f, a3_ = 0.0f; int q_ = 0; "
        << "for (; q_ + 3 < nefc; q_ += 4) { a0_ += J(q_,int(tid))*efc_force(q_); a1_ += J(q_+1,int(tid))*efc_force(q_+1); a2_ += J(q_+2,int(tid))*efc_force(q_+2); a3_ += J(q_+3,int(tid))*efc_force(q_+3); } "
@@ -451,7 +466,8 @@ float qm_rowt(int bo, int i, int j, uint bid, uint NB) {
      << "const float CG_TOL = " << solver_fmt_float(cg_tol) << "f;\n\n";
 
   if(!use_shared) {
-    ss << "for (int ii = int(tid); ii < " << SCRATCH_PER_ENV << "; ii += NV) solver_scratch[s_off + ii] = 0.0f;\n"
+    // sparse: 行・列リスト(S_RIDX以降)は使う分を必ず書いてから読むので、ゼロ埋めしない(密Jの領域が無いぶん小さい)
+    ss << "for (int ii = int(tid); ii < " << (sparse ? S_RIDX : SCRATCH_PER_ENV) << "; ii += NV) solver_scratch[s_off + ii] = 0.0f;\n"
        << "barrier(); memoryBarrierBuffer();\n\n";
   } else {
     // 共有メモリ版は全域のゼロ埋めをしない: 拘束行(J/D/aref/floss)は作る時に全要素を書き、qacc等は読む前に必ず書く。
@@ -507,12 +523,7 @@ for (int ei = int(tid); ei < NEQ_EFF; ei += NV) {
     float k_e, b_e, imp_e;
     efc_kbi(eq_tab[ep+11], eq_tab[ep+12], eq_tab[ep+13], eq_tab[ep+14], eq_tab[ep+15], eq_tab[ep+16], eq_tab[ep+17], pos, k_e, b_e, imp_e);
     float r_e = max(eq_tab[ep+18] * (1.0f - imp_e) / imp_e, MJMINVAL_CV);
-    for (int di = 0; di < NV; di++) {
-        float jv_ = 0.0f;
-        if (is_ten) { jv_ = TENJ_(d1, di) - ((d2 >= 0) ? dpoly * TENJ_(d2, di) : 0.0f); }
-        else { jv_ = (di == d1 ? 1.0f : 0.0f) - ((d2 >= 0 && di == d2) ? dpoly : 0.0f); }
-        J(ei, di) = jv_;
-    }
+EQ_J_ROW
     efc_D(ei) = 1.0f / r_e;
 #ifdef MJMLX_EQ_TOGGLE
     efc_D(ei) *= EQ_ACT(int(eq_tab[ep+20]));
@@ -540,8 +551,7 @@ for (int fi = int(tid); fi < NFL_EFF; fi += NV) {
     efc_kbi(fric_tab[fp+2], fric_tab[fp+3], fric_tab[fp+4], fric_tab[fp+5], fric_tab[fp+6], fric_tab[fp+7], fric_tab[fp+8], 0.0f, k_f, b_f, imp_f);
     float r_f = max(fric_tab[fp+9] * (1.0f - imp_f) / imp_f, MJMINVAL_CV);
     int row = NEQ_ROWS + fi;
-    for (int di = 0; di < NV; di++) J(row, di) = 0.0f;
-    J(row, dof) = 1.0f;
+FL_J_ROW
     efc_D(row) = 1.0f / r_f;
     efc_aref(row) = -b_f * qvel_in[qv_off + dof];
     efc_floss(row) = fl;
@@ -598,9 +608,8 @@ for (int li = 0; li < NLIM; li++) {
         float k_l, b_l, imp_l;
         efc_kbi(lim_tab[lp+5], lim_tab[lp+6], lim_tab[lp+7], lim_tab[lp+8], lim_tab[lp+9], lim_tab[lp+10], lim_tab[lp+11], pos, k_l, b_l, imp_l);
         float r_l = max(lim_tab[lp+12] * (1.0f - imp_l) / imp_l, MJMINVAL_CV);
-        for (int di = 0; di < NV; di++) J(nefc, di) = 0.0f;
         efc_floss(nefc) = 0.0f;
-        J(nefc, dof) = sgn;
+        LIM_J_ROW
         efc_D(nefc) = 1.0f / r_l;
         efc_aref(nefc) = -b_l * (sgn * qvel_in[qv_off + dof]) - k_l * imp_l * pos;
         nefc++;
@@ -764,6 +773,7 @@ for (int ci = int(tid); ci < tg_ncp; ci += NV) {
     float imp_val = clamp(dmin + imp_y_val * (dmax_v - dmin), dmin, dmax_v);
     if (imp_x_val > 1.0f) imp_val = dmax_v;
 
+    //SPC_BEGIN
     JACP_DECL
     JACR_DECL
     for (int di = 0; di < NV*3; di++) jacp_tmp(di) = 0.0f;
@@ -910,6 +920,7 @@ for (int ci = int(tid); ci < tg_ncp; ci += NV) {
         efc_aref(row) = -b_val*jdot - k_val*imp_val*pos;
         row++;
     }
+    //SPC_END
 }
 barrier(); memoryBarrierBuffer(); memoryBarrierShared();
 int nefc = tg_nefc;
@@ -1136,6 +1147,25 @@ if (tid == 0u) {
     }
     barrier(); memoryBarrierBuffer();
 )GLSL";
+  // sparse: 行リストは構築時に書き済み(RNNZも)。列リスト(CIDX/CVAL/CNNZ)を、行リストを走査して作る(スレッド=dof、行番号昇順なので密と同じ加算順)。
+  const std::string kSpBuildSparse = R"GLSL(
+    int mlo = NV, mhi = -1;
+    MLOHI_SCAN
+    if (mhi < 0) { mlo = int(tid); mhi = int(tid); }
+    {
+        int c = 0;
+        const int me_ = int(tid);
+        for (int r2 = 0; r2 < nefc; r2++) {
+            int n_ = RNNZ(r2);
+            if (n_ <= 0 || int(RIDX(r2,0)) > me_ || int(RIDX(r2,n_-1)) < me_) continue;
+            for (int k = 0; k < n_; k++) {
+                if (int(RIDX(r2,k)) == me_) { if (c < SP_KC) { CIDX(me_,c) = float(r2); CVAL(me_,c) = RVAL(r2,k); } c++; break; }
+            }
+        }
+        solver_scratch[s_off + CNNZ_OFF + int(tid)] = float(c <= SP_KC ? c : -1);
+    }
+    barrier(); memoryBarrierBuffer();
+)GLSL";
   const std::string kPrec = R"GLSL(
     {   // Jacobi前処理: M+J^T(D act)Jの対角(楕円錐の行はそのHessianの対角)
         float dg = QMT(int(tid));
@@ -1143,7 +1173,7 @@ if (tid == 0u) {
         int nn_ = cn_ >= 0 ? cn_ : nefc;
         for (int k_ = 0; k_ < nn_; k_++) {
             int r_ = cn_ >= 0 ? int(CIDX(int(tid),k_)) : k_;
-            float jr_ = J(r_, int(tid));
+            float jr_ = JCOL_AT;
             float w_ = efc_D(r_)*act(r_);
             PREC_CONE
             dg += w_*jr_*jr_;
@@ -1171,16 +1201,14 @@ if (tid == 0u) {
         for (int r2 = int(tid); r2 < nefc; r2 += NV) {
             float s = 0.0f;
             int rn = RNNZ(r2);
-            if (rn >= 0) { for (int k = 0; k < rn; k++) { int j = int(RIDX(r2,k)); s += J(r2,j)*cg_p(j); } }
-            else { for (int j = 0; j < NV; j++) s += J(r2,j)*cg_p(j); }
+            CG_ROWDOT
             ELL_CGJV
         }
         BARB();
         ELL_CG2
         float jt = 0.0f;
         { int cn = CNNZ(int(tid));
-          if (cn >= 0) { for (int k = 0; k < cn; k++) { int r2 = int(CIDX(int(tid),k)); jt += J(r2,int(tid))*Jv_arr(r2); } }
-          else { for (int r2 = 0; r2 < nefc; r2++) jt += J(r2,int(tid))*Jv_arr(r2); } }
+          CG_COLDOT }
         cg_Ap(int(tid)) = mp + jt;
         float pAp_, unused_;
         BLOCKSUM2(cg_p(int(tid))*cg_Ap(int(tid)), 0.0f, pAp_, unused_)
@@ -1271,6 +1299,154 @@ if (tid == 0u) {
   {
     static const int sabl = getenv("MJMLX_SABL") ? atoi(getenv("MJMLX_SABL")) : 0;  // 計測用: 1=拘束構築直後、2=初期勾配直後でqfrc_constraint=0を書いて終了
     std::string body = ss.str();
+    {  // J行の書き込み(等式・frictionloss・limit・接触)。密(従来)は元のテキスト、sparse(MJMLX_SOLVER_SPARSE)は(列番号,値)のリストを書く。
+      auto rall = [&](const std::string& key, const std::string& with) { for(size_t q = body.find(key); q != std::string::npos; q = body.find(key, q + with.size())) body.replace(q, key.size(), with); };
+      if(!sparse) {
+        rall("EQ_J_ROW", R"GLSL(    for (int di = 0; di < NV; di++) {
+        float jv_ = 0.0f;
+        if (is_ten) { jv_ = TENJ_(d1, di) - ((d2 >= 0) ? dpoly * TENJ_(d2, di) : 0.0f); }
+        else { jv_ = (di == d1 ? 1.0f : 0.0f) - ((d2 >= 0 && di == d2) ? dpoly : 0.0f); }
+        J(ei, di) = jv_;
+    }
+)GLSL");
+        rall("FL_J_ROW", "    for (int di = 0; di < NV; di++) J(row, di) = 0.0f;\n    J(row, dof) = 1.0f;\n");
+        rall("LIM_J_ROW", "for (int di = 0; di < NV; di++) J(nefc, di) = 0.0f;\n        J(nefc, dof) = sgn;\n");
+        rall("    //SPC_BEGIN\n", "");
+        rall("    //SPC_END\n", "");
+      } else {
+        // 等式(joint): 非零はd1(値1)とd2(値-dpoly)の高々2個。列番号の昇順に並べる(密と同じ加算順になる)。
+        rall("EQ_J_ROW", R"GLSL(    {
+        int a_ = d1, b_ = (d2 >= 0) ? d2 : -1; float va_ = 1.0f, vb_ = -dpoly;
+        if (b_ >= 0 && b_ < a_) { int ti_ = a_; a_ = b_; b_ = ti_; float tv_ = va_; va_ = vb_; vb_ = tv_; }
+        RIDX(ei,0) = float(a_); RVAL(ei,0) = va_;
+        if (b_ >= 0) { RIDX(ei,1) = float(b_); RVAL(ei,1) = vb_; RNNZ_SET(ei, 2); } else { RNNZ_SET(ei, 1); }
+    }
+)GLSL");
+        rall("FL_J_ROW", "    RIDX(row,0) = float(dof); RVAL(row,0) = 1.0f; RNNZ_SET(row, 1);\n");
+        rall("LIM_J_ROW", "RIDX(nefc,0) = float(dof); RVAL(nefc,0) = sgn; RNNZ_SET(nefc, 1);\n");
+        const size_t b0 = body.find("    //SPC_BEGIN\n"), e0 = body.find("    //SPC_END\n");
+        if(b0 == std::string::npos || e0 == std::string::npos || e0 < b0) throw std::logic_error("mjmlx solver: sparse接触の置換位置が見つからない");
+        std::string sc = R"GLSL(
+    // sparse: この接触が関わるdof(2つのbodyの祖先dofの和集合、昇順。pair_dofsに事前計算)だけでヤコビアンを作る。
+    const int pdl_ = pair_idx * SP_PD;
+    const int pn_ = int(pair_dofs[pdl_]);
+    float jp_[SP_KR*3];
+    float jn_[SP_KR];
+    for (int k = 0; k < pn_*3; k++) jp_[k] = 0.0f;
+    {
+        int rid = int(body_rootid_buf[body2]);
+        float ox = c_pos_x - SCOM(rid*3);
+        float oy = c_pos_y - SCOM(rid*3+1);
+        float oz = c_pos_z - SCOM(rid*3+2);
+        for (int k = 0; k < pn_; k++) {
+            int di = int(pair_dofs[pdl_+1+k]);
+            if (body_dof_masks_buf[body2*NV+di] < 0.5f) continue;
+            float ax=CDOF(di*6),ay=CDOF(di*6+1),az=CDOF(di*6+2);
+            float lx=CDOF(di*6+3),ly=CDOF(di*6+4),lz=CDOF(di*6+5);
+            jp_[k*3+0] += lx + (ay*oz - az*oy);
+            jp_[k*3+1] += ly + (az*ox - ax*oz);
+            jp_[k*3+2] += lz + (ax*oy - ay*ox);
+        }
+    }
+    {
+        int rid = int(body_rootid_buf[body1]);
+        float ox = c_pos_x - SCOM(rid*3);
+        float oy = c_pos_y - SCOM(rid*3+1);
+        float oz = c_pos_z - SCOM(rid*3+2);
+        for (int k = 0; k < pn_; k++) {
+            int di = int(pair_dofs[pdl_+1+k]);
+            if (body_dof_masks_buf[body1*NV+di] < 0.5f) continue;
+            float ax=CDOF(di*6),ay=CDOF(di*6+1),az=CDOF(di*6+2);
+            float lx=CDOF(di*6+3),ly=CDOF(di*6+4),lz=CDOF(di*6+5);
+            jp_[k*3+0] -= lx + (ay*oz - az*oy);
+            jp_[k*3+1] -= ly + (az*ox - ax*oz);
+            jp_[k*3+2] -= lz + (ax*oy - ay*ox);
+        }
+    }
+    for (int k = 0; k < pn_; k++) jn_[k] = c_norm_x*jp_[k*3] + c_norm_y*jp_[k*3+1] + c_norm_z*jp_[k*3+2];
+    vec3 nn = vec3(c_norm_x, c_norm_y, c_norm_z);
+    vec3 tt1, tt2;
+    if (abs(nn.z) < 0.999f) tt1 = msl_cross(nn, vec3(0,0,1));
+    else tt1 = msl_cross(nn, vec3(0,1,0));
+    tt1 = msl_norm(tt1); tt2 = msl_cross(nn, tt1);
+)GLSL";
+        if(use_pyramidal) {
+          sc += R"GLSL(
+    if (condim >= 3 && contact_active) {
+        float mu0 = fri0, mu0_sq = mu0*mu0;
+        float invw_py = invw_t + mu0_sq*invw_t;
+        float r_first = max(invw_py*(1.0f-imp_val)/imp_val, MJMINVAL_CV);
+)GLSL";
+          sc += "        float r_py = max(2.0f*mu0_sq/" + detail_solver::solver_fmt_float(impratio) + "f*r_first, MJMINVAL_CV);\n";
+          sc += R"GLSL(
+        float D_py = 1.0f/r_py;
+        float mu_vals[2] = float[](fri0, fri1);
+        for (int tk = 0; tk < 2; tk++) {
+            float mu_k = mu_vals[tk];
+            vec3 tang = (tk==0) ? tt1 : tt2;
+            for (int sg_i = 0; sg_i < 2; sg_i++) {
+                float sg = (sg_i == 0) ? 1.0f : -1.0f;
+                float jdot = 0.0f;
+                for (int k = 0; k < pn_; k++) {
+                    int di = int(pair_dofs[pdl_+1+k]);
+                    float jt = tang.x*jp_[k*3]+tang.y*jp_[k*3+1]+tang.z*jp_[k*3+2];
+                    float jv = jn_[k] + sg*mu_k*jt;
+                    RIDX(row,k) = float(di); RVAL(row,k) = jv;
+                    jdot += jv*qvel_in[qv_off+di];
+                }
+                RNNZ_SET(row, pn_);
+                efc_D(row) = D_py;
+                efc_aref(row) = -b_val*jdot - k_val*imp_val*pos;
+                row++;
+            }
+        }
+    } else if (contact_active) {
+)GLSL";
+        } else if(elliptic) {
+          sc += R"GLSL(
+    if (contact_active && condim >= 3 && fri0 > 1e-5f) {
+        float r_n = max(invw_t*(1.0f-imp_val)/imp_val, MJMINVAL_CV);
+        for (int k_ = 0; k_ < 3; k_++) { efc_D(row+k_) = 0.0f; efc_floss(row+k_) = (k_ == 0) ? -2.0f : -3.0f; }
+        float jd0 = 0.0f, jd1 = 0.0f, jd2 = 0.0f;
+        for (int k = 0; k < pn_; k++) {
+            int di = int(pair_dofs[pdl_+1+k]);
+            float j0 = jn_[k];
+            float j1 = tt1.x*jp_[k*3]+tt1.y*jp_[k*3+1]+tt1.z*jp_[k*3+2];
+            float j2 = tt2.x*jp_[k*3]+tt2.y*jp_[k*3+1]+tt2.z*jp_[k*3+2];
+            RIDX(row,k) = float(di); RVAL(row,k) = j0;
+            RIDX(row+1,k) = float(di); RVAL(row+1,k) = j1;
+            RIDX(row+2,k) = float(di); RVAL(row+2,k) = j2;
+            float qv_ = qvel_in[qv_off+di];
+            jd0 += j0*qv_; jd1 += j1*qv_; jd2 += j2*qv_;
+        }
+        RNNZ_SET(row, pn_); RNNZ_SET(row+1, pn_); RNNZ_SET(row+2, pn_);
+        efc_aref(row) = -b_val*jd0 - k_val*imp_val*pos;
+        efc_aref(row+1) = -b_val*jd1;
+        efc_aref(row+2) = -b_val*jd2;
+        CP(row,0) = 1.0f/r_n; CP(row,1) = fri0; CP(row,2) = max(fri1, 1e-5f);
+        row += 3;
+    } else if (contact_active) {
+)GLSL";
+        } else {
+          sc += "    if (contact_active) {\n";
+        }
+        sc += R"GLSL(
+        float jdot = 0.0f;
+        for (int k = 0; k < pn_; k++) {
+            int di = int(pair_dofs[pdl_+1+k]);
+            RIDX(row,k) = float(di); RVAL(row,k) = jn_[k];
+            jdot += jn_[k]*qvel_in[qv_off+di];
+        }
+        RNNZ_SET(row, pn_);
+        float r = max(invw_t*(1.0f-imp_val)/imp_val, MJMINVAL_CV);
+        efc_D(row) = 1.0f/r;
+        efc_aref(row) = -b_val*jdot - k_val*imp_val*pos;
+        row++;
+    }
+)GLSL";
+        body.replace(b0, e0 + std::string("    //SPC_END\n").size() - b0, sc);
+      }
+    }
     {  // warmstart(MuJoCo mj_fwdConstraint): 前stepのqaccとqacc_smooth(=M^-1 qfrc_smooth)のコスト(Gauss+拘束)が小さい方を初期値にする。無効時はWS_*を消すだけで従来と同じGLSL
       auto rep_all = [&](const std::string& key, const std::string& with) { for(size_t q = body.find(key); q != std::string::npos; q = body.find(key, q + with.size())) body.replace(q, key.size(), with); };
       if(warmstart) {
@@ -1381,7 +1557,7 @@ barrier();
     rep("SABL4", sabl == 4, "tg_ba + search_d(int(tid))");
     {
       auto rep_all2 = [&](const std::string& key, const std::string& with) { for(size_t q = body.find(key); q != std::string::npos; q = body.find(key, q + with.size())) body.replace(q, key.size(), with); };
-      std::string spb = kSpBuild;
+      std::string spb = sparse ? kSpBuildSparse : kSpBuild;
       { const std::string k = "MLOHI_SCAN"; const std::string w = (block_m && !use_shared) ? "mlo = m_d0; mhi = m_d1 - 1;" : "for (int j = 0; j < NV; j++) { if (QMV(int(tid)*NV + j) != 0.0f) { mlo = min(mlo, j); mhi = max(mhi, j); } }"; spb.replace(spb.find(k), k.size(), w); }
       rep_all2("RNNZ_OFF", std::to_string(S_RNNZ)); rep_all2("CNNZ_OFF", std::to_string(S_CNNZ));
       auto rs = [&](std::string& t, const std::string& k, const std::string& w) { for(size_t q = t.find(k); q != std::string::npos; q = t.find(k, q + w.size())) t.replace(q, k.size(), w); };
@@ -1400,7 +1576,8 @@ barrier();
             const std::string dense = "for (int j = 0; j < NV; j++) s += J(r2,j)*search_d(j); Jv_arr(r2) = s;";
             size_t q = ls.find(dense);
             if(q == std::string::npos) throw std::logic_error("mjmlx solver: fast直線探索の置換位置が見つからない");
-            ls.replace(q, dense.size(), "int rn = RNNZ(r2); if (rn >= 0) { for (int k = 0; k < rn; k++) { int j = int(RIDX(r2,k)); s += J(r2,j)*search_d(j); } } else { for (int j = 0; j < NV; j++) s += J(r2,j)*search_d(j); } Jv_arr(r2) = s;");
+            ls.replace(q, dense.size(), sparse ? "int rn = RNNZ(r2); for (int k = 0; k < rn; k++) { s += RVAL(r2,k)*search_d(int(RIDX(r2,k))); } Jv_arr(r2) = s;"
+                                              : "int rn = RNNZ(r2); if (rn >= 0) { for (int k = 0; k < rn; k++) { int j = int(RIDX(r2,k)); s += J(r2,j)*search_d(j); } } else { for (int j = 0; j < NV; j++) s += J(r2,j)*search_d(j); } Jv_arr(r2) = s;");
           }
           body.replace(b0, e0 + 7 - b0, ls);
         }
@@ -1416,6 +1593,16 @@ barrier();
           std::string cg = kCgFast;
           const std::string key = "PREC_CONE", w = elliptic ? "if (efc_floss(r_) < -1.5f) { int k0_ = (efc_floss(r_) > -2.5f) ? 0 : ((efc_floss(r_-1) > -2.5f) ? 1 : 2); w_ = CH(r_, k0_); }" : "";  // 楕円錐の行: Hessianの対角(法線行=floss -2はCH(r,0)、接線行は先頭行からの距離で1か2)
           cg.replace(cg.find(key), key.size(), w);
+          auto cr = [&](const std::string& k, const std::string& v) { size_t q = cg.find(k); if(q == std::string::npos) throw std::logic_error("mjmlx solver: CGの置換位置が見つからない: " + k); cg.replace(q, k.size(), v); };
+          if(sparse) {
+            cr("float jr_ = JCOL_AT;", "float jr_; if (cn_ >= 0) jr_ = CVAL(int(tid),k_); else { JFIND(r_, int(tid), jr_); }");
+            cr("CG_ROWDOT", "for (int k = 0; k < rn; k++) { s += RVAL(r2,k)*cg_p(int(RIDX(r2,k))); }");
+            cr("CG_COLDOT", "if (cn >= 0) { for (int k = 0; k < cn; k++) { jt += CVAL(int(tid),k)*Jv_arr(int(CIDX(int(tid),k))); } }\n          else { for (int r2 = 0; r2 < nefc; r2++) { float jv_; JFIND(r2, int(tid), jv_); jt += jv_*Jv_arr(r2); } }");
+          } else {
+            cr("float jr_ = JCOL_AT;", "float jr_ = J(r_, int(tid));");
+            cr("CG_ROWDOT", "if (rn >= 0) { for (int k = 0; k < rn; k++) { int j = int(RIDX(r2,k)); s += J(r2,j)*cg_p(j); } }\n            else { for (int j = 0; j < NV; j++) s += J(r2,j)*cg_p(j); }");
+            cr("CG_COLDOT", "if (cn >= 0) { for (int k = 0; k < cn; k++) { int r2 = int(CIDX(int(tid),k)); jt += J(r2,int(tid))*Jv_arr(r2); } }\n          else { for (int r2 = 0; r2 < nefc; r2++) jt += J(r2,int(tid))*Jv_arr(r2); }");
+          }
           body.replace(b0, e0 + 7 - b0, cg);
         }
         else { body.erase(e0, 7); body.erase(b0, 9); }
@@ -1473,6 +1660,7 @@ barrier();
   if(rand & DR_INVWEIGHT) { in_names.push_back("body_iw"); in_names.push_back("mass_scale"); }
   if(warmstart) in_names.push_back("qacc_prev_in");
   if(block_m) in_names.push_back("mtab");
+  if(sparse) in_names.push_back("pair_dofs");
   return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, ss.str(), header);
 }
 

@@ -36,6 +36,8 @@
 // performance: without compile, each MLX op dispatches a separate GPU kernel.
 // With compile, MLX fuses compatible ops into fewer, larger kernels.
 
+#include <algorithm>
+#include <iterator>
 #include <map>
 #include <chrono>
 #include <cstdio>
@@ -548,8 +550,8 @@ MJMLX_NO_VECTORIZE static mx::array build_collision_pair_data(const Model& m) {
 }
 
 // solverカーネルのscratchレイアウト(GLSL版はefc長の配列7本)以上でなければならない。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。不足すると末尾のenvがバッファ外を読み書きしゼロ/不定値/GPUリカバリを起こす。
-static int solver_scratch_per_env(const Model& m, int max_efc, bool elliptic, bool fast, bool compact) {
-    return mkx_kernels::solver_scratch_floats(m.nv, max_efc, elliptic, fast, compact);
+static int solver_scratch_per_env(const Model& m, int max_efc, bool elliptic, bool fast, bool compact, bool sparse = false) {
+    return mkx_kernels::solver_scratch_floats(m.nv, max_efc, elliptic, fast, compact, sparse);
 }
 
 // 楕円錐(cone="elliptic")としてGPUソルバで解くか。対応はcondim 1/3のペアのみ(法線+接線2の錐)。condim 2/4/6のペアがあるモデルは警告してモデル全体をピラミッド錐で解く。
@@ -797,6 +799,33 @@ static mx::array build_body_dof_masks(const Model& m) {
     return mx::array(data.data(), {nb * nv}, mx::float32);
 }
 
+// MJMLX_SOLVER_SPARSE=1: ソルバのヤコビアンを(列番号,値)のリストで持つ。MJMLX_TREE_PAR=1,MJMLX_BLOCK_M=1が前提(満たさない・モデルが対応しないときは警告して従来経路)。
+static bool solver_sparse_requested() { return getenv("MJMLX_SOLVER_SPARSE") && atoi(getenv("MJMLX_SOLVER_SPARSE")) == 1; }
+
+// 接触ペアごとの関与dof(2つのbodyの祖先dofの和集合、昇順)。1ペア SP_PD float = [個数, dof...]。1ペアのdof数がSP_KRを超えるモデルはok=false(sparse不可)。
+static mx::array build_solver_pair_dofs(const Model& m, bool* ok) {
+    m.init_cache();
+    const int nb = m.nbody, nv = m.nv, npairs = (int)m.cache.collision_pairs.size();
+    std::vector<std::vector<int>> bd(nb);
+    for (int b = 0; b < nb; b++) {
+        mx::eval(m.cache.body_dof_masks[b]);
+        auto ptr = m.cache.body_dof_masks[b].data<float>();
+        for (int d = 0; d < nv; d++) if (ptr[d] >= 0.5f) bd[b].push_back(d);
+    }
+    constexpr int PD = mkx_kernels::SP_PD;
+    std::vector<float> data((size_t)std::max(npairs, 1) * PD, 0.0f);
+    *ok = true;
+    for (int p = 0; p < npairs; p++) {
+        const auto& cp = m.cache.collision_pairs[p];
+        std::vector<int> u;
+        std::set_union(bd[cp.body1].begin(), bd[cp.body1].end(), bd[cp.body2].begin(), bd[cp.body2].end(), std::back_inserter(u));
+        if ((int)u.size() > mkx_kernels::SP_KR) { *ok = false; return mx::zeros({1}); }
+        data[(size_t)p * PD] = (float)u.size();
+        for (size_t k = 0; k < u.size(); k++) data[(size_t)p * PD + 1 + k] = (float)u[k];
+    }
+    return mx::array(data.data(), {(int)data.size()}, mx::float32);
+}
+
 // Build body_rootid buffer
 static mx::array build_body_rootid(const Model& m) {
     m.init_cache();
@@ -906,6 +935,8 @@ struct BatchedStepContext {
     // 出力を握って永続バッファを使い回し、VRAMを「同期間隔のstep数 x scratch」から「scratch 1つ」にする。
     bool keep_scratch = false;
     std::vector<mx::array> keep_alive;
+    bool solver_sparse = false;  // MJMLX_SOLVER_SPARSE=1: ヤコビアンを疎リストで持つ(対応モデルのみ)
+    mx::array solver_pair_dofs = mx::zeros({1});
 
     int nbody = 0, njnt = 0, nq = 0, nv = 0, nu = 0, ngeom = 0;
 };
@@ -1323,8 +1354,19 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // 物体が多いシーン(fast経路)は接触が多く、8回では静止摩擦が足りず箱や円柱まで滑る(piperのピッキングで確認。20回でCPU MuJoCoと同じ挙動)。収束したenvは早期に抜ける。
         if (ctx->limits.fast && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 20));
         ctx->keep_scratch = vram_fix_enabled();
-        ctx->solver_scratch_size = solver_scratch_per_env(m, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0);
-        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
+        if (solver_sparse_requested()) {
+            const char* why = nullptr;
+            bool pd_ok = false;
+            if (!(ctx->limits.fast && ctx->block_m_size > 0)) why = "MJMLX_TREE_PAR=1,MJMLX_BLOCK_M=1と物体が多いシーン(fast経路)が前提";
+            else if (ctx->solver_ntlim + ctx->solver_ntfl + ctx->solver_nteq > 0 || !ctx->solver_cw.empty() || ctx->solver_nblim > 0) why = "tendon/connect/weld/ball limitの拘束行は未対応";
+            else if (ctx->solver_warmstart) why = "warmstartは未対応";
+            else { ctx->solver_pair_dofs = build_solver_pair_dofs(m, &pd_ok); if (!pd_ok) why = "1接触に関わるdofが多すぎる"; }
+            if (why) fprintf(stderr, "[mjmlx WARNING] MJMLX_SOLVER_SPARSE=1を無視します(従来経路): %s\n", why);
+            else { ctx->solver_sparse = true; mx::eval(ctx->solver_pair_dofs); }
+        }
+        ctx->solver_scratch_size = solver_scratch_per_env(m, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0, ctx->solver_sparse);
+        if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] solver: fast=%d sparse=%d max_efc=%d scratch=%d float/env\n", (int)ctx->limits.fast, (int)ctx->solver_sparse, ctx->limits.max_efc, ctx->solver_scratch_size);
+        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0, ctx->solver_sparse)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
         ctx->solver_pair_props = build_solver_pair_props(m);
         ctx->solver_body_dof_masks = build_body_dof_masks(m);
         ctx->solver_body_rootid = build_body_rootid(m);
@@ -1344,7 +1386,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // iterationsが多いモデルはCPUが収束するので始点に依らず、GPUは上限(3回)で打ち切るため衝突直後などでwarmstart(qacc_smooth始点)の方が収束が遅く、有効にすると悪化する(flag_gravity_on等)。
         ctx->solver_warmstart = !(m.opt.disableflags & DisableBit::WARMSTART) && mkx_kernels::solver_use_shared(m.nv) && !is_rk4 && si >= std::max(m.opt.iterations, 1) && !(getenv("MJMLX_SOLVER_WARMSTART") && atoi(getenv("MJMLX_SOLVER_WARMSTART")) == 0);
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0, ctx->solver_sparse);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
         if (!dis_contact)  // 接触が無ければcfrc_ext(接触力のbody別合計)も不要
             ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, ctx->limits.max_con)
@@ -1731,6 +1773,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             }
                             if (ctx->solver_warmstart) solver_in.push_back(mx::astype(mx::flatten(state[3]), mx::float32));  // 前stepのqacc(SoA)
                             if (ctx->block_m_size > 0) solver_in.push_back(ctx->block_m_dof_tab);
+                            if (ctx->solver_sparse) solver_in.push_back(ctx->solver_pair_dofs);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
                                 mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * ctx->limits.max_con * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
