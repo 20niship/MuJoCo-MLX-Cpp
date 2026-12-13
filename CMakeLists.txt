@@ -338,6 +338,12 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
+    add_executable(test_coll_awake tests/test_coll_awake.cpp)
+    target_link_libraries(test_coll_awake PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_coll_awake PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
     add_executable(test_block_m tests/test_block_m.cpp)
     target_link_libraries(test_block_m PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_block_m PRIVATE
@@ -625,6 +631,7 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME block_m COMMAND test_block_m)
     add_test(NAME vram_fix COMMAND test_vram_fix)
     add_test(NAME solver_sparse COMMAND test_solver_sparse)
+    add_test(NAME coll_awake COMMAND test_coll_awake)
     set_tests_properties(sleep PROPERTIES LABELS "correctness")
 
     add_test(NAME contact_overflow COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml)

@@ -100,7 +100,12 @@ inline std::string make_hfield_function(int t2, int max_con, const std::string& 
 inline mkx::fast::Kernel<> make_collision_kernel(int ng, int npairs, int max_contacts_per_env = 128,
                                                 int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr,
                                                 const HfieldHost* hf = nullptr, int rand = 0,
-                                                const std::vector<int>* geom_slot = nullptr, int nslot = 0, bool skip_fast = false) {
+                                                const std::vector<int>* geom_slot = nullptr, int nslot = 0, bool skip_fast = false,
+                                                std::vector<float>* awake_tab = nullptr) {
+  // awake_tab(MJMLX_COLL_AWAKE=1): 眠れる物体ごとのペア表を作って渡す(出力)。カーネルは「常に処理するペア」と「起きている物体に関わるペア」だけ回し、眠った物体どうしのペアは引かない。
+  //   表(float): [0]=常に処理するペア数NFIXED(先頭のNFIXED個)、[1+2s+0..1]=物体sの「起きているときだけ見るペア列」の(開始,終わり)、[ENT0+i]=ペア番号*256+(相手の物体番号+1)(相手は重複排除用、無ければ0)。ENT0=1+2*nslot。
+  //   A=相手が常に起きている(arm等)ペア(物体が眠っていても起こす判定のため必ず見るので、常に処理するペアに入れる)、B=それ以外(物体が起きているときだけ見る)。物体どうしのペアは両方の列に載せ、起きている小さい方の番号で1回だけ処理する。
+  const bool use_awake = awake_tab && geom_slot && pair_data_host && !hf && nslot > 0 && nslot < 255 && npairs > 0;
   // geom_slot: sleep用。geomごとに 眠れる物体の番号(>=0) / -1 = 常に起きている(ロボットなど) / -2 = 静止物(床・壁)。nullptrならsleepなしで従来と同じGLSL。
   const int contact_stride = 8;
 
@@ -376,6 +381,35 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
   for(int p = 0; p < npairs; p++)
     if(!hf || !pair_data_host || (int(pair_data_host[p * 6 + 2]) != 1 && int(pair_data_host[p * 6 + 3]) != 1)) keep.push_back(p);
   const int nloop = (int)keep.size();
+  if(use_awake) {
+    std::vector<std::vector<std::pair<int, int>>> A(nslot), Bv(nslot);  // (ペア番号, 相手の物体番号)
+    std::vector<std::pair<int, int>> fixed;
+    for(int p : keep) {
+      const int g1 = int(pair_data_host[p * 6 + 0]), g2 = int(pair_data_host[p * 6 + 1]);
+      const int s1 = (*geom_slot)[g1], s2 = (*geom_slot)[g2];
+      if(s1 < 0 && s2 < 0) { if(!(s1 == -2 && s2 == -2)) fixed.push_back({p, -1}); continue; }  // どちらも眠れない(floorとarm等)。静止物どうしは元々落ちる
+      if(s1 >= 0 && s2 >= 0) {
+        if(s1 == s2) Bv[s1].push_back({p, -1});
+        else { Bv[s1].push_back({p, s2}); Bv[s2].push_back({p, s1}); }
+        continue;
+      }
+      const int s = s1 >= 0 ? s1 : s2, o = s1 >= 0 ? s2 : s1;
+      (o == -1 ? A : Bv)[s].push_back({p, -1});
+    }
+    std::vector<float>& t = *awake_tab;
+    t.assign(1 + 2 * nslot, 0.0f);
+    std::vector<float> ent;
+    auto push = [&](const std::vector<std::pair<int, int>>& v) { for(auto& e : v) ent.push_back((float)(e.first * 256 + e.second + 1)); };
+    push(fixed);
+    for(int sl = 0; sl < nslot; sl++) push(A[sl]);  // 常に処理するペア = どちらも眠れないペア + 眠れる物体と常に起きている物体(arm等)のペア(眠っている物体を起こす判定のため)
+    t[0] = (float)ent.size();
+    for(int sl = 0; sl < nslot; sl++) {
+      t[1 + 2 * sl + 0] = (float)ent.size();
+      push(Bv[sl]);
+      t[1 + 2 * sl + 1] = (float)ent.size();
+    }
+    t.insert(t.end(), ent.begin(), ent.end());
+  }
 
   std::ostringstream ss;
   ss << "uint bid = gl_GlobalInvocationID.x;\n"
@@ -981,7 +1015,42 @@ contact_overflow[bid] = float(ndet - ncon);
         }
     })GLSL";
   }
+  // COLL_AWAKE: 次のペアの表と読み込みを先に発行して、ペア番号が実行時の値でも読み込み遅延をペア処理に隠す(元のループはpが定数加算なので読み込みが先行する)
+  const bool awake_pf = use_awake && pair_load.find("pair_data[pd+") != std::string::npos;
+  if(awake_pf) for(int k = 0; k < 6; k++) { const std::string a = "pair_data[pd+" + std::to_string(k) + "]", b = "pc" + std::to_string(k) + "_"; for(size_t q = pair_load.find(a); q != std::string::npos; q = pair_load.find(a)) pair_load.replace(q, a.size(), b); }
   { size_t q = body.find("PAIR_LOAD"); if(q != std::string::npos) body.replace(q, 9, pair_load); }
+  if(use_awake) {
+    const std::string head = "for (int p = 0; p < NUM_PAIRS; p++) {\n    int pd = p * PAIR_STRIDE;\n";
+    size_t q = body.find(head);
+    const std::string tail = "\n}\n\ncontact_count[bid] = float(ncon);";
+    size_t e = body.find(tail);
+    if(q == std::string::npos || e == std::string::npos) throw std::logic_error("mjmlx collision: COLL_AWAKEの置換位置が見つからない");
+    const int ent0 = 1 + 2 * nslot;
+    const std::string E0 = std::to_string(ent0);
+    std::string nh = "const int NSLOT_C = " + std::to_string(nslot) + ";\n"
+      "bool ZL[NSLOT_C];\nfor (int s_ = 0; s_ < NSLOT_C; s_++) ZL[s_] = sleep_in[uint(s_)*NBATCH+bid] > 0.5;\n";
+    if(awake_pf) nh += "float pf0_ = 0.0, pf1_ = 0.0, pf2_ = 0.0, pf3_ = 0.0, pf4_ = 0.0, pf5_ = 0.0;\n";
+    nh += "for (int seg_ = -1; seg_ < NSLOT_C; seg_++) {\n"
+          "  int lo_, hi_;\n"
+          "  if (seg_ < 0) { lo_ = 0; hi_ = int(pair_lists[0]); }\n"
+          "  else { if (ZL[seg_]) continue; lo_ = int(pair_lists[1+2*seg_]); hi_ = int(pair_lists[2+2*seg_]); }\n";
+    const std::string pf = "{ int pn_ = (ncode_ >> 8) * PAIR_STRIDE; pf0_ = pair_data[pn_]; pf1_ = pair_data[pn_+1]; pf2_ = pair_data[pn_+2]; pf3_ = pair_data[pn_+3]; pf4_ = pair_data[pn_+4]; pf5_ = pair_data[pn_+5]; }";
+    if(awake_pf) {
+      nh += "  int ncode_ = 0;\n  if (lo_ < hi_) { ncode_ = int(pair_lists[" + E0 + " + lo_]); " + pf + " }\n"
+            "  for (int li_ = lo_; li_ < hi_; li_++) {\n"
+            "    int code_ = ncode_;\n"
+            "    float pc0_ = pf0_, pc1_ = pf1_, pc2_ = pf2_, pc3_ = pf3_, pc4_ = pf4_, pc5_ = pf5_;\n"
+            "    if (li_ + 1 < hi_) { ncode_ = int(pair_lists[" + E0 + " + li_ + 1]); " + pf + " }\n";
+    } else {
+      nh += "  for (int li_ = lo_; li_ < hi_; li_++) {\n"
+            "    int code_ = int(pair_lists[" + E0 + " + li_]);\n";
+    }
+    nh += "    int p = code_ >> 8, t_ = (code_ & 255) - 1;\n"
+          "    if (t_ >= 0 && t_ < seg_ && !ZL[t_]) continue;\n"  // 相手の方が小さい番号で起きていれば、そちらの列で処理する
+          "    int pd = p * PAIR_STRIDE;\n";
+    body.replace(e, tail.size(), "\n}\n}\n\ncontact_count[bid] = float(ncon);");
+    body.replace(q, head.size(), nh);
+  }
 
   body = gsize_def + body;
   // GJK断片(マーカ間)を取り出し、マーカ行は(hfieldの有無によらず)本体から除く。
@@ -1043,6 +1112,7 @@ vec3 mjmlx_hf_prism_support(vec3 PV[6], vec3 d) {
   std::vector<std::string> outputs = {"contact_data", "contact_count", "contact_overflow"};
   if(geom_slot) {
     inputs.push_back("sleep_in");
+    if(use_awake) inputs.push_back("pair_lists");
     outputs.push_back("sleep_wake");
     const std::string key = "contact_count[bid] = float(ncon);";
     size_t q = body.find(key);

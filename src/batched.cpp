@@ -799,6 +799,9 @@ static mx::array build_body_dof_masks(const Model& m) {
     return mx::array(data.data(), {nb * nv}, mx::float32);
 }
 
+// MJMLX_COLL_AWAKE=1: 衝突判定のペアを、常に処理するペアと起きている物体に関わるペアだけにする(眠った物体どうしのペアは引かない)。sleep有効時のみ。
+static bool coll_awake_requested() { return getenv("MJMLX_COLL_AWAKE") && atoi(getenv("MJMLX_COLL_AWAKE")) == 1; }
+
 // MJMLX_SOLVER_SPARSE=1: ソルバのヤコビアンを(列番号,値)のリストで持つ。MJMLX_TREE_PAR=1,MJMLX_BLOCK_M=1が前提(満たさない・モデルが対応しないときは警告して従来経路)。
 static bool solver_sparse_requested() { return getenv("MJMLX_SOLVER_SPARSE") && atoi(getenv("MJMLX_SOLVER_SPARSE")) == 1; }
 
@@ -935,6 +938,8 @@ struct BatchedStepContext {
     // 出力を握って永続バッファを使い回し、VRAMを「同期間隔のstep数 x scratch」から「scratch 1つ」にする。
     bool keep_scratch = false;
     std::vector<mx::array> keep_alive;
+    bool coll_awake = false;  // MJMLX_COLL_AWAKE=1: 衝突は起きている物体に関わるペアだけ回す
+    mx::array coll_awake_tab = mx::zeros({1});
     bool solver_sparse = false;  // MJMLX_SOLVER_SPARSE=1: ヤコビアンを疎リストで持つ(対応モデルのみ)
     mx::array solver_pair_dofs = mx::zeros({1});
 
@@ -1304,11 +1309,15 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             ctx->sleep_kernel = mkx_kernels::make_sleep_kernel(m.nq, m.nv, ctx->sleep_dofs, ctx->sleep_tol, ctx->sleep_steps);
         }
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] collision: ngeom=%d pairs=%d\n", m.ngeom, (int)m.cache.collision_pairs.size());
+        std::vector<float> awake_tab;
         ctx->collision_kernel = mkx_kernels::make_collision_kernel(
             m.ngeom, (int)m.cache.collision_pairs.size(), ctx->limits.max_con,
             m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>(),
             ctx->coll_has_hfield ? &hf_host : nullptr, er ? er->flags : 0,
-            ctx->sleep_slots > 0 ? &ctx->sleep_geom_slot : nullptr, ctx->sleep_slots, ctx->skip.on);
+            ctx->sleep_slots > 0 ? &ctx->sleep_geom_slot : nullptr, ctx->sleep_slots, ctx->skip.on,
+            coll_awake_requested() && ctx->sleep_slots > 0 && !ctx->coll_has_hfield ? &awake_tab : nullptr);
+        if (!awake_tab.empty()) { ctx->coll_awake_tab = mx::array(awake_tab.data(), {(int)awake_tab.size()}, mx::float32); mx::eval(ctx->coll_awake_tab); ctx->coll_awake = true; }
+        else if (coll_awake_requested()) fprintf(stderr, "[mjmlx WARNING] MJMLX_COLL_AWAKE=1を無視します(従来経路): sleepが有効で、hfieldの無いモデルだけ対応\n");
         ctx->uses_gpu_collision = true;
     }
 
@@ -1732,6 +1741,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         if (ctx->er && (ctx->er->flags & mkx_kernels::DR_GEOM_SIZE)) coll_in.push_back(ctx->er->gsize_a);
                         const int SL = ctx->sleep_slots;
                         if (SL > 0) coll_in.push_back(mx::slice(sleep_in, {SL * B}, {2 * SL * B}));  // 眠っているかの印(状態の後半)
+                        if (SL > 0 && ctx->coll_awake) coll_in.push_back(ctx->coll_awake_tab);
                         auto coll_raw = (*ctx->collision_kernel)(
                             mx::fast::kernel_inputs(coll_in),
                             mx::fast::kernel_shapes(SL > 0 ? std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}, {SL * B}} : std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}}),
