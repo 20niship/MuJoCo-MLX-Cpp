@@ -1482,7 +1482,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         ctx->solver_warmstart = !(m.opt.disableflags & DisableBit::WARMSTART) && mkx_kernels::solver_use_shared(m.nv) && !is_rk4 && si >= std::max(m.opt.iterations, 1) && !(getenv("MJMLX_SOLVER_WARMSTART") && atoi(getenv("MJMLX_SOLVER_WARMSTART")) == 0);
         if (ctx->solver_island) {
             const char* wv = getenv("MJMLX_ISL_W"); const char* iv = getenv("MJMLX_ISL_ITERS");
-            ctx->island_W = wv ? atoi(wv) : 64;
+            ctx->island_W = wv ? atoi(wv) : std::clamp(1 << (32 - __builtin_clz((unsigned)std::max(isl_shape.nt - 1, 1))), 64, 256);  // 1スレッド=1本の木。木の数以上の2冪(64〜256)にすると木が多いシーンでsolverが速い(木201本: 64スレッドの19.6msが256で11.5ms)
             ctx->solver_kernel = mkx_kernels::make_island_solver_kernel(isl_shape, m.nbody, m.nv, m.nq, m.opt.timestep, refsafe, m.opt.impratio, iv ? atoi(iv) : 12, ctx->solver_nlim, ctx->solver_nfl, ctx->solver_neq, ctx->limits.max_con, ctx->island_W, getenv("MJMLX_ISL_OMEGA") ? (float)atof(getenv("MJMLX_ISL_OMEGA")) : 0.5f, getenv("MJMLX_ISL_TOL") ? (float)atof(getenv("MJMLX_ISL_TOL")) : 4e-3f);
         } else
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
