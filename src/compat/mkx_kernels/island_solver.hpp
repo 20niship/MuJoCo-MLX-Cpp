@@ -16,7 +16,7 @@ constexpr int ISL_ND_MAX = 16;  // 木のdof数の上限(ローカル配列の�
 
 struct IslandShape {
   int nt = 0, nd = 0;  // 木の数、木のdof数の最大
-  int rs() const { return 28 + 12 * nd; }
+  int rs() const { return 28 + 3 * nd; }  // ヘッダ(vec4 x7) + 2側 x 3行 x nd個のfp16(=nd/2 float)
   int chs() const { return (nd * (nd + 1) / 2 + 3) & ~3; }  // 4の倍数(vec4アクセスの整列のため)
 };
 inline int island_env_stride(const IslandShape& s, int nrec) { return (nrec * s.rs() + s.nt * s.chs() + 2 * nrec + 3) & ~3; }
@@ -66,28 +66,8 @@ void efc_kbi(float solref0, float solref1, float si0, float si1, float si2, floa
     if (x > 1.0f) imp_val = dmax_v;
 }
 shared float qsh[NV];
-float jrow(uint j4, int d0, int n) {   // 記録のJの1行(dof d0から長さn)と qsh の内積
-    float a = 0.0f;
-    for (int q = 0; q*4 < n; q++) {
-        vec4 j = scr4[j4 + uint(q)];
-        int i = d0 + 4*q, r = n - 4*q;
-        a += j.x*qsh[i];
-        if (r > 1) a += j.y*qsh[i+1];
-        if (r > 2) a += j.z*qsh[i+2];
-        if (r > 3) a += j.w*qsh[i+3];
-    }
-    return a;
-}
-void apply_m(uint m4, int d0, int n, vec3 df) {   // qsh[d0..] += M^T df (Mは3行)
-    for (int q = 0; q*4 < n; q++) {
-        vec4 r = scr4[m4 + uint(q)]*df.x + scr4[m4 + uint(ND/4+q)]*df.y + scr4[m4 + uint(2*(ND/4)+q)]*df.z;
-        int i = d0 + 4*q, rem = n - 4*q;
-        qsh[i] += r.x;
-        if (rem > 1) qsh[i+1] += r.y;
-        if (rem > 2) qsh[i+2] += r.z;
-        if (rem > 3) qsh[i+3] += r.w;
-    }
-}
+shared float s_cdof[NV*6];
+shared float s_com[NB*3];
 shared int s_cnt[NT+1];
 shared int s_start[NT+1];
 shared int s_cur[NT+1];
@@ -97,6 +77,59 @@ shared int s_chg[3];
 
   // 段2のGLSLを、dofの添字が全て定数になるよう展開して作る(動的添字の配列はローカルメモリに落ちて遅いため)
   // 段1: 木ごとにM^-1を作る(dofの添字を全て展開してレジスタ上で計算。nがNDに満たない分は単位行列で埋める)
+  std::string mv_load;
+  auto sym = [&](int i, int j) { return I(i >= j ? i * (i + 1) / 2 + j : j * (j + 1) / 2 + i); };
+  // fp16のJの行(vec4 = 8個)を読む補助関数。dofの添字は全て展開する
+  std::string helpers;
+  {
+    const int nq8 = nd / 8;
+    const std::string NQ8 = I(nq8);
+    std::string t = "float jrow(uint j4, int d0, int n) {\n float a = 0.0f;\n";
+    for (int q = 0; q < nq8; q++) {
+      t += " { vec4 v = scr4[j4 + " + I(q) + "u];\n";
+      for (int c = 0; c < 4; c++) {
+        const int i = 8 * q + 2 * c;
+        t += "  { vec2 p = unpackHalf2x16(floatBitsToUint(v[" + I(c) + "]));\n   if (n > " + I(i) + ") a += p.x*qsh[d0+" + I(i) + "];\n   if (n > " + I(i + 1) + ") a += p.y*qsh[d0+" + I(i + 1) + "]; }\n";
+      }
+      t += " }\n";
+    }
+    t += " return a;\n}\n";
+    t += "void apply_j(uint j4, int d0, int n, vec3 df, in float Mv[CHS]) {   // qsh[d0..] += M^-1 J^T df\n float g[ND];\n";
+    for (int q = 0; q < nq8; q++) {
+      t += " { vec4 v0 = scr4[j4 + " + I(q) + "u], v1 = scr4[j4 + " + I(nq8 + q) + "u], v2 = scr4[j4 + " + I(2 * nq8 + q) + "u];\n";
+      for (int c = 0; c < 4; c++) {
+        const int i = 8 * q + 2 * c;
+        t += "  { vec2 a = unpackHalf2x16(floatBitsToUint(v0[" + I(c) + "])), b = unpackHalf2x16(floatBitsToUint(v1[" + I(c) + "])), e = unpackHalf2x16(floatBitsToUint(v2[" + I(c) + "]));\n";
+        t += "   g[" + I(i) + "] = a.x*df.x + b.x*df.y + e.x*df.z; g[" + I(i + 1) + "] = a.y*df.x + b.y*df.y + e.y*df.z; }\n";
+      }
+      t += " }\n";
+    }
+    for (int i = 0; i < nd; i++) {
+      t += " if (n > " + I(i) + ") qsh[d0+" + I(i) + "] += ";
+      for (int j = 0; j < nd; j++) t += std::string(j ? " + " : "") + "Mv[" + sym(i, j) + "]*g[" + I(j) + "]";
+      t += ";\n";
+    }
+    t += "}\n";
+    t += "void acc_j(uint j4, vec3 f, inout float acc[ND]) {\n";
+    for (int q = 0; q < nq8; q++) {
+      t += " { vec4 v0 = scr4[j4 + " + I(q) + "u], v1 = scr4[j4 + " + I(nq8 + q) + "u], v2 = scr4[j4 + " + I(2 * nq8 + q) + "u];\n";
+      for (int c = 0; c < 4; c++) {
+        const int i = 8 * q + 2 * c;
+        t += "  { vec2 a = unpackHalf2x16(floatBitsToUint(v0[" + I(c) + "])), b = unpackHalf2x16(floatBitsToUint(v1[" + I(c) + "])), e = unpackHalf2x16(floatBitsToUint(v2[" + I(c) + "]));\n";
+        t += "   acc[" + I(i) + "] += a.x*f.x + b.x*f.y + e.x*f.z; acc[" + I(i + 1) + "] += a.y*f.x + b.y*f.y + e.y*f.z; }\n";
+      }
+      t += " }\n";
+    }
+    helpers = t + "}\n";
+    // 木のM^-1(下三角パック)を記録領域から読む
+    std::string m = "float Mv[CHS];\n { uint cb4 = (s_off + uint(S_CHOL + t*CHS)) >> 2;\n";
+    for (int q = 0; q < sh.chs() / 4; q++) {
+      m += "  { vec4 mv = scr4[cb4 + " + I(q) + "u];\n";
+      for (int c = 0; c < 4 && 4 * q + c < nd * (nd + 1) / 2; c++) m += "   Mv[" + I(4 * q + c) + "] = mv[" + I(c) + "];\n";
+      m += "  }\n";
+    }
+    mv_load = m + " }\n";
+  }
   std::string stage1;
   {
     auto T = [&](int i, int j) { return I(i * (i + 1) / 2 + j); };
@@ -144,10 +177,8 @@ shared int s_chg[3];
   }
   std::string stage2;
   {
-    auto sym = [&](int i, int j) { return I(i >= j ? i * (i + 1) / 2 + j : j * (j + 1) / 2 + i); };
     // 側sdのJ(配列J、tr/nは定義済み)から J M^-1 を作り、Aへ足し込み、記録へJとMを書く
     auto jm = [&](int sd) {
-      const int oj = sd == 0 ? 0 : 6 * nd, om = oj + 3 * nd;
       std::string t = "{ uint cbm = s_off + uint(S_CHOL + tr*CHS);\n float Mi[CHS];\n float M[3*ND];\n";
       for (int q = 0; q < sh.chs() / 4; q++) {
         t += "{ vec4 mv = scr4[(cbm >> 2) + " + I(q) + "u];\n";
@@ -159,10 +190,10 @@ shared int s_chg[3];
         for (int j = 0; j < nd; j++) t += std::string(j ? " + " : "") + "Mi[" + sym(i, j) + "]*J[" + I(k * nd + j) + "]";
         t += ";\n";
       }
-      for (int k = 0; k < 3; k++) for (int q = 0; q < nd / 4; q++) {  // vec4で書く(1スレッドが別々の記録へ書くので、命令数=メモリ処理の数を1/4にする)
-        std::string j4 = "vec4(", m4 = "vec4(";
-        for (int c = 0; c < 4; c++) { j4 += std::string(c ? "," : "") + "J[" + I(k * nd + 4 * q + c) + "]"; m4 += std::string(c ? "," : "") + "M[" + I(k * nd + 4 * q + c) + "]"; }
-        t += "scr4[(rb + uint(R_J + " + I(oj + k * nd + 4 * q) + ")) >> 2] = " + j4 + ");\nscr4[(rb + uint(R_J + " + I(om + k * nd + 4 * q) + ")) >> 2] = " + m4 + ");\n";
+      for (int k = 0; k < 3; k++) for (int q = 0; q < nd / 8; q++) {  // Jはfp16で2個ずつuintにパックし、vec4(=8個)でまとめて書く(1スレッドが別々の記録へ書くので、命令数=メモリ処理の数が律速)
+        std::string j4 = "vec4(";
+        for (int c = 0; c < 4; c++) { const int b0 = k * nd + 8 * q + 2 * c; j4 += std::string(c ? "," : "") + "uintBitsToFloat(packHalf2x16(vec2(J[" + I(b0) + "], J[" + I(b0 + 1) + "])))"; }
+        t += "scr4[(rb + uint(R_J + " + I(sd * 3 * nd / 2 + k * nd / 2 + 4 * q) + ")) >> 2] = " + j4 + ");\n";
       }
       for (int k = 0; k < 3; k++) for (int l = 0; l < 3; l++) {
         t += "A[" + I(k * 3 + l) + "] += ";
@@ -211,14 +242,14 @@ shared int s_chg[3];
         << "                int d0 = int(isl_tab[tr*3]), n = int(isl_tab[tr*3+1]) - d0;\n"
         << "                e" << S << " = d0; n" << S << " = n;\n"
         << "                int rid = int(body_rootid_buf[body]);\n"
-        << "                vec3 o = cp - vec3(subtree_com_in[uint(rid*3)*NBATCH+bid], subtree_com_in[uint(rid*3+1)*NBATCH+bid], subtree_com_in[uint(rid*3+2)*NBATCH+bid]);\n"
+        << "                vec3 o = cp - vec3(s_com[rid*3], s_com[rid*3+1], s_com[rid*3+2]);\n"
         << "                float J[3*ND];\n";
       for (int i = 0; i < nd; i++) {
         c << "                J[" << i << "] = 0.0f; J[" << nd + i << "] = 0.0f; J[" << 2 * nd + i << "] = 0.0f;\n"
           << "                if (n > " << i << " && body_dof_masks_buf[body*NV+d0+" << i << "] > 0.5f) {\n"
           << "                    int di = d0 + " << i << ";\n"
-          << "                    vec3 a = vec3(cdof_in[uint(di*6)*NBATCH+bid], cdof_in[uint(di*6+1)*NBATCH+bid], cdof_in[uint(di*6+2)*NBATCH+bid]);\n"
-          << "                    vec3 l = vec3(cdof_in[uint(di*6+3)*NBATCH+bid], cdof_in[uint(di*6+4)*NBATCH+bid], cdof_in[uint(di*6+5)*NBATCH+bid]);\n"
+          << "                    vec3 a = vec3(s_cdof[di*6], s_cdof[di*6+1], s_cdof[di*6+2]);\n"
+          << "                    vec3 l = vec3(s_cdof[di*6+3], s_cdof[di*6+4], s_cdof[di*6+5]);\n"
           << "                    vec3 jp = sg * (l + cross(a, o));\n"
           << "                    float j0 = dot(nn, jp), j1 = dot(tt1, jp), j2 = dot(tt2, jp);\n"
           << "                    J[" << i << "] = j0; J[" << nd + i << "] = j1; J[" << 2 * nd + i << "] = j2;\n"
@@ -321,6 +352,9 @@ int nrec_u = ncon + NFL + NLIM + NEQ;   // 処理する記録の数(uの番号: 
 #define REC_OF(u) ((u) < ncon ? (u) : MAX_CON + ((u) - ncon))
 // ---- 段1: 木ごとにコレスキー、qacc0 = M^-1 qfrc_smooth ----
 )GLSL" << stage1 << R"GLSL(
+// 接触のJ作りで何度も読むcdof/subtree_comを、envごとに共有メモリへ(SoAなので1スレッド1要素ずつ読むと1要素ごとに1メモリ処理になる)
+for (int k = tid; k < NV*6; k += WG) s_cdof[k] = cdof_in[uint(k)*NBATCH + bid];
+for (int k = tid; k < NB*3; k += WG) s_com[k] = subtree_com_in[uint(k)*NBATCH + bid];
 for (int t = tid; t <= NT; t += WG) { s_cnt[t] = 0; s_cur[t] = 0; }
 if (tid < 3) s_chg[tid] = 0;
 barrier(); memoryBarrierBuffer();
@@ -389,6 +423,8 @@ for (int it = 0; it < NIT; it++) {
     if (tid == 0) s_chg[(it+1)%3] = 0;  // 次の反復の変化量。3つ回して、前の反復の判定読みと衝突しないようにする
     for (int t = tid; t < NT; t += WG) {
         int a = s_start[t], b = s_start[t+1];
+        if (a == b) continue;
+)GLSL" << mv_load << R"GLSL(
         // 相手側が更新した力の差分を取り込む(非持ち主の側)/持ち主の拘束を更新(持ち主の側)を、リスト順の1回の走査で行う
         for (int e = a; e < b; e++) {
             int ent = int(SC(LSTB + uint(e)));
@@ -402,7 +438,7 @@ for (int it = 0; it < NIT; it++) {
                 if (df.x != 0.0f || df.y != 0.0f || df.z != 0.0f) {
                     scr4[r4+2] = vec4(h1.xyz, h2.w);
                     int dn = int(sd == 0 ? scr4[r4+4].w : scr4[r4+6].z);
-                    apply_m(r4 + uint((R_J + (sd == 0 ? 3*ND : 9*ND)) >> 2), dn >> 5, dn & 31, df);
+                    apply_j(r4 + uint((R_J + (sd == 0 ? 0 : 3*ND/2)) >> 2), dn >> 5, dn & 31, df, Mv);
                 }
                 continue;
             }
@@ -410,13 +446,13 @@ for (int it = 0; it < NIT; it++) {
             vec4 h1 = scr4[r4+1], h2 = scr4[r4+2], h3 = scr4[r4+3], h4 = scr4[r4+4], h5 = scr4[r4+5], h6 = scr4[r4+6];
             int kind = int(h0.x);
             int d1 = int(h4.w) >> 5, n1 = int(h4.w) & 31, d2 = int(h6.z) >> 5, n2 = int(h6.z) & 31;
-            uint jb1 = r4 + uint(R_J >> 2), jb2 = r4 + uint((R_J + 6*ND) >> 2);
+            uint jb1 = r4 + uint(R_J >> 2), jb2 = r4 + uint((R_J + 3*ND/2) >> 2);
             vec3 jar = -h3.xyz;
             int nk = (kind == 1) ? 3 : 1;
             for (int k = 0; k < nk; k++) {
                 float a1 = 0.0f;
-                if (n1 > 0) a1 += jrow(jb1 + uint(k*(ND/4)), d1, n1);
-                if (n2 > 0) a1 += jrow(jb2 + uint(k*(ND/4)), d2, n2);
+                if (n1 > 0) a1 += jrow(jb1 + uint(k*(ND/8)), d1, n1);
+                if (n2 > 0) a1 += jrow(jb2 + uint(k*(ND/8)), d2, n2);
                 jar[k] += a1;
             }
             vec3 f = h1.xyz;
@@ -439,8 +475,8 @@ for (int it = 0; it < NIT; it++) {
             vec3 dlt = fn - f;
             chg = max(chg, max(abs(dlt.x), max(abs(dlt.y), abs(dlt.z))));
             scr4[r4+1] = vec4(fn, h1.w);
-            if (sd == 0) apply_m(r4 + uint((R_J + 3*ND) >> 2), d1, n1, dlt);
-            else apply_m(r4 + uint((R_J + 9*ND) >> 2), d2, n2, dlt);
+            if (sd == 0) apply_j(jb1, d1, n1, dlt, Mv);
+            else apply_j(jb2, d2, n2, dlt, Mv);
         }
     }
     if (TOL > 0.0f) atomicMax(s_chg[it%3], floatBitsToInt(chg));
@@ -459,11 +495,7 @@ for (int t = tid; t < NT; t += WG) {
         int u = ent >> 1, sd = ent & 1;
         uint r4 = RECB(REC_OF(u)) >> 2;
         vec3 f = scr4[r4+1].xyz;
-        uint j4 = r4 + uint((R_J + (sd == 0 ? 0 : 6*ND)) >> 2);
-        for (int q = 0; q*4 < n; q++) {
-            vec4 r = scr4[j4 + uint(q)]*f.x + scr4[j4 + uint(ND/4+q)]*f.y + scr4[j4 + uint(2*(ND/4)+q)]*f.z;
-            acc[4*q] += r.x; acc[4*q+1] += r.y; acc[4*q+2] += r.z; acc[4*q+3] += r.w;
-        }
+        acc_j(r4 + uint((R_J + (sd == 0 ? 0 : 3*ND/2)) >> 2), f, acc);
     }
     for (int i = 0; i < n; i++) {
         qfrc_constraint_out[int(bid)*NV + d0 + i] = acc[i];
@@ -478,7 +510,7 @@ if (tid == 0) overflow_out[bid] = 0.0f;
 )GLSL";
   std::string body = s.str();
   std::vector<std::string> in_names = {"qM_in", "qfrc_smooth_in", "cdof_in", "subtree_com_in", "qvel_in", "contact_data_in", "contact_count_in", "pair_props", "body_dof_masks_buf", "body_rootid_buf", "qpos_in", "lim_tab", "fric_tab", "eq_tab", "mtab", "isl_tab"};
-  return mkx::fast::compute_kernel("mjmlx_island_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, body, header);
+  return mkx::fast::compute_kernel("mjmlx_island_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, body, header + helpers);
 }
 
 }  // namespace mjmlx::mkx_kernels

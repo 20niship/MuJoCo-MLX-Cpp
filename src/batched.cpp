@@ -841,7 +841,7 @@ static std::vector<float> build_island_tab(const Model& m, const std::vector<flo
     for (int d = 0; d < nv; d++) tab.push_back((float)tree_of_dof[d]);
     sh.nt = nt; sh.nd = nd;
     *ok = nd <= mkx_kernels::ISL_ND_MAX && nd > 0;
-    sh.nd = (nd + 3) & ~3;  // 記録の行をvec4で読み書きするため4の倍数にそろえる(余りは0)
+    sh.nd = (nd + 7) & ~7;  // 記録の行をvec4で読み書きするため8の倍数にそろえる(余りは0。Jはfp16で8個=vec4 1本にパックする)
     return tab;
 }
 
@@ -1483,7 +1483,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         if (ctx->solver_island) {
             const char* wv = getenv("MJMLX_ISL_W"); const char* iv = getenv("MJMLX_ISL_ITERS");
             ctx->island_W = wv ? atoi(wv) : 64;
-            ctx->solver_kernel = mkx_kernels::make_island_solver_kernel(isl_shape, m.nbody, m.nv, m.nq, m.opt.timestep, refsafe, m.opt.impratio, iv ? atoi(iv) : 16, ctx->solver_nlim, ctx->solver_nfl, ctx->solver_neq, ctx->limits.max_con, ctx->island_W, getenv("MJMLX_ISL_OMEGA") ? (float)atof(getenv("MJMLX_ISL_OMEGA")) : 0.5f, getenv("MJMLX_ISL_TOL") ? (float)atof(getenv("MJMLX_ISL_TOL")) : 4e-3f);
+            ctx->solver_kernel = mkx_kernels::make_island_solver_kernel(isl_shape, m.nbody, m.nv, m.nq, m.opt.timestep, refsafe, m.opt.impratio, iv ? atoi(iv) : 12, ctx->solver_nlim, ctx->solver_nfl, ctx->solver_neq, ctx->limits.max_con, ctx->island_W, getenv("MJMLX_ISL_OMEGA") ? (float)atof(getenv("MJMLX_ISL_OMEGA")) : 0.5f, getenv("MJMLX_ISL_TOL") ? (float)atof(getenv("MJMLX_ISL_TOL")) : 4e-3f);
         } else
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
             m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0, ctx->solver_sparse);  // ABL_*: 計測用(物理が変わる)
