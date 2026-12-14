@@ -115,7 +115,7 @@ for (int u = tid; u < nrec_u; u += WG) {
     SC(rb + uint(R_KIND)) = 0.0f;
     // 記録の入力(2つの側): 木のdof範囲d0/本数n、J(3行 x ND)
     float J1[3*ND], J2[3*ND], M1[3*ND], M2[3*ND];
-    for (int i = 0; i < 3*ND; i++) { J1[i] = 0.0f; J2[i] = 0.0f; M1[i] = 0.0f; M2[i] = 0.0f; }
+    for (int i = 0; i < 3*ND; i++) { J1[i] = 0.0f; J2[i] = 0.0f; }
     int tr1 = -1, tr2 = -1, e1 = 0, e2 = 0, n1 = 0, n2 = 0;
     int kind = 0;
     float aref0 = 0.0f, aref1 = 0.0f, aref2 = 0.0f;
@@ -243,9 +243,9 @@ for (int u = tid; u < nrec_u; u += WG) {
         for (int k = 0; k < n*(n+1)/2; k++) L[k] = SC(cb + uint(k));
         for (int k = 0; k < 3; k++) {
             float y[ND];
-            for (int i = 0; i < ND; i++) y[i] = (sd == 0) ? J1[k*ND+i] : J2[k*ND+i];
+            for (int i = 0; i < n; i++) y[i] = (sd == 0) ? J1[k*ND+i] : J2[k*ND+i];
             chol_solve(L, n, y);
-            for (int i = 0; i < ND; i++) { if (sd == 0) M1[k*ND+i] = y[i]; else M2[k*ND+i] = y[i]; }
+            for (int i = 0; i < n; i++) { if (sd == 0) M1[k*ND+i] = y[i]; else M2[k*ND+i] = y[i]; }
         }
     }
     // A = J M^-1 J^T + R (3x3 対称)
