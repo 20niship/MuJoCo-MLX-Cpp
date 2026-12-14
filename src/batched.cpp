@@ -67,6 +67,7 @@ static uint32_t env_threadgroup(int B, const char* kernel = "", uint32_t def = 6
 #include "compat/mkx_kernels/activation.hpp"
 #include "compat/mkx_kernels/collision.hpp"
 #include "compat/mkx_kernels/solver.hpp"
+#include "compat/mkx_kernels/island_solver.hpp"
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
 #else
@@ -802,6 +803,35 @@ static mx::array build_body_dof_masks(const Model& m) {
 // MJMLX_COLL_AWAKE=1: 衝突判定のペアを、常に処理するペアと起きている物体に関わるペアだけにする(眠った物体どうしのペアは引かない)。sleep有効時のみ。
 static bool coll_awake_requested() { return getenv("MJMLX_COLL_AWAKE") && atoi(getenv("MJMLX_COLL_AWAKE")) == 1; }
 
+// MJMLX_SOLVER_ISLAND=1: 木の表 [木ごと(d0,d1,ブロックのoffset)] + [bodyごとの木番号(-1=静止)] + [dofごとの木番号]。木のdof数が多すぎるときはok=false。
+static bool solver_island_requested() { return getenv("MJMLX_SOLVER_ISLAND") && atoi(getenv("MJMLX_SOLVER_ISLAND")) == 1; }
+static std::vector<float> build_island_tab(const Model& m, const std::vector<float>& dof_tab, mkx_kernels::IslandShape& sh, bool* ok) {
+    const int nv = m.nv, nb = m.nbody;
+    std::vector<int> tree_of_dof(nv, -1);
+    std::vector<float> tab;
+    int nt = 0, nd = 0;
+    for (int d = 0; d < nv;) {
+        const int d0 = (int)dof_tab[d * 3], d1 = (int)dof_tab[d * 3 + 1];
+        tab.push_back((float)d0); tab.push_back((float)d1); tab.push_back(dof_tab[d * 3 + 2]);
+        for (int k = d0; k < d1; k++) tree_of_dof[k] = nt;
+        nd = std::max(nd, d1 - d0);
+        nt++;
+        d = d1;
+    }
+    m.init_cache();
+    for (int b = 0; b < nb; b++) {
+        mx::eval(m.cache.body_dof_masks[b]);
+        const float* mk = m.cache.body_dof_masks[b].data<float>();
+        int t = -1;
+        for (int d = 0; d < nv; d++) if (mk[d] > 0.5f) { t = tree_of_dof[d]; break; }
+        tab.push_back((float)t);
+    }
+    for (int d = 0; d < nv; d++) tab.push_back((float)tree_of_dof[d]);
+    sh.nt = nt; sh.nd = nd;
+    *ok = nd <= mkx_kernels::ISL_ND_MAX && nd > 0;
+    return tab;
+}
+
 // MJMLX_SOLVER_SPARSE=1: ソルバのヤコビアンを(列番号,値)のリストで持つ。MJMLX_TREE_PAR=1,MJMLX_BLOCK_M=1が前提(満たさない・モデルが対応しないときは警告して従来経路)。
 static bool solver_sparse_requested() { return getenv("MJMLX_SOLVER_SPARSE") && atoi(getenv("MJMLX_SOLVER_SPARSE")) == 1; }
 
@@ -940,6 +970,9 @@ struct BatchedStepContext {
     std::vector<mx::array> keep_alive;
     bool coll_awake = false;  // MJMLX_COLL_AWAKE=1: 衝突は起きている物体に関わるペアだけ回す
     mx::array coll_awake_tab = mx::zeros({1});
+    bool solver_island = false;  // MJMLX_SOLVER_ISLAND=1: 木ごとのブロックGauss-Seidelソルバ
+    int island_W = 64;
+    mx::array island_tab = mx::zeros({1});
     bool solver_sparse = false;  // MJMLX_SOLVER_SPARSE=1: ヤコビアンを疎リストで持つ(対応モデルのみ)
     mx::array solver_pair_dofs = mx::zeros({1});
 
@@ -1363,7 +1396,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // 物体が多いシーン(fast経路)は接触が多く、8回では静止摩擦が足りず箱や円柱まで滑る(piperのピッキングで確認。20回でCPU MuJoCoと同じ挙動)。収束したenvは早期に抜ける。
         if (ctx->limits.fast && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 20));
         ctx->keep_scratch = vram_fix_enabled();
-        if (solver_sparse_requested()) {
+        if (solver_sparse_requested() && !solver_island_requested()) {
             const char* why = nullptr;
             bool pd_ok = false;
             if (!(ctx->limits.fast && ctx->block_m_size > 0)) why = "MJMLX_TREE_PAR=1,MJMLX_BLOCK_M=1と物体が多いシーン(fast経路)が前提";
@@ -1373,9 +1406,35 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             if (why) fprintf(stderr, "[mjmlx WARNING] MJMLX_SOLVER_SPARSE=1を無視します(従来経路): %s\n", why);
             else { ctx->solver_sparse = true; mx::eval(ctx->solver_pair_dofs); }
         }
+        mkx_kernels::IslandShape isl_shape;
+        if (solver_island_requested()) {
+            const char* why = nullptr;
+            bool ok = false;
+            if (!(use_elliptic && !cfrc_wrench && ctx->block_m_size > 0 && ctx->limits.fast)) why = "楕円錐・MJMLX_TREE_PAR=1,MJMLX_BLOCK_M=1・物体が多いシーン(fast経路)・cfrc_wrenchなしが前提";
+            else if (ctx->solver_ntlim + ctx->solver_ntfl + ctx->solver_nteq > 0 || !ctx->solver_cw.empty() || ctx->solver_nblim > 0 || er || et || dis_contact) why = "tendon/equality/ball limit/env乱択は未対応";
+            else {
+                mx::eval(ctx->block_m_dof_tab);
+                std::vector<float> dt(ctx->block_m_dof_tab.data<float>(), ctx->block_m_dof_tab.data<float>() + ctx->block_m_dof_tab.size());
+                auto tab = build_island_tab(m, dt, isl_shape, &ok);
+                if (ok && ctx->solver_neq > 0) {  // 等式はjoint型で、2つのdofが同じ木のものだけ
+                    mx::eval(ctx->solver_eq_tab);
+                    const float* et_ = ctx->solver_eq_tab.data<float>();
+                    const int nt_ = isl_shape.nt, nb_ = m.nbody;
+                    for (int q = 0; q < ctx->solver_neq && ok; q++) {
+                        const int d1 = (int)et_[q * 21], d2 = (int)et_[q * 21 + 1];
+                        if (et_[q * 21 + 19] > 0.5f || (d2 >= 0 && tab[3 * nt_ + nb_ + d1] != tab[3 * nt_ + nb_ + d2])) ok = false;
+                    }
+                }
+                if (!ok) why = "木のdof数が多すぎる、または等式が木をまたぐ/tendon型";
+                else { ctx->island_tab = mx::array(tab.data(), {(int)tab.size()}, mx::float32); mx::eval(ctx->island_tab); }
+            }
+            if (why) fprintf(stderr, "[mjmlx WARNING] MJMLX_SOLVER_ISLAND=1を無視します(従来経路): %s\n", why);
+            else ctx->solver_island = true;
+        }
         ctx->solver_scratch_size = solver_scratch_per_env(m, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0, ctx->solver_sparse);
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] solver: fast=%d sparse=%d max_efc=%d scratch=%d float/env\n", (int)ctx->limits.fast, (int)ctx->solver_sparse, ctx->limits.max_efc, ctx->solver_scratch_size);
-        if (ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0, ctx->solver_sparse)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
+        if (!ctx->solver_island && ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0, ctx->solver_sparse)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
+        if (ctx->solver_island) ctx->solver_scratch_size = mkx_kernels::island_scratch_floats(isl_shape, ctx->limits.max_con, ctx->solver_nfl, ctx->solver_nlim, ctx->solver_neq);
         ctx->solver_pair_props = build_solver_pair_props(m);
         ctx->solver_body_dof_masks = build_body_dof_masks(m);
         ctx->solver_body_rootid = build_body_rootid(m);
@@ -1394,6 +1453,11 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // モデルのiterationsがGPUの上限(si)以内のときだけ有効にする: CPUもsiと同じ回数で打ち切るので始点の違いが結果に出る(warmstartで合う)。
         // iterationsが多いモデルはCPUが収束するので始点に依らず、GPUは上限(3回)で打ち切るため衝突直後などでwarmstart(qacc_smooth始点)の方が収束が遅く、有効にすると悪化する(flag_gravity_on等)。
         ctx->solver_warmstart = !(m.opt.disableflags & DisableBit::WARMSTART) && mkx_kernels::solver_use_shared(m.nv) && !is_rk4 && si >= std::max(m.opt.iterations, 1) && !(getenv("MJMLX_SOLVER_WARMSTART") && atoi(getenv("MJMLX_SOLVER_WARMSTART")) == 0);
+        if (ctx->solver_island) {
+            const char* wv = getenv("MJMLX_ISL_W"); const char* iv = getenv("MJMLX_ISL_ITERS");
+            ctx->island_W = wv ? atoi(wv) : 64;
+            ctx->solver_kernel = mkx_kernels::make_island_solver_kernel(isl_shape, m.nbody, m.nv, m.nq, m.opt.timestep, refsafe, m.opt.impratio, iv ? atoi(iv) : 16, ctx->solver_nlim, ctx->solver_nfl, ctx->solver_neq, ctx->limits.max_con, ctx->island_W, getenv("MJMLX_ISL_OMEGA") ? (float)atof(getenv("MJMLX_ISL_OMEGA")) : 0.5f);
+        } else
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
             m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0, ctx->solver_sparse);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
@@ -1784,10 +1848,11 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             if (ctx->solver_warmstart) solver_in.push_back(mx::astype(mx::flatten(state[3]), mx::float32));  // 前stepのqacc(SoA)
                             if (ctx->block_m_size > 0) solver_in.push_back(ctx->block_m_dof_tab);
                             if (ctx->solver_sparse) solver_in.push_back(ctx->solver_pair_dofs);
+                            if (ctx->solver_island) solver_in.push_back(ctx->island_tab);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
                                 mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * ctx->limits.max_con * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
-                                std::array<uint32_t, 3>{static_cast<uint32_t>(B * nv), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(nv), 1, 1}
+                                ctx->solver_island ? std::array<uint32_t, 3>{static_cast<uint32_t>(B * ctx->island_W), 1, 1} : std::array<uint32_t, 3>{static_cast<uint32_t>(B * nv), 1, 1}, ctx->solver_island ? std::array<uint32_t, 3>{static_cast<uint32_t>(ctx->island_W), 1, 1} : std::array<uint32_t, 3>{static_cast<uint32_t>(nv), 1, 1}
                             );
                             // shapeは毎step固定のため永続化(issue #14)。
                             MX_MARK_PERSISTENT(solver_raw[0], owner);

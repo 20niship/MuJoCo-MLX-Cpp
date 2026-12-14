@@ -59,6 +59,8 @@ def run_gpu(a, mj, xml_path):
     q0 = np.stack([init_state(mj, n, cands[e], a.seed + e, a.layout) for e in range(E)]).astype(np.float32)
     sim.set_state(q0, np.zeros((E, mj.nv), np.float32))
     nsettle, npick = int(a.settle / DT), int(pp.K_TOTAL / DT)
+    if a.quick:
+        nsettle, npick = int(0.1 / DT), a.quick_steps
     home = np.r_[pp.K_HOME, pp.K_OPEN].astype(np.float32)
     table = np.stack([[pp.ctrl_at(c, i * DT) for i in range(npick)] for c in range(6)]).astype(np.float32)  # [6, npick, 7]
     blk = a.block
@@ -88,6 +90,8 @@ def run_gpu(a, mj, xml_path):
     sim.sync()
     t_pick += time.time() - t1
     qe = np.array(sim.qpos()).reshape(E, mj.nq)
+    if a.quick:
+        return dict(backend="gpu", objects=n, envs=E, quick=True, pick_s=t_pick, settle_s=t_settle, pick_env_steps_per_s=E * npick / t_pick, finite=bool(np.isfinite(qe).all()))
     tcp_id = mj.body("link7").id
     res = [judge(mj, qe[e], tcp_id, n) for e in range(E)]
     end = np.stack([qe[:, ad : ad + 3] for ad in adrs], 1)
@@ -185,6 +189,8 @@ def main():
     ap.add_argument("--block", type=int, default=2, help="GPUで同じ制御入力を使うstep数")
     ap.add_argument("--si", type=int, default=0, help="GPUのNewton反復数(0=自動)")
     ap.add_argument("--no-sleep-stats", action="store_true", help="sleep状態の途中サンプリング(同期が入る)をしない")
+    ap.add_argument("--quick", action="store_true", help="速度だけ測る: settle 0.1s + ピッキング--quick-steps step、成功率は出さない")
+    ap.add_argument("--quick-steps", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     TARGET = a.target
