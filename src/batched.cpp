@@ -1782,7 +1782,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                     auto fwd_raw = (*ctx->forward_kernel)(
                         mx::fast::kernel_inputs(fwd_in),
                         mx::fast::kernel_shapes(fwd_shapes),
-                        std::array<uint32_t, 3>{static_cast<uint32_t>(ftT > 0 ? B * ftT : B), 1, 1}, std::array<uint32_t, 3>{ftT > 0 ? static_cast<uint32_t>(ftT) : env_threadgroup(B, "FWD", 64u), 1, 1}
+                        std::array<uint32_t, 3>{static_cast<uint32_t>(ftT > 0 ? B * mkx_kernels::tree_fwd_ty(ftT) : B), 1, 1}, std::array<uint32_t, 3>{ftT > 0 ? static_cast<uint32_t>(mkx_kernels::tree_fwd_ty(ftT) * mkx_kernels::tree_fwd_ln(ftT, B)) : env_threadgroup(B, "FWD", 64u), 1, 1}
                     );
                     // shapeは毎step固定のため全出力永続化(issue #14: alloc/free churn削減)。
                     MX_MARK_PERSISTENT(fwd_raw[0], owner);
@@ -1971,7 +1971,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 euler_inputs.push_back(ctx->euler_tree_tab);
                 if (ctx->skip.on) { euler_inputs.push_back(skip_sleep); euler_inputs.push_back(sleep_wake ? *sleep_wake : mx::ones({std::max(ctx->skip.S, 1) * B})); }  // 起こす印が無い経路では全部起こされた扱い(飛ばさない)
                 auto raw = (*ctx->euler_devmem_kernel)(mx::fast::kernel_inputs(euler_inputs), mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}}),
-                    std::array<uint32_t, 3>{static_cast<uint32_t>(B * ctx->euler_tree_T), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(ctx->euler_tree_T), 1, 1});
+                    std::array<uint32_t, 3>{static_cast<uint32_t>(B * mkx_kernels::tree_fwd_ty(ctx->euler_tree_T)), 1, 1}, std::array<uint32_t, 3>{static_cast<uint32_t>(mkx_kernels::tree_fwd_ty(ctx->euler_tree_T) * mkx_kernels::tree_euler_ln(ctx->euler_tree_T, B)), 1, 1});
                 MX_MARK_PERSISTENT(raw[0], owner);
                 MX_MARK_PERSISTENT(raw[1], owner);
                 MX_MARK_PERSISTENT(raw[2], owner);

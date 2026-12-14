@@ -77,6 +77,14 @@ inline std::vector<float> tree_forward_table(const TreeLayout& L, const std::vec
   return v;
 }
 
+// forward木カーネルの1ワークグループの形: y方向の木の本数TYと、共有メモリに収まるenvレーンの上限LNMAX(2冪)。
+inline int tree_fwd_ty(int T) { return std::min(T, 16); }
+inline int tree_fwd_lnmax(int T) { int ln = 32; while(ln > 1 && ln * T * 4 * 4 > 32768) ln /= 2; return ln; }
+// Bを割り切る最大の2冪(<=LNMAX)
+inline int tree_fwd_ln(int T, int B) { int ln = tree_fwd_lnmax(T); while(ln > 1 && B % ln) ln /= 2; return ln; }
+
+inline int tree_euler_ln(int T, int B) { (void)T; int ln = 32; while(ln > 1 && B % ln) ln /= 2; return ln; }
+
 // tendon/fluid/muscle/site actuator/自由関節の空気抵抗は未対応(呼び側が従来カーネルに戻す)。
 inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb, int nv, int nq, int nu, int njnt, std::array<float, 3> gravity, const std::vector<int>& body_parentid, const std::vector<float>& body_mass, const std::vector<float>& body_inertia,
                                                     const std::vector<int>& dof_bodyid, const std::vector<int>& dof_parentid, const std::vector<float>& dof_damping, const std::vector<float>& dof_armature, const std::vector<float>& dof_stiffness, const std::vector<int>& dof_qposadr,
@@ -88,16 +96,20 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
   const int T = L.T, MB = L.maxB, MD = L.maxD;
   std::ostringstream ss;
 
-  ss << "uint bid = gl_WorkGroupID.x;\n"
-     << "uint tid = gl_LocalInvocationID.x;\n"
-     << "uint NBATCH = gl_NumWorkGroups.x;\n"
+  // 隣接スレッド=隣接envにしてSoAをコアレスさせる(スレッドid=tree*LN+lane)。LNは実行時にワークグループサイズから決まる。
+  ss << "const uint TY = " << tree_fwd_ty(T) << "u;\n"
+     << "uint ltid = gl_LocalInvocationID.x;\n"
+     << "uint LN = gl_WorkGroupSize.x / TY;\n"
+     << "uint lane = ltid % LN;\nuint ty = ltid / LN;\n"
+     << "uint bid = gl_WorkGroupID.x * LN + lane;\n"
+     << "uint NBATCH = gl_NumWorkGroups.x * LN;\n"
      << "const int NB = " << nb << ";\nconst int NV = " << nv << ";\nconst int NQ = " << nq << ";\nconst int NU = " << nu << ";\n"
      << "const int MB = " << MB << ";\nconst int MD = " << MD << ";\n"
      << "uint q_off = bid * uint(NQ);\nuint v_off = bid * uint(NV);\nuint u_off = bid * uint(NU);\n"
-     << "const uint FS = " << (sk ? 6 : 5) << "u;\n"
-     << "int B0 = int(ftab[tid*FS]), B1 = int(ftab[tid*FS+1u]), D0 = int(ftab[tid*FS+2u]), D1 = int(ftab[tid*FS+3u]);\n";
-  // 眠った木: 質量・重心(world側の合計に要る)だけ出して、あとは前stepの出力をそのまま残す
-  if(sk) ss << "int SLOT = int(ftab[tid*FS+5u]);\nbool SLP = SLOT >= 0 && " << sk->cond("SLOT", "NBATCH", "bid") << ";\n";
+     << "const uint FS = " << (sk ? 6 : 5) << "u;\n";
+  // 木ごとの先頭(各ループの頭で宣言する)。眠った木: 質量・重心(world側の合計に要る)だけ出して、あとは前stepの出力をそのまま残す
+  std::string tree_hdr = "uint tid = uint(tt);\nint B0 = int(ftab[tid*FS]), B1 = int(ftab[tid*FS+1u]), D0 = int(ftab[tid*FS+2u]), D1 = int(ftab[tid*FS+3u]);\n";
+  if(sk) tree_hdr += "int SLOT = int(ftab[tid*FS+5u]);\nbool SLP = SLOT >= 0 && " + sk->cond("SLOT", "NBATCH", "bid") + ";\n";
   ss << "\n";
 
   if(r_base) ss << "#define MSC(b) (mass_scale[uint(b)*NBATCH+bid])\n"
@@ -150,8 +162,8 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
   ss << "const int dof_jid[" << nv << "] = " << int_array_literal(dof_jid) << ";\n\n";
 
   // 木ごとの作業領域(スレッドのローカル配列。添字は木の先頭からの相対)
-  ss << "float sbm[MB]; float sbp[MB*3]; float crb[MB*10]; float cvl[MB*6]; float cacc[MB*6]; float cfrc[MB*6];\n"
-     << "float cdl[MD*6]; float cdd[MD*6]; float bia[MD]; float pas[MD]; float fal[MD]; float fgc[MD];\n\n";
+  const std::string loop_open = "for (int tt = int(ty); tt < " + std::to_string(T) + "; tt += int(TY)) {\n";
+  ss << loop_open << tree_hdr << "float sbm[MB]; float sbp[MB*3];\n";
 
   // ═══ Phase A: subtree COM, cinert, cdof ═══
   ss << "for (int b = B0; b < B1; b++) {\n"
@@ -164,22 +176,25 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
      << "  sbm[p] += sbm[l];\n"
      << "  for (int k = 0; k < 3; k++) sbp[p*3+k] += sbp[l*3+k];\n"
      << "}\n"
-     << "fw_m[tid] = sbm[0]; for (int k = 0; k < 3; k++) fw_p[tid*3u+uint(k)] = sbp[k];\n"
+     << "fw_m[tid*LN+lane] = sbm[0]; for (int k = 0; k < 3; k++) fw_p[(tid*LN+lane)*3u+uint(k)] = sbp[k];\n"
      << "for (int b = B0; b < B1; b++) {\n"
      << "  int l = b - B0; float sm = max(sbm[l], 1e-8f);\n"
      << (sk ? "  if (!SLP) " : "  ") << "for (int k = 0; k < 3; k++) subtree_com_out[uint(b*3+k)*NBATCH+bid] = sbp[l*3+k] / sm;\n"
      << "}\n"
+     << "}\n"
      << "memoryBarrierShared(); barrier();\n"
      // worldのsubtree_com(全木の合計)・cinert・cvelは先頭スレッドが書く(rootの降順に足すので従来と同じ順)
-     << "if (tid == 0u) {\n"
+     << "if (ty == 0u) {\n"
      << "  float wm = body_mass[0]*MSC(0); float wp[3];\n"
      << "  for (int k = 0; k < 3; k++) wp[k] = XIP(0,k) * wm;\n"
-     << "  for (int t = " << T - 1 << "; t >= 0; t--) { wm += fw_m[t]; for (int k = 0; k < 3; k++) wp[k] += fw_p[uint(t)*3u+uint(k)]; }\n"
+     << "  for (int t = " << T - 1 << "; t >= 0; t--) { wm += fw_m[uint(t)*LN+lane]; for (int k = 0; k < 3; k++) wp[k] += fw_p[(uint(t)*LN+lane)*3u+uint(k)]; }\n"
      << "  for (int k = 0; k < 3; k++) subtree_com_out[uint(k)*NBATCH+bid] = wp[k] / max(wm, 1e-8f);\n"
      << "  for (int k = 0; k < 10; k++) cinert_out[uint(k)*NBATCH+bid] = 0.0f;\n"
      << "  for (int k = 0; k < 6; k++) cvel_out[uint(k)*NBATCH+bid] = 0.0f;\n"
-     << "}\n"
-     << (sk ? "if (SLP) return;\n\n" : "\n");
+     << "}\n\n";
+  ss << loop_open << tree_hdr << (sk ? "if (SLP) continue;\n" : "")
+     << "float crb[MB*10]; float cvl[MB*6]; float cacc[MB*6]; float cfrc[MB*6];\n"
+     << "float cdl[MD*6]; float cdd[MD*6]; float bia[MD]; float pas[MD]; float fal[MD]; float fgc[MD];\n\n";
 
   ss << "for (int b = B0; b < B1; b++) {\n"
      << "  float m = body_mass[b]*MSC(b);\n"
@@ -420,6 +435,8 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
      << "  for (int k=0;k<6;k++) cdof_out[uint(di*6+k)*NBATCH+bid] = cdl[(di-D0)*6+k];\n"
      << "}\n";
 
+  ss << "}\n";
+
   std::vector<std::string> in_names = {"xipos", "ximat", "xanchor", "xaxis", "xmat", "qpos", "qvel", "ctrl", "act_moment"};
   std::vector<std::string> out_names = {"qM_out", "qfrc_smooth_out", "subtree_com_out", "cinert_out", "cvel_out", "qfrc_actuator_out", "scratch", "cdof_out"};
   if(r_base) for(const char* n : {"mass_scale", "com_delta", "gain_scale"}) in_names.push_back(n);
@@ -431,7 +448,8 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
   in_names.push_back("ftab");
   if(sk) in_names.push_back("sleep_in");
   // worldのsubtree_comを求めるため、各木のrootの部分木質量/質量加重位置をワークグループ内で共有する
-  std::string header = "shared float fw_m[" + std::to_string(T) + "];\nshared float fw_p[" + std::to_string(T * 3) + "];\n";
+  const int lnmax = tree_fwd_lnmax(T);
+  std::string header = "shared float fw_m[" + std::to_string(T * lnmax) + "];\nshared float fw_p[" + std::to_string(T * 3 * lnmax) + "];\n";
   return mkx::fast::compute_kernel("mjmlx_forward_tree", in_names, out_names, ss.str(), header);
 }
 
@@ -485,9 +503,12 @@ inline mkx::fast::Kernel<> make_euler_tree_kernel(const EulerTree& E, int nv, in
   size_t nj = simple_qa.size() + free_joints.size() + ball_joints.size();
   const std::string dt_str = euler_fmt_float(dt) + "f";
   std::ostringstream ss;
-  ss << "uint env = gl_WorkGroupID.x;\nuint tid = gl_LocalInvocationID.x;\nuint NBATCH = gl_NumWorkGroups.x;\n"
+  ss << "const uint TY = " << tree_fwd_ty(T) << "u;\nuint ltid = gl_LocalInvocationID.x;\nuint LN = gl_WorkGroupSize.x / TY;\nuint lane = ltid % LN; uint ty = ltid / LN;\n"
+     << "uint env = gl_WorkGroupID.x * LN + lane;\nuint NBATCH = gl_NumWorkGroups.x * LN;\n"
      << "const int n = " << nv << ";\nconst int MD = " << MD << ";\n"
      << "uint voff = env * uint(n);\nuint qoff = env * " << nq << "u;\n"
+     << "for (int tt = int(ty); tt < " << T << "; tt += int(TY)) {\n"
+     << "uint tid = uint(tt);\n"
      << "int D0 = int(etab[tid*5u]), D1 = int(etab[tid*5u+1u]), J0 = int(etab[tid*5u+2u]), J1 = int(etab[tid*5u+3u]);\n"
      << "const uint JB = " << 5 * T << "u; const uint DB = " << 5 * T + 3 * nj << "u;\n"
      << "uint BO = uint(etab[tid*5u+4u]);\n"
@@ -503,7 +524,7 @@ inline mkx::fast::Kernel<> make_euler_tree_kernel(const EulerTree& E, int nv, in
   if(sk) {
     // 眠っていて起こされなかった木は積分しない(出力は書かない。sleepカーネルが元のqposに戻してqvel=0にする)。起こされた木は、飛ばしたkin/forwardの前stepの出力が今のqposで正しいので、そのまま積分する。木0が眠っていても写しは先頭スレッドが済ませてから抜ける。
     if(any_untouched) ss << "if (tid == 0u) {\n" << cp.str() << "}\n";
-    ss << "{ int slot_ = int(etab[" << 5 * T + 3 * nj + 2 * nv << "u+tid]); if (slot_ >= 0 && " << sk->cond("slot_", "NBATCH", "env") << " && sleep_wake[uint(slot_)*NBATCH+env] < 0.5) return; }\n";
+    ss << "{ int slot_ = int(etab[" << 5 * T + 3 * nj + 2 * nv << "u+tid]); if (slot_ >= 0 && " << sk->cond("slot_", "NBATCH", "env") << " && sleep_wake[uint(slot_)*NBATCH+env] < 0.5) continue; }\n";
   }
   ss
      << "float A[MD*MD];\n"
@@ -591,6 +612,7 @@ inline mkx::fast::Kernel<> make_euler_tree_kernel(const EulerTree& E, int nv, in
      << "  }\n"
      << "}\n";
   if(any_untouched && !sk) ss << "if (tid == 0u) {\n" << cp.str() << "}\n";
+  ss << "}\n";
 
   std::vector<std::string> in_names = {"qM", "qfrc_smooth", "qfrc_constraint", "qvel_in", "qpos_in"};
   if(damp_joint) in_names.push_back("damp_scale");
