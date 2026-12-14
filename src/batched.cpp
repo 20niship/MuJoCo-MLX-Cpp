@@ -1482,7 +1482,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // iterationsが多いモデルはCPUが収束するので始点に依らず、GPUは上限(3回)で打ち切るため衝突直後などでwarmstart(qacc_smooth始点)の方が収束が遅く、有効にすると悪化する(flag_gravity_on等)。
         ctx->solver_warmstart = !(m.opt.disableflags & DisableBit::WARMSTART) && mkx_kernels::solver_use_shared(m.nv) && !is_rk4 && si >= std::max(m.opt.iterations, 1) && !(getenv("MJMLX_SOLVER_WARMSTART") && atoi(getenv("MJMLX_SOLVER_WARMSTART")) == 0);
         if (ctx->solver_island) {
-            ctx->isl_warm = fast_flag("MJMLX_ISL_WARM");
+            ctx->isl_warm = getenv("MJMLX_ISL_WARM") && atoi(getenv("MJMLX_ISL_WARM")) == 1;  // fast_flag は大きなシーンで未指定でもonになるので使わない(成功率が下がるため明示時のみ)
             ctx->solver_warmstart = ctx->isl_warm;
             const char* wv = getenv("MJMLX_ISL_W"); const char* iv = getenv("MJMLX_ISL_ITERS");
             ctx->island_W = wv ? atoi(wv) : std::clamp(1 << (32 - __builtin_clz((unsigned)std::max(isl_shape.nt - 1, 1))), 64, 256);  // 1スレッド=1本の木。木の数以上の2冪(64〜256)にすると木が多いシーンでsolverが速い(木201本: 64スレッドの19.6msが256で11.5ms)
