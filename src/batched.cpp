@@ -803,6 +803,8 @@ static mx::array build_body_dof_masks(const Model& m) {
 // MJMLX_COLL_AWAKE=1: 衝突判定のペアを、常に処理するペアと起きている物体に関わるペアだけにする(眠った物体どうしのペアは引かない)。sleep有効時のみ。
 static bool coll_awake_requested() { return getenv("MJMLX_COLL_AWAKE") && atoi(getenv("MJMLX_COLL_AWAKE")) == 1; }
 
+// MJMLX_BROADPHASE=1: 衝突判定を1env=Wスレッドで並列に回す(ペア表をレーンへ飛び飛びに割当て、接触はレーン順に詰める)。hfield/sleepなしのみ。
+static bool broadphase_requested() { return getenv("MJMLX_BROADPHASE") && atoi(getenv("MJMLX_BROADPHASE")) == 1; }
 // MJMLX_SOLVER_ISLAND=1: 木の表 [木ごと(d0,d1,ブロックのoffset)] + [bodyごとの木番号(-1=静止)] + [dofごとの木番号]。木のdof数が多すぎるときはok=false。
 static bool solver_island_requested() { return getenv("MJMLX_SOLVER_ISLAND") && atoi(getenv("MJMLX_SOLVER_ISLAND")) == 1; }
 static std::vector<float> build_island_tab(const Model& m, const std::vector<float>& dof_tab, mkx_kernels::IslandShape& sh, bool* ok) {
@@ -968,6 +970,7 @@ struct BatchedStepContext {
     // 出力を握って永続バッファを使い回し、VRAMを「同期間隔のstep数 x scratch」から「scratch 1つ」にする。
     bool keep_scratch = false;
     std::vector<mx::array> keep_alive;
+    int coll_par_W = 0, coll_par_cap = 24;  // MJMLX_BROADPHASE=1: 衝突のレーン数と1レーンの接触上限
     bool coll_awake = false;  // MJMLX_COLL_AWAKE=1: 衝突は起きている物体に関わるペアだけ回す
     mx::array coll_awake_tab = mx::zeros({1});
     bool solver_island = false;  // MJMLX_SOLVER_ISLAND=1: 木ごとのブロックGauss-Seidelソルバ
@@ -1343,12 +1346,16 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         }
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] collision: ngeom=%d pairs=%d\n", m.ngeom, (int)m.cache.collision_pairs.size());
         std::vector<float> awake_tab;
+        if (broadphase_requested()) {
+            if (ctx->coll_has_hfield || ctx->sleep_slots > 0 || m.cache.collision_pairs.empty()) fprintf(stderr, "[mjmlx WARNING] MJMLX_BROADPHASE=1を無視します(従来経路): hfield/sleepなしのモデルだけ対応\n");
+            else { ctx->coll_par_W = getenv("MJMLX_BP_W") ? atoi(getenv("MJMLX_BP_W")) : 32; ctx->coll_par_cap = getenv("MJMLX_BP_CAP") ? atoi(getenv("MJMLX_BP_CAP")) : 24; }
+        }
         ctx->collision_kernel = mkx_kernels::make_collision_kernel(
             m.ngeom, (int)m.cache.collision_pairs.size(), ctx->limits.max_con,
             m.has_sdf ? m.opt.sdf_initpoints : 0, m.opt.sdf_iterations, ctx->coll_pair_data.data<float>(),
             ctx->coll_has_hfield ? &hf_host : nullptr, er ? er->flags : 0,
             ctx->sleep_slots > 0 ? &ctx->sleep_geom_slot : nullptr, ctx->sleep_slots, ctx->skip.on,
-            coll_awake_requested() && ctx->sleep_slots > 0 && !ctx->coll_has_hfield ? &awake_tab : nullptr);
+            coll_awake_requested() && ctx->sleep_slots > 0 && !ctx->coll_has_hfield ? &awake_tab : nullptr, ctx->coll_par_W, ctx->coll_par_cap);
         if (!awake_tab.empty()) { ctx->coll_awake_tab = mx::array(awake_tab.data(), {(int)awake_tab.size()}, mx::float32); mx::eval(ctx->coll_awake_tab); ctx->coll_awake = true; }
         else if (coll_awake_requested()) fprintf(stderr, "[mjmlx WARNING] MJMLX_COLL_AWAKE=1を無視します(従来経路): sleepが有効で、hfieldの無いモデルだけ対応\n");
         ctx->uses_gpu_collision = true;
@@ -1808,9 +1815,11 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         if (SL > 0 && ctx->coll_awake) coll_in.push_back(ctx->coll_awake_tab);
                         auto coll_raw = (*ctx->collision_kernel)(
                             mx::fast::kernel_inputs(coll_in),
-                            mx::fast::kernel_shapes(SL > 0 ? std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}, {SL * B}} : std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}}),
-                            std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
+                            mx::fast::kernel_shapes(SL > 0 ? std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}, {SL * B}} : ctx->coll_par_W > 0 ? std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}, {B * ctx->coll_par_W * ctx->coll_par_cap * 8}} : std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}}),
+                            ctx->coll_par_W > 0 ? std::array<uint32_t, 3>{static_cast<uint32_t>(B * ctx->coll_par_W), 1, 1} : std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1},
+                            ctx->coll_par_W > 0 ? std::array<uint32_t, 3>{static_cast<uint32_t>(ctx->coll_par_W), 1, 1} : std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
                         );
+                        if (ctx->coll_par_W > 0) MX_MARK_PERSISTENT(coll_raw[3], owner);
                         // shapeはcon_buf_sz(=B*max_con*CONTACT_STRIDE)固定のため永続化(issue #14)。
                         MX_MARK_PERSISTENT(coll_raw[0], owner);
                         MX_MARK_PERSISTENT(coll_raw[1], owner);
