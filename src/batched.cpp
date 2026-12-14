@@ -1363,7 +1363,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] collision: ngeom=%d pairs=%d\n", m.ngeom, (int)m.cache.collision_pairs.size());
         std::vector<float> awake_tab;
         if (broadphase_requested()) {
-            if (ctx->coll_has_hfield || ctx->sleep_slots > 0 || m.cache.collision_pairs.empty()) { if (fast_flag_explicit("MJMLX_BROADPHASE")) fprintf(stderr, "[mjmlx WARNING] MJMLX_BROADPHASE=1を無視します(従来経路): hfield/sleepなしのモデルだけ対応\n"); }
+            if (ctx->coll_has_hfield || (ctx->sleep_slots > 0 && coll_awake_requested()) || m.cache.collision_pairs.empty()) { if (fast_flag_explicit("MJMLX_BROADPHASE")) fprintf(stderr, "[mjmlx WARNING] MJMLX_BROADPHASE=1を無視します(従来経路): hfield/sleepなしのモデルだけ対応\n"); }
             else { const int npr = (int)m.cache.collision_pairs.size();  // ペアが多いほどレーンを増やす(50物体1900ペアで32、200物体2.2万ペアで128が最速)
             ctx->coll_par_W = getenv("MJMLX_BP_W") ? atoi(getenv("MJMLX_BP_W")) : (npr < 3000 ? 32 : npr < 10000 ? 64 : 128); // 1レーンの接触上限: 全体の上限をレーン数で割った値の2倍(接触はレーンごとに偏る)。足りないと接触を落として成功率が下がる(200物体で24だと11/24)。
             ctx->coll_par_cap = getenv("MJMLX_BP_CAP") ? atoi(getenv("MJMLX_BP_CAP")) : std::min(128, std::max(24, 2 * ((ctx->limits.max_con + ctx->coll_par_W - 1) / ctx->coll_par_W))); }
@@ -1835,7 +1835,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         if (SL > 0 && ctx->coll_awake) coll_in.push_back(ctx->coll_awake_tab);
                         auto coll_raw = (*ctx->collision_kernel)(
                             mx::fast::kernel_inputs(coll_in),
-                            mx::fast::kernel_shapes(SL > 0 ? std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}, {SL * B}} : ctx->coll_par_W > 0 ? std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}, {B * ctx->coll_par_W * ctx->coll_par_cap * 8}} : std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}}),
+                            mx::fast::kernel_shapes(SL > 0 && ctx->coll_par_W > 0 ? std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}, {B * ctx->coll_par_W * ctx->coll_par_cap * 8}, {SL * B}} : SL > 0 ? std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}, {SL * B}} : ctx->coll_par_W > 0 ? std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}, {B * ctx->coll_par_W * ctx->coll_par_cap * 8}} : std::vector<mx::Shape>{{con_buf_sz}, {B}, {B}}),
                             ctx->coll_par_W > 0 ? std::array<uint32_t, 3>{static_cast<uint32_t>(B * ctx->coll_par_W), 1, 1} : std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1},
                             ctx->coll_par_W > 0 ? std::array<uint32_t, 3>{static_cast<uint32_t>(ctx->coll_par_W), 1, 1} : std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
                         );
@@ -1844,11 +1844,11 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         MX_MARK_PERSISTENT(coll_raw[0], owner);
                         MX_MARK_PERSISTENT(coll_raw[1], owner);
                         MX_MARK_PERSISTENT(coll_raw[2], owner);
-                        if (SL > 0) MX_MARK_PERSISTENT(coll_raw[3], owner);
+                        if (SL > 0) MX_MARK_PERSISTENT(coll_raw[ctx->coll_par_W > 0 ? 4 : 3], owner);
                         coll = mx::fast::kernel_outputs(coll_raw);
                         prof_stage("collision", coll);
                         ovf_coll = coll[2];
-                        if (SL > 0) sleep_wake = coll[3];
+                        if (SL > 0) sleep_wake = coll[ctx->coll_par_W > 0 ? 4 : 3];
                         have_ovf = true;
                     }
 

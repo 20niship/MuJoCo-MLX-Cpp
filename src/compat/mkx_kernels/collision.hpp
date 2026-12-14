@@ -103,7 +103,8 @@ inline mkx::fast::Kernel<> make_collision_kernel(int ng, int npairs, int max_con
                                                 const std::vector<int>* geom_slot = nullptr, int nslot = 0, bool skip_fast = false,
                                                 std::vector<float>* awake_tab = nullptr, int par_lanes = 0, int par_cap = 32) {
   // par_lanes>0(MJMLX_BROADPHASE=1): 1env=par_lanes個のスレッドで、ペア表をレーンごとに飛び飛び(p%レーン数)で処理する。各レーンは自分の領域(contact_stage)に接触を書き、barrier後にレーン順に詰めてcontact_dataへ出す(接触の並びはレーン順になる)。hfield/sleepなしのみ。
-  const bool par = par_lanes > 0 && !hf && !geom_slot && pair_data_host && npairs > 0;
+  const bool use_awake_ = awake_tab && geom_slot && pair_data_host && !hf && nslot > 0 && nslot < 255 && npairs > 0;
+  const bool par = par_lanes > 0 && !hf && !use_awake_ && pair_data_host && npairs > 0;  // sleepありでも可(眠り判定ZGと起こす印WKは共有メモリ)
   // awake_tab(MJMLX_COLL_AWAKE=1): 眠れる物体ごとのペア表を作って渡す(出力)。カーネルは「常に処理するペア」と「起きている物体に関わるペア」だけ回し、眠った物体どうしのペアは引かない。
   //   表(float): [0]=常に処理するペア数NFIXED(先頭のNFIXED個)、[1+2s+0..1]=物体sの「起きているときだけ見るペア列」の(開始,終わり)、[ENT0+i]=ペア番号*256+(相手の物体番号+1)(相手は重複排除用、無ければ0)。ENT0=1+2*nslot。
   //   A=相手が常に起きている(arm等)ペア(物体が眠っていても起こす判定のため必ず見るので、常に処理するペアに入れる)、B=それ以外(物体が起きているときだけ見る)。物体どうしのペアは両方の列に載せ、起きている小さい方の番号で1回だけ処理する。
@@ -414,7 +415,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
   }
 
   std::ostringstream ss;
-  if(par) { header = "shared int PL_CNT[" + std::to_string(par_lanes) + "];\nshared int PL_DET[" + std::to_string(par_lanes) + "];\nshared vec3 GP[" + std::to_string(ng) + "];\nshared int QN;\nshared int QP[512];\n" + header; ss << "int lane = int(gl_LocalInvocationID.x);\n"; }
+  if(par) { header = "shared int PL_CNT[" + std::to_string(par_lanes) + "];\nshared int PL_DET[" + std::to_string(par_lanes) + "];\nshared vec3 GP[" + std::to_string(ng) + "];\nshared int QN;\nshared int QP[512];\n" + (geom_slot ? "shared float WK[" + std::to_string(std::max(nslot, 1)) + "];\nshared int ZG[" + std::to_string(ng) + "];\n" : std::string()) + header; ss << "int lane = int(gl_LocalInvocationID.x);\n"; }
   ss << (par ? "uint bid = gl_WorkGroupID.x;\nuint NBATCH = gl_NumWorkGroups.x;\n" : "uint bid = gl_GlobalInvocationID.x;\nuint NBATCH = gl_NumWorkGroups.x * gl_WorkGroupSize.x;\n")
      << "const int NG = " << ng << ";\n"
      << "const int NUM_PAIRS = " << nloop << ";\n"
@@ -428,12 +429,12 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
      << (par ? "uint con_off = (bid * uint(" + std::to_string(par_lanes) + ") + uint(lane)) * uint(MAX_CON) * uint(STRIDE);\n\n" : std::string("uint con_off = bid * MAX_CON * STRIDE;\n\n"))
      // contact_dataの全消去はしない(1env 1024float × スレッド単位の散らばった書き込みが支配的だった)。solver/cfrcは contact_count 個しか読まない。
      << "int ncon = 0, ndet = 0;\n\n"
-     << (geom_slot ? "float WK[" + std::to_string(std::max(nslot, 1)) + "];\nfor (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) WK[s] = 0.0;\n\n" : std::string())
+     << (geom_slot && !par ? "float WK[" + std::to_string(std::max(nslot, 1)) + "];\nfor (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) WK[s] = 0.0;\n\n" : std::string())
      // MJMLX_SLEEP_SKIP: geomごとの「眠っているか」を最初に1回だけ読む(ペアごとにグローバルから読むと全ペアで遅い)
-     << (geom_slot && skip_fast ? "bool ZG[NG];\nfor (int g = 0; g < NG; g++) { int s_ = SLP_G[g]; ZG[g] = s_ == -2 || (s_ >= 0 && sleep_in[uint(s_)*NBATCH+bid] > 0.5); }\n\n" : std::string())
+     << (geom_slot && skip_fast && !par ? "bool ZG[NG];\nfor (int g = 0; g < NG; g++) { int s_ = SLP_G[g]; ZG[g] = s_ == -2 || (s_ >= 0 && sleep_in[uint(s_)*NBATCH+bid] > 0.5); }\n\n" : std::string())
      << "const int PAIR_STRIDE = 6;\n\n"
      // geomの位置は全ペアで繰り返し使うので、最初に1回だけ(独立なloadをまとめて発行して)ローカルへ読む
-     << (par ? "if (lane == 0) QN = 0;\nfor (int g = lane; g < NG; g += " + std::to_string(par_lanes) + ") GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);\nbarrier();\n\n"  // レーンで分担して共有メモリへ(全レーンが全geomを読むと同じ読み込みがレーン数倍になる)
+     << (par ? "if (lane == 0) QN = 0;\n" + (geom_slot ? "for (int s = lane; s < " + std::to_string(std::max(nslot, 1)) + "; s += " + std::to_string(par_lanes) + ") WK[s] = 0.0;\n" : std::string()) + "for (int g = lane; g < NG; g += " + std::to_string(par_lanes) + ") { GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);" + (geom_slot && skip_fast ? " int s_ = SLP_G[g]; ZG[g] = (s_ == -2 || (s_ >= 0 && sleep_in[uint(s_)*NBATCH+bid] > 0.5)) ? 1 : 0;" : "") + " }\nmemoryBarrierShared();\nbarrier();\n\n"  // レーンで分担して共有メモリへ(全レーンが全geomを読むと同じ読み込みがレーン数倍になる)
             : std::string("vec3 GP[NG];\nfor (int g = 0; g < NG; g++) GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);\n\n"));
 
   // 球-球/球-カプセル/カプセル-カプセルの解析接触は、該当ペアがあるモデルだけシェーダに含める(無ければ従来と同じGLSL)。
@@ -981,7 +982,7 @@ PAR_TAIL
         body.replace(q, 47, "for (int ph_ = 0; ph_ < 2; ph_++) {\n if (ph_ == 1) { memoryBarrierShared(); barrier(); }\n int nit_ = ph_ == 0 ? NUM_PAIRS : min(QN, 512);\n for (int it_ = lane; it_ < nit_; it_ += " + std::to_string(par_lanes) + ") {\n int p = ph_ == 0 ? it_ : QP[it_];");
         size_t h = body.find("MJMLX_DEFER_HOOK"); body.replace(h, 16, "if (gjk_overlap && ph_ == 0) { int q_ = atomicAdd(QN, 1); if (q_ < 512) { QP[q_] = p; defer_ = true; } }"); }
       rep1("PAR_TAIL", "}\nPAR_TAIL");
-      rep1("PAR_TAIL", "PL_CNT[lane] = ncon; PL_DET[lane] = ndet;\nmemoryBarrierBuffer(); barrier();\n"
+      rep1("PAR_TAIL", "PL_CNT[lane] = ncon; PL_DET[lane] = ndet;\nmemoryBarrierBuffer(); memoryBarrierShared(); barrier();\n"
         "int off_ = 0, tot_ = 0, det_ = 0;\n"
         "for (int i_ = 0; i_ < " + std::to_string(par_lanes) + "; i_++) { if (i_ < lane) off_ += PL_CNT[i_]; tot_ += PL_CNT[i_]; det_ += PL_DET[i_]; }\n"
         "uint fo_ = bid * uint(FMAX) * 8u;\n"
@@ -1026,7 +1027,7 @@ PAR_TAIL
     if(skip_fast) {
       // MJMLX_SLEEP_SKIP: ペア表の他の列を読む前に(g1,g2だけで)眠っている同士を落とし、起こす判定は半径和を読んだあとに回す。
       const size_t nl = pair_load.find('\n');
-      pair_load = pair_load.substr(0, nl) + "\n    int s1_ = SLP_G[g1], s2_ = SLP_G[g2];\n    bool z1_ = ZG[g1], z2_ = ZG[g2];\n    if (z1_ && z2_) continue;" + pair_load.substr(nl) +
+      pair_load = pair_load.substr(0, nl) + "\n    int s1_ = SLP_G[g1], s2_ = SLP_G[g2];\n    bool z1_ = ZG[g1]" + std::string(par ? " != 0" : "") + ", z2_ = ZG[g2]" + std::string(par ? " != 0" : "") + ";\n    if (z1_ && z2_) continue;" + pair_load.substr(nl) +
                   "\n    if (z1_ != z2_) { int sl_ = z1_ ? s1_ : s2_; if (sl_ >= 0 && length(GP[g1] - GP[g2]) < rbound_sum + 0.01) WK[sl_] = 1.0; }";
     } else pair_load += R"GLSL(
     {
@@ -1140,9 +1141,10 @@ vec3 mjmlx_hf_prism_support(vec3 PV[6], vec3 d) {
     inputs.push_back("sleep_in");
     if(use_awake) inputs.push_back("pair_lists");
     outputs.push_back("sleep_wake");
-    const std::string key = "contact_count[bid] = float(ncon);";
+    const std::string key = par ? "contact_overflow[bid] = float(det_ - fin_); }" : "contact_count[bid] = float(ncon);";
     size_t q = body.find(key);
-    body.insert(q + key.size(), "\nfor (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) sleep_wake[uint(s)*NBATCH+bid] = WK[s];");
+    body.insert(q + key.size(), par ? "\nif (lane == 0) for (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) sleep_wake[uint(s)*NBATCH+bid] = WK[s];"
+                                    : "\nfor (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) sleep_wake[uint(s)*NBATCH+bid] = WK[s];");
   }
   return mkx::fast::compute_kernel("mjmlx_collision", inputs, outputs, body, header);
 }
