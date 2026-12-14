@@ -15,10 +15,11 @@ int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "Usage: test_elliptic_cone <model.xml> [--steps N] [--tol-q x] [--tol-v x] [--min-effect x] [--perturb s] [--iters n] [--force-elliptic] [--static-max x] [--envs B] [--rel x]\n"); return 1; }
     int steps = 300, iters = 0, B = 4;
     double tol_q = 2e-2, tol_v = 1e-1, min_effect = 0, perturb = 0.1, static_max = -1, rel = 1.5;
-    bool force_ell = false;
+    bool force_ell = false, legacy = false;  // legacy: 高速経路(island等、自由関節14個以上で自動on)を使わず従来のNewtonソルバにする
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--force-elliptic") { force_ell = true; continue; }
+        if (a == "--legacy") { legacy = true; continue; }
         if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); return 1; }
         if (a == "--steps") steps = atoi(argv[++i]);
         else if (a == "--tol-q") tol_q = atof(argv[++i]);
@@ -82,6 +83,7 @@ int main(int argc, char** argv) {
 
     auto run_gpu = [&](MjmlxModel* mdl, std::vector<float>& gq, std::vector<float>& gv) {
         MjmlxBatchedConfig cg = {};
+        cg.legacy = legacy ? 1 : 0;
         cg.num_envs = B; cg.use_gpu = 1; cg.integrator = MJMLX_INTEGRATOR_EULER; cg.solver_iterations = iters;
         auto* gpu = mjmlx_batched_create(mdl, &cg);
         std::vector<int> mask(B, 1);

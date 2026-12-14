@@ -99,7 +99,12 @@ inline std::string make_hfield_function(int t2, int max_con, const std::string& 
 
 inline mkx::fast::Kernel<> make_collision_kernel(int ng, int npairs, int max_contacts_per_env = 128,
                                                 int sdf_initpoints = 0, int sdf_iterations = 0, const float* pair_data_host = nullptr,
-                                                const HfieldHost* hf = nullptr, int rand = 0) {
+                                                const HfieldHost* hf = nullptr, int rand = 0,
+                                                const std::vector<int>* geom_slot = nullptr, int nslot = 0, bool skip_fast = false,
+                                                int par_lanes = 0, int par_cap = 32) {
+  // par_lanes>0(衝突レーン並列): 1env=par_lanes個のスレッドで、ペア表をレーンごとに飛び飛び(p%レーン数)で処理する。各レーンは自分の領域(contact_stage)に接触を書き、barrier後にレーン順に詰めてcontact_dataへ出す(接触の並びはレーン順になる)。hfield/sleepなしのみ。
+  const bool par = par_lanes > 0 && !hf && pair_data_host && npairs > 0;  // sleepありでも可(眠り判定ZGと起こす印WKは共有メモリ)
+  // geom_slot: sleep用。geomごとに 眠れる物体の番号(>=0) / -1 = 常に起きている(ロボットなど) / -2 = 静止物(床・壁)。nullptrならsleepなしで従来と同じGLSL。
   const int contact_stride = 8;
 
   // 接触バッファ(MAX_CON個)が満杯のとき、貫入が最も浅い(dist最大)既存接触より新規が深ければ入れ替える(既定on)。MJMLX_OVERFLOW_PRIORITY=0で従来(後から来た接触を捨てる)。
@@ -376,23 +381,27 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
   const int nloop = (int)keep.size();
 
   std::ostringstream ss;
-  ss << "uint bid = gl_GlobalInvocationID.x;\n"
-     << "uint NBATCH = gl_NumWorkGroups.x * gl_WorkGroupSize.x;\n"
+  if(par) { header = "shared int PL_CNT[" + std::to_string(par_lanes) + "];\nshared int PL_DET[" + std::to_string(par_lanes) + "];\nshared vec3 GP[" + std::to_string(ng) + "];\nshared int QN;\nshared int QP[512];\n" + (geom_slot ? "shared float WK[" + std::to_string(std::max(nslot, 1)) + "];\nshared int ZG[" + std::to_string(ng) + "];\n" : std::string()) + header; ss << "int lane = int(gl_LocalInvocationID.x);\n"; }
+  ss << (par ? "uint bid = gl_WorkGroupID.x;\nuint NBATCH = gl_NumWorkGroups.x;\n" : "uint bid = gl_GlobalInvocationID.x;\nuint NBATCH = gl_NumWorkGroups.x * gl_WorkGroupSize.x;\n")
      << "const int NG = " << ng << ";\n"
      << "const int NUM_PAIRS = " << nloop << ";\n"
-     << "const int MAX_CON = " << max_contacts_per_env << ";\n"
+     << "const int MAX_CON = " << (par ? par_cap : max_contacts_per_env) << ";\n"
+     << "const int FMAX = " << max_contacts_per_env << ";\n"
      << "const int STRIDE = " << contact_stride << ";\n"
      << "const int SDF_INITPOINTS = " << sdf_initpoints << ";\n"
      << "const int SDF_ITERATIONS = " << sdf_iterations << ";\n\n"
      << "uint gx_off = bid * NG * 3;\n"
      << "uint gm_off = bid * NG * 9;\n"
-     << "uint con_off = bid * MAX_CON * STRIDE;\n\n"
+     << (par ? "uint con_off = (bid * uint(" + std::to_string(par_lanes) + ") + uint(lane)) * uint(MAX_CON) * uint(STRIDE);\n\n" : std::string("uint con_off = bid * MAX_CON * STRIDE;\n\n"))
      // contact_dataの全消去はしない(1env 1024float × スレッド単位の散らばった書き込みが支配的だった)。solver/cfrcは contact_count 個しか読まない。
      << "int ncon = 0, ndet = 0;\n\n"
+     << (geom_slot && !par ? "float WK[" + std::to_string(std::max(nslot, 1)) + "];\nfor (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) WK[s] = 0.0;\n\n" : std::string())
+     // MJMLX_SLEEP_SKIP: geomごとの「眠っているか」を最初に1回だけ読む(ペアごとにグローバルから読むと全ペアで遅い)
+     << (geom_slot && skip_fast && !par ? "bool ZG[NG];\nfor (int g = 0; g < NG; g++) { int s_ = SLP_G[g]; ZG[g] = s_ == -2 || (s_ >= 0 && sleep_in[uint(s_)*NBATCH+bid] > 0.5); }\n\n" : std::string())
      << "const int PAIR_STRIDE = 6;\n\n"
      // geomの位置は全ペアで繰り返し使うので、最初に1回だけ(独立なloadをまとめて発行して)ローカルへ読む
-     << "vec3 GP[NG];\n"
-     << "for (int g = 0; g < NG; g++) GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);\n\n";
+     << (par ? "if (lane == 0) QN = 0;\n" + (geom_slot ? "for (int s = lane; s < " + std::to_string(std::max(nslot, 1)) + "; s += " + std::to_string(par_lanes) + ") WK[s] = 0.0;\n" : std::string()) + "for (int g = lane; g < NG; g += " + std::to_string(par_lanes) + ") { GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);" + (geom_slot && skip_fast ? " int s_ = SLP_G[g]; ZG[g] = (s_ == -2 || (s_ >= 0 && sleep_in[uint(s_)*NBATCH+bid] > 0.5)) ? 1 : 0;" : "") + " }\nmemoryBarrierShared();\nbarrier();\n\n"  // レーンで分担して共有メモリへ(全レーンが全geomを読むと同じ読み込みがレーン数倍になる)
+            : std::string("vec3 GP[NG];\nfor (int g = 0; g < NG; g++) GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);\n\n"));
 
   // 球-球/球-カプセル/カプセル-カプセルの解析接触は、該当ペアがあるモデルだけシェーダに含める(無ければ従来と同じGLSL)。
   bool has_spherical = pair_data_host == nullptr;
@@ -401,6 +410,11 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
     if (((a == 2 || a == 3) && (b == 2 || b == 3)) || (a == 2 && b == 5)) has_spherical = true;
   }
   if (has_spherical) ss << "#define MJMLX_HAS_SPHERICAL\n";
+  { // 円柱を含む貫入ペアの解析解(0=off、1=円柱-箱/カプセルのみ、2=円柱-円柱も。既定は小シーン2・geom64以上は3、3=軸平行の円柱-円柱の上下接触もEPAなしにする)。円柱-円柱の軸がほぼ平行で中心間が軸方向(上下に重なる面と面の接触)はCPU(libccd)のEPAの接触点まで再現しないと
+    // gpu_vs_cpu_cylinder_rest_cylinder が通らないので、その場合だけ従来のEPAに回す。
+    const int cyl_mode = (ng >= 64 ? 3 : 2);  // 大きなシーン(geom64以上)は3(CPUとの1接触点の一致より速度優先)
+    ss << "#define MJMLX_CYLF (" << (cyl_mode > 0 ? "true" : "false") << " && (t1 == 5 || t2 == 5) && (t1 == 3 || t1 == 5 || t1 == 6) && (t2 == 3 || t2 == 5 || t2 == 6)"
+       << (cyl_mode >= 2 ? "" : " && !(t1 == 5 && t2 == 5)") << (cyl_mode >= 3 ? "" : " && !(t1 == 5 && t2 == 5 && abs(R1[2]*R2[2]+R1[5]*R2[5]+R1[8]*R2[8]) > 0.999 && abs(dot(vec3(R1[2],R1[5],R1[8]), pos2-pos1)) > 0.7*length(pos2-pos1))") << ")\n"; }
   // plane vs capsule/cylinder/box の解析多点接触(MuJoCo mjc_PlaneCapsule/PlaneCylinder/PlaneBox相当)も、該当ペアがあるモデルだけ含める。
   bool has_plane_multi = pair_data_host == nullptr;
   for (int p = 0; pair_data_host && p < npairs; p++) {
@@ -430,7 +444,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
 
   ss << R"GLSLBODY(
 #define MJMLX_EMIT(P, N, D) mjmlx_push_contact(ncon, ndet, int(con_off), MAX_CON, P, N, D, p);
-for (int p = 0; p < NUM_PAIRS; p++) {
+for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {
     int pd = p * PAIR_STRIDE;
     PAIR_LOAD
 
@@ -787,6 +801,8 @@ for (int p = 0; p < NUM_PAIRS; p++) {
             if (msl_len(dir) < 1e-12f) dir = vec3(1,0,0);
         }
 
+        bool defer_ = false;
+        MJMLX_DEFER_HOOK
         if (!gjk_overlap) {
             vec3 p0=sdiff[0], p1=(sn>=2)?sdiff[1]:sdiff[0];
             vec3 seg=p1-p0; float seg_sq=msl_dot(seg,seg);
@@ -802,7 +818,7 @@ for (int p = 0; p < NUM_PAIRS; p++) {
                 c_norm[0]=n.x;c_norm[1]=n.y;c_norm[2]=n.z;
                 c_dist=gap_d; has_contact=true;
             }
-        } else {
+        } else if (!defer_) {
             float bw=1e30f; vec3 bn=vec3(0,0,1),bpa,bpb;
             const float D=0.577350269f;
             vec3 sd[14]=vec3[](vec3(1,0,0),vec3(-1,0,0),vec3(0,1,0),vec3(0,-1,0),vec3(0,0,1),vec3(0,0,-1),
@@ -840,7 +856,7 @@ for (int p = 0; p < NUM_PAIRS; p++) {
         //GJK_END
         // 貫入側は本物のEPAで法線・深さ・接触点を求める(上の14方向探索は粗く、平らな面の接触点が面の端に飛んで横向きのトルクを生んでいた)。
         // GJKの最終四面体から多面体を広げ、原点に最も近い面が動かなくなったら、その面上の重心座標で両geom上の最近点を出す。退化したら上の結果のまま。
-        if (gjk_overlap) {
+        if (gjk_overlap && !defer_ && !(MJMLX_CYLF)) {
             vec3 ev[24], eA[24], eB[24];
             int ef[144];
             vec3 efn[48]; float efd[48];
@@ -913,6 +929,53 @@ for (int p = 0; p < NUM_PAIRS; p++) {
                 }
             }
         }
+        // 円柱を含む貫入ペア(円柱の解析接触、既定on)はEPAを使わず、貫入深さ=min_d h(d)(h=差集合の支持関数)を面法線・軸・外積などの候補方向と勾配降下で求める。
+        // 接触点は法線のまわりの3方向の支持点がなす三角形上でEPAと同じ重心座標を取る(平面同士の接触は面の中ほどに置く)。EPAの24反復+面リスト(privateメモリ)が衝突コストの主因だった。
+        if (gjk_overlap && !defer_ && MJMLX_CYLF) {
+            vec3 ax1[3], ax2[3];
+            for (int k = 0; k < 3; k++) { ax1[k] = vec3(R1[k], R1[3+k], R1[6+k]); ax2[k] = vec3(R2[k], R2[3+k], R2[6+k]); }
+            float hb = 1e30; vec3 nb = vec3(0.0, 0.0, 1.0);
+            for (int si = 0; si < 13; si++) {
+                vec3 c;
+                if (si < 3) c = ax1[si]; else if (si < 6) c = ax2[si-3];
+                else if (si < 9) c = (t1 == 5) ? msl_cross(ax1[2], ax2[si-6]) : msl_cross(ax2[2], ax1[si-6]);
+                else if (si < 12) c = (t1 == 5 && t2 == 5) ? msl_cross(ax2[2], ax1[si-9]) : vec3(0.0);
+                else c = pos2 - pos1;
+                float cl = msl_len(c);
+                if (cl < 1e-6) continue;
+                c /= cl;
+                for (int sg = 0; sg < 2; sg++) {
+                    vec3 d = sg == 0 ? c : -c;
+                    float h = msl_dot(SUPPORT1(d) - SUPPORT2(-d), d);
+                    if (h < hb) { hb = h; nb = d; }
+                }
+            }
+            float stp = 0.5;
+            for (int it = 0; it < 8; it++) {
+                vec3 p = SUPPORT1(nb) - SUPPORT2(-nb);
+                vec3 g = p - nb * msl_dot(p, nb);
+                float pl = max(msl_len(p), 1e-6);
+                if (msl_len(g) < 1e-5 * pl) break;
+                vec3 dn = msl_norm(nb - g * (stp / pl));
+                float h = msl_dot(SUPPORT1(dn) - SUPPORT2(-dn), dn);
+                if (h < hb) { hb = h; nb = dn; } else stp *= 0.5;
+            }
+            vec3 tt1 = msl_norm(msl_cross(nb, abs(nb.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+            vec3 tt2 = msl_cross(nb, tt1);
+            vec3 qa[4], qb[4], ca = vec3(0.0), cb = vec3(0.0);
+            for (int k = 0; k < 4; k++) {
+                vec3 tv = (k < 2) ? tt1 : tt2;
+                vec3 dk = msl_norm(nb + ((k & 1) == 0 ? 0.25 : -0.25) * tv);
+                qa[k] = SUPPORT1(dk); qb[k] = SUPPORT2(-dk);
+                ca += qa[k] * 0.25; cb += qb[k] * 0.25;
+            }
+            float ea = 0.0, eb = 0.0;
+            for (int k = 0; k < 4; k++) { ea = max(ea, msl_dot(qa[k] - ca, qa[k] - ca)); eb = max(eb, msl_dot(qb[k] - cb, qb[k] - cb)); }
+            vec3 cp = (ea <= eb) ? ca - nb * (hb * 0.5) : cb + nb * (hb * 0.5);  // 小さい方の接触面の中心(面同士が重なる領域の中心の近似)
+            c_pos[0] = cp.x; c_pos[1] = cp.y; c_pos[2] = cp.z;
+            c_norm[0] = nb.x; c_norm[1] = nb.y; c_norm[2] = nb.z;
+            c_dist = -max(hb, 0.0); has_contact = true;
+        }
         #undef SUPPORT1
         #undef SUPPORT2
         }
@@ -924,16 +987,37 @@ for (int p = 0; p < NUM_PAIRS; p++) {
     }
 }
 
-contact_count[bid] = float(ncon);
-contact_overflow[bid] = float(ndet - ncon);
+PAR_TAIL
 )GLSLBODY";
 
   // ペア表(geom id・型・margin・半径和)はモデル定数なのでシェーダのconst配列に焼き込み、ペアごとのグローバル読み込みをなくす。
   std::string body = ss.str();
+  {
+    auto rep1 = [&](const std::string& a, const std::string& b) { size_t q = body.find(a); if(q == std::string::npos) throw std::logic_error("mjmlx collision: " + a); body.replace(q, a.size(), b); };
+    if(par) {
+      // GJKで貫入と分かったペア(EPAが重い)は共有メモリの待ち行列に積み、全ペアの走査後に全レーンで均等に分けてEPAを回す(1レーンだけEPAで他が遊ぶワープ内の偏りをなくす)。
+      { size_t q = body.find("for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {"); if(q == std::string::npos) throw std::logic_error("mjmlx collision: loop");
+        body.replace(q, 47, "for (int ph_ = 0; ph_ < 2; ph_++) {\n if (ph_ == 1) { memoryBarrierShared(); barrier(); }\n int nit_ = ph_ == 0 ? NUM_PAIRS : min(QN, 512);\n for (int it_ = lane; it_ < nit_; it_ += " + std::to_string(par_lanes) + ") {\n int p = ph_ == 0 ? it_ : QP[it_];");
+        size_t h = body.find("MJMLX_DEFER_HOOK"); body.replace(h, 16, "if (gjk_overlap && ph_ == 0) { { int q_ = atomicAdd(QN, 1); if (q_ < 512) { QP[q_] = p; defer_ = true; } } }"); }
+      rep1("PAR_TAIL", "}\nPAR_TAIL");
+      rep1("PAR_TAIL", "PL_CNT[lane] = ncon; PL_DET[lane] = ndet;\nmemoryBarrierBuffer(); memoryBarrierShared(); barrier();\n"
+        "int off_ = 0, tot_ = 0, det_ = 0;\n"
+        "for (int i_ = 0; i_ < " + std::to_string(par_lanes) + "; i_++) { if (i_ < lane) off_ += PL_CNT[i_]; tot_ += PL_CNT[i_]; det_ += PL_DET[i_]; }\n"
+        "uint fo_ = bid * uint(FMAX) * 8u;\n"
+        "for (int k_ = 0; k_ < ncon && off_ + k_ < FMAX; k_++) for (int c_ = 0; c_ < 8; c_++) contact_data[fo_ + uint(off_ + k_) * 8u + uint(c_)] = contact_stage[con_off + uint(k_) * 8u + uint(c_)];\n"
+        "if (lane == 0) { int fin_ = min(tot_, FMAX); contact_count[bid] = float(fin_); contact_overflow[bid] = float(det_ - fin_); }");
+    } else {
+      rep1("int p = P0_; p < NUM_PAIRS; p += PSTEP_", "int p = 0; p < NUM_PAIRS; p++");
+      rep1("MJMLX_DEFER_HOOK", "");
+      rep1("PAR_TAIL", "contact_count[bid] = float(ncon);\ncontact_overflow[bid] = float(ndet - ncon);");
+    }
+  }
+  if(par) for(size_t q; (q = push_fn.find("contact_data")) != std::string::npos;) push_fn.replace(q, 12, "contact_stage");
   header += push_fn;
   std::string pair_load = "int g1 = int(pair_data[pd+0]), g2 = int(pair_data[pd+1]);\n    int t1 = int(pair_data[pd+2]), t2 = int(pair_data[pd+3]);\n    float pair_margin = pair_data[pd+4];\n    float rbound_sum = pair_data[pd+5];";
   const int gen_n = std::max(nloop, 1);  // GLSLに長さ0の配列は作れない
-  if(pair_data_host && (hf || !getenv("MJMLX_COLL_GENERIC"))) {
+  // ペアが多いと定数配列がスレッドごとのprivateメモリに展開されて急に遅くなり(RTX3060で1000ペア超から50物体では約80倍)、シェーダも肥大してvkCreateComputePipelinesが失敗する(6643ペア)ので、512ペアまでだけ焼き込み、それ以上はバッファ読みにする(小さいシーンでは速度差なし)。
+  if(pair_data_host && (hf || (nloop <= 512 && !getenv("MJMLX_COLL_GENERIC")))) {
     std::ostringstream pc;
     pc.precision(9);
     auto arr_i = [&](const char* name, int k) { pc << "const int " << name << "[" << gen_n << "] = int[]("; for(int i = 0; i < gen_n; i++) pc << (nloop ? int(pair_data_host[keep[i] * 6 + k]) : 0) << (i + 1 < gen_n ? "," : ""); pc << ");\n"; };
@@ -951,6 +1035,30 @@ contact_overflow[bid] = float(ndet - ncon);
     header += "float mjmlx_rb(int t, vec3 s) { return t == 2 ? s.x : (t == 3 || t == 5 ? length(s.xy) : (t == 6 ? length(s) : (t == 4 ? max(s.x, max(s.y, s.z)) : 0.0))); }\n";
     pair_load += "\n    rbound_sum += mjmlx_rb(t1, GSIZE(g1)) - mjmlx_rb(t1, GSIZE_NOM(g1)) + mjmlx_rb(t2, GSIZE(g2)) - mjmlx_rb(t2, GSIZE_NOM(g2));";
   }
+  if(geom_slot) {
+    // 眠っている物体どうし(静止物を含む)のペアは計算しない。眠っている物体に起きている物体が近づいたら起こす(次のstepで眠りが解ける)。
+    std::ostringstream sl;
+    sl << "const int SLP_G[" << std::max(ng, 1) << "] = int[](";
+    for(int g = 0; g < std::max(ng, 1); g++) sl << (g < ng ? (*geom_slot)[g] : -1) << (g + 1 < std::max(ng, 1) ? "," : "");
+    sl << ");\n";
+    header += sl.str();
+    if(skip_fast) {
+      // MJMLX_SLEEP_SKIP: ペア表の他の列を読む前に(g1,g2だけで)眠っている同士を落とし、起こす判定は半径和を読んだあとに回す。
+      const size_t nl = pair_load.find('\n');
+      pair_load = pair_load.substr(0, nl) + "\n    int s1_ = SLP_G[g1], s2_ = SLP_G[g2];\n    bool z1_ = ZG[g1]" + std::string(par ? " != 0" : "") + ", z2_ = ZG[g2]" + std::string(par ? " != 0" : "") + ";\n    if (z1_ && z2_) continue;" + pair_load.substr(nl) +
+                  "\n    if (z1_ != z2_) { int sl_ = z1_ ? s1_ : s2_; if (sl_ >= 0 && length(GP[g1] - GP[g2]) < rbound_sum + 0.01) WK[sl_] = 1.0; }";
+    } else pair_load += R"GLSL(
+    {
+        int s1_ = SLP_G[g1], s2_ = SLP_G[g2];
+        bool z1_ = s1_ == -2 || (s1_ >= 0 && sleep_in[uint(s1_)*NBATCH+bid] > 0.5);
+        bool z2_ = s2_ == -2 || (s2_ >= 0 && sleep_in[uint(s2_)*NBATCH+bid] > 0.5);
+        if (z1_ && z2_) continue;
+        if (z1_ != z2_) {
+            int sl_ = z1_ ? s1_ : s2_;
+            if (sl_ >= 0 && length(GP[g1] - GP[g2]) < rbound_sum + 0.01) WK[sl_] = 1.0;
+        }
+    })GLSL";
+  }
   { size_t q = body.find("PAIR_LOAD"); if(q != std::string::npos) body.replace(q, 9, pair_load); }
 
   body = gsize_def + body;
@@ -959,6 +1067,7 @@ contact_overflow[bid] = float(ndet - ncon);
   size_t gb = body.find(kB), ge = body.find(kE);
   std::string gjk = body.substr(gb + kB.size(), ge - gb - kB.size());
   for(const std::string& mk : {kB, kE, kX}) { size_t q = body.find(mk); body.erase(q, mk.size()); }
+  { const std::string fb = "} else if (!defer_) {"; size_t q = body.find(fb); if(q == std::string::npos) throw std::logic_error("mjmlx collision: fb"); body.replace(q, fb.size(), "} else if (!defer_ && !(MJMLX_CYLF)) {"); }
   std::vector<std::string> inputs = {"geom_xpos", "geom_xmat", "mesh_verts", "pair_data", "mesh_vertadr_buf", "mesh_vertnum_buf", "geom_dataid_buf", "geom_size_buf", "sdf_info", "sdf_grid"};
 
   if(hf) {
@@ -1010,7 +1119,17 @@ vec3 mjmlx_hf_prism_support(vec3 PV[6], vec3 d) {
     body.insert(q, call.str());
   }
   if(rand & DR_GEOM_SIZE) inputs.push_back("gsize_env");
-  return mkx::fast::compute_kernel("mjmlx_collision", inputs, {"contact_data", "contact_count", "contact_overflow"}, body, header);
+  std::vector<std::string> outputs = {"contact_data", "contact_count", "contact_overflow"};
+  if(par) outputs.push_back("contact_stage");
+  if(geom_slot) {
+    inputs.push_back("sleep_in");
+    outputs.push_back("sleep_wake");
+    const std::string key = par ? "contact_overflow[bid] = float(det_ - fin_); }" : "contact_count[bid] = float(ncon);";
+    size_t q = body.find(key);
+    body.insert(q + key.size(), par ? "\nif (lane == 0) for (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) sleep_wake[uint(s)*NBATCH+bid] = WK[s];"
+                                    : "\nfor (int s = 0; s < " + std::to_string(std::max(nslot, 1)) + "; s++) sleep_wake[uint(s)*NBATCH+bid] = WK[s];");
+  }
+  return mkx::fast::compute_kernel("mjmlx_collision", inputs, outputs, body, header);
 }
 
 } // namespace mjmlx::mkx_kernels
