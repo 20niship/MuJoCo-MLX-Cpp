@@ -19,6 +19,8 @@ static std::string scene(int n) {
 
 // mode 0=従来 1=TREE_PAR 2=TREE_PAR+BLOCK_M
 static std::vector<float> run(int n, int mode, int steps) {
+    // 物体が多いと他の高速経路が既定でonになるので、この試験が見るフラグ以外は明示的に切る
+    setenv("MJMLX_SOLVER_ISLAND", "0", 1); setenv("MJMLX_BROADPHASE", "0", 1); setenv("MJMLX_SLEEP_VRAM_FIX", "0", 1);
     setenv("MJMLX_TREE_PAR", mode >= 1 ? "1" : "0", 1);
     setenv("MJMLX_BLOCK_M", mode == 2 ? "1" : "0", 1);
     auto* model = mjmlx_load_model_from_string(scene(n).c_str());

@@ -427,20 +427,30 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
     k.jnt_dofadr0 = (njnt > 0) ? jda_ptr[0] : 0;
     return k;
 }
-// 環境変数MJMLX_TREE_PAR=1のときだけ木ごと並列のforward/eulerを使う(既定は従来経路)。
-static bool tree_par_enabled() {
-    return getenv("MJMLX_TREE_PAR") && atoi(getenv("MJMLX_TREE_PAR")) == 1;
+// 物体が多い(自由関節14個以上)かつ非対応機能なしのモデルでは、下の高速経路フラグを既定でonにする(build_contextの先頭で決める)。
+// 各フラグ(MJMLX_TREE_PAR等)を環境変数で明示すればその値が優先。MJMLX_LEGACY=1で全て従来経路。
+static thread_local bool g_auto_fast = false;
+static bool legacy_forced() { return getenv("MJMLX_LEGACY") && atoi(getenv("MJMLX_LEGACY")) == 1; }
+static bool fast_flag(const char* name) {
+    if (legacy_forced()) return false;
+    const char* v = getenv(name);
+    return v ? atoi(v) == 1 : g_auto_fast;
 }
+// 警告は明示指定のときだけ(自動onの縮退は黙って従来経路へ)
+static bool fast_flag_explicit(const char* name) { return !legacy_forced() && getenv(name); }
+// 環境変数MJMLX_TREE_PAR=1(または自動on)のとき木ごと並列のforward/eulerを使う。
+static bool tree_par_enabled() { return fast_flag("MJMLX_TREE_PAR"); }
 
 // MJMLX_BLOCK_M=1: 質量行列を木ごとのブロック(下三角パック)で持つ。MJMLX_TREE_PAR=1が前提(未設定なら警告して従来経路のまま)。
 static bool block_m_enabled() {
-    if (!(getenv("MJMLX_BLOCK_M") && atoi(getenv("MJMLX_BLOCK_M")) == 1)) return false;
-    if (!tree_par_enabled()) { fprintf(stderr, "[mjmlx WARNING] MJMLX_BLOCK_M=1はMJMLX_TREE_PAR=1が前提のため無視します(従来経路)\n"); return false; }
+    if (!fast_flag("MJMLX_BLOCK_M")) return false;
+    if (!tree_par_enabled()) { if (fast_flag_explicit("MJMLX_BLOCK_M")) fprintf(stderr, "[mjmlx WARNING] MJMLX_BLOCK_M=1はMJMLX_TREE_PAR=1が前提のため無視します(従来経路)\n"); return false; }
     return true;
 }
 
 // MJMLX_SLEEP_VRAM_FIX=1: solverのscratchを永続バッファで使い回す(既定は従来経路)。
-static bool vram_fix_enabled() { return getenv("MJMLX_SLEEP_VRAM_FIX") && atoi(getenv("MJMLX_SLEEP_VRAM_FIX")) == 1; }
+static bool vram_fix_enabled() { return fast_flag("MJMLX_SLEEP_VRAM_FIX"); }
+static bool g_vram_fix_any = false;  // いずれかのsimがkeep_scratchを使う(resetのcut_history用。cut_historyは値を変えない)
 
 // MJMLX_SLEEP_SKIP=1: 眠った木のkin/forward/euler/衝突の計算を飛ばす。MJMLX_TREE_PAR=1が前提(未設定なら警告して従来経路のまま)。
 static bool sleep_skip_enabled() {
@@ -804,9 +814,9 @@ static mx::array build_body_dof_masks(const Model& m) {
 static bool coll_awake_requested() { return getenv("MJMLX_COLL_AWAKE") && atoi(getenv("MJMLX_COLL_AWAKE")) == 1; }
 
 // MJMLX_BROADPHASE=1: 衝突判定を1env=Wスレッドで並列に回す(ペア表をレーンへ飛び飛びに割当て、接触はレーン順に詰める)。hfield/sleepなしのみ。
-static bool broadphase_requested() { return getenv("MJMLX_BROADPHASE") && atoi(getenv("MJMLX_BROADPHASE")) == 1; }
+static bool broadphase_requested() { return fast_flag("MJMLX_BROADPHASE"); }
 // MJMLX_SOLVER_ISLAND=1: 木の表 [木ごと(d0,d1,ブロックのoffset)] + [bodyごとの木番号(-1=静止)] + [dofごとの木番号]。木のdof数が多すぎるときはok=false。
-static bool solver_island_requested() { return getenv("MJMLX_SOLVER_ISLAND") && atoi(getenv("MJMLX_SOLVER_ISLAND")) == 1; }
+static bool solver_island_requested() { return fast_flag("MJMLX_SOLVER_ISLAND"); }
 static std::vector<float> build_island_tab(const Model& m, const std::vector<float>& dof_tab, mkx_kernels::IslandShape& sh, bool* ok) {
     const int nv = m.nv, nb = m.nbody;
     std::vector<int> tree_of_dof(nv, -1);
@@ -994,6 +1004,11 @@ static std::vector<mx::array> kin_inputs(const BatchedStepContext& c, const mx::
 static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int solver_iters_override = 0, std::shared_ptr<EnvRand> er = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false, std::shared_ptr<EqToggle> et = nullptr, mkx_kernels::SolverLimits limits = {128, 256, 30}, float sleep_tol = 0.0f, int sleep_steps = 25) {
     auto ctx = std::make_shared<BatchedStepContext>();
     ctx->limits = limits;
+    g_auto_fast = false;
+    if ((int)m.cache.free_joints.size() >= 14 && m.ntendon == 0 && !er && !et && !build_fluid_host(m).on) {
+        const ForwardHostConsts fc0 = extract_forward_host_consts(m);
+        g_auto_fast = fc0.act_lim.muscle.empty() && fc0.act_lim.site.empty();
+    }
     ctx->limits.fast = mkx_kernels::solver_fast_default((int)m.cache.free_joints.size()) && !mkx_kernels::solver_use_shared(m.nv);
     ctx->er = er;
     ctx->mocap = mocap;
@@ -1347,7 +1362,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] collision: ngeom=%d pairs=%d\n", m.ngeom, (int)m.cache.collision_pairs.size());
         std::vector<float> awake_tab;
         if (broadphase_requested()) {
-            if (ctx->coll_has_hfield || ctx->sleep_slots > 0 || m.cache.collision_pairs.empty()) fprintf(stderr, "[mjmlx WARNING] MJMLX_BROADPHASE=1を無視します(従来経路): hfield/sleepなしのモデルだけ対応\n");
+            if (ctx->coll_has_hfield || ctx->sleep_slots > 0 || m.cache.collision_pairs.empty()) { if (fast_flag_explicit("MJMLX_BROADPHASE")) fprintf(stderr, "[mjmlx WARNING] MJMLX_BROADPHASE=1を無視します(従来経路): hfield/sleepなしのモデルだけ対応\n"); }
             else { const int npr = (int)m.cache.collision_pairs.size();  // ペアが多いほどレーンを増やす(50物体1900ペアで32、200物体2.2万ペアで128が最速)
             ctx->coll_par_W = getenv("MJMLX_BP_W") ? atoi(getenv("MJMLX_BP_W")) : (npr < 3000 ? 32 : npr < 10000 ? 64 : 128); // 1レーンの接触上限: 全体の上限をレーン数で割った値の2倍(接触はレーンごとに偏る)。足りないと接触を落として成功率が下がる(200物体で24だと11/24)。
             ctx->coll_par_cap = getenv("MJMLX_BP_CAP") ? atoi(getenv("MJMLX_BP_CAP")) : std::min(128, std::max(24, 2 * ((ctx->limits.max_con + ctx->coll_par_W - 1) / ctx->coll_par_W))); }
@@ -1405,6 +1420,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // 物体が多いシーン(fast経路)は接触が多く、8回では静止摩擦が足りず箱や円柱まで滑る(piperのピッキングで確認。20回でCPU MuJoCoと同じ挙動)。収束したenvは早期に抜ける。
         if (ctx->limits.fast && solver_iters_override <= 0) si = std::max(si, std::min(raw_si, 20));
         ctx->keep_scratch = vram_fix_enabled();
+        if (ctx->keep_scratch) g_vram_fix_any = true;
         if (solver_sparse_requested() && !solver_island_requested()) {
             const char* why = nullptr;
             bool pd_ok = false;
@@ -1437,7 +1453,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
                 if (!ok) why = "木のdof数が多すぎる、または等式が木をまたぐ/tendon型";
                 else { ctx->island_tab = mx::array(tab.data(), {(int)tab.size()}, mx::float32); mx::eval(ctx->island_tab); }
             }
-            if (why) fprintf(stderr, "[mjmlx WARNING] MJMLX_SOLVER_ISLAND=1を無視します(従来経路): %s\n", why);
+            if (why) { if (fast_flag_explicit("MJMLX_SOLVER_ISLAND")) fprintf(stderr, "[mjmlx WARNING] MJMLX_SOLVER_ISLAND=1を無視します(従来経路): %s\n", why); }
             else ctx->solver_island = true;
         }
         ctx->solver_scratch_size = solver_scratch_per_env(m, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0, ctx->solver_sparse);
@@ -2960,7 +2976,7 @@ MJMLX_API int mjmlx_batched_raycast(MjmlxBatchedSim* sim, const float* pnt, cons
 MJMLX_API void mjmlx_batched_eval_state(const MjmlxBatchedSim* sim) {
     if (!sim || sim->cpu_mode) return;
     mx::eval({sim->sim.qpos, sim->sim.qvel});
-    if (mjmlx::vram_fix_enabled()) {  // 状態配列が全stepの履歴を保持し続けないよう、評価済みの入力参照を切る
+    if (mjmlx::g_vram_fix_any) {  // 状態配列が全stepの履歴を保持し続けないよう、評価済みの入力参照を切る
         mx::cut_history(sim->sim.qpos);
         mx::cut_history(sim->sim.qvel);
         if (sim->sim.sleep_slots > 0) mx::cut_history(sim->sim.sleep_state);
