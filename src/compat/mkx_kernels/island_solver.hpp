@@ -16,12 +16,13 @@ constexpr int ISL_ND_MAX = 16;  // 木のdof数の上限(ローカル配列の�
 
 struct IslandShape {
   int nt = 0, nd = 0;  // 木の数、木のdof数の最大
-  int rs() const { return 32 + 12 * nd; }
-  int chs() const { return nd * (nd + 1) / 2; }
+  int rs() const { return 28 + 12 * nd; }
+  int chs() const { return (nd * (nd + 1) / 2 + 3) & ~3; }  // 4の倍数(vec4アクセスの整列のため)
 };
+inline int island_env_stride(const IslandShape& s, int nrec) { return (nrec * s.rs() + s.nt * s.chs() + 2 * nrec + 3) & ~3; }
 inline int island_scratch_floats(const IslandShape& s, int max_con, int nfl, int nlim, int neq) {
   const int nrec = max_con + nfl + nlim + neq;
-  return nrec * s.rs() + s.nt * s.chs() + 2 * nrec;
+  return island_env_stride(s, nrec);
 }
 
 inline mkx::fast::Kernel<> make_island_solver_kernel(const IslandShape& sh, int nb, int nv, int nq, float timestep, bool refsafe, float impratio, int iters, int nlim, int nfl, int neq, int max_con, int W, float omega = 1.0f, float tol = 0.0f) {
@@ -33,13 +34,15 @@ inline mkx::fast::Kernel<> make_island_solver_kernel(const IslandShape& sh, int 
 
   std::ostringstream h;
   h << "const int NV = " << nv << ";\nconst int NB = " << nb << ";\nconst int NQ = " << nq << ";\nconst int NT = " << nt << ";\nconst int ND = " << nd << ";\nconst int CHS = " << chs << ";\n"
+    << "layout(std430, binding = " << (int)16 + 1 << ") buffer BUF_scr4 { vec4 scr4[]; };\n"
     << "const int RS = " << rs << ";\nconst int WG = " << W << ";\nconst int MAX_CON = " << max_con << ";\nconst int NFL = " << nfl << ";\nconst int NLIM = " << nlim << ";\nconst int NEQ = " << neq << ";\n"
     << "const int NIT = " << iters << ";\nconst int S_REC = " << S_REC << ";\nconst int S_CHOL = " << S_CHOL << ";\nconst int S_LST = " << S_LST << ";\n"
     << "const float TOL = " << F(tol) << ";\nconst float OMEGA = " << F(omega) << ";\nconst float IMPRATIO = " << F(impratio) << ";\nconst float TIMESTEP = " << F(timestep) << ";\n"
     // 質量行列ブロックのコレスキー(下三角パック、L(i,j)=L[i(i+1)/2+j])
     << R"GLSL(
 // 記録(1拘束)のフィールド位置
-const int R_KIND = 0, R_T1 = 1, R_T2 = 2, R_OWN = 3, R_F = 4, R_FS = 7, R_AREF = 10, R_R = 13, R_AI = 16, R_P = 22, R_D1 = 25, R_D2 = 26, R_N1 = 27, R_N2 = 28, R_J = 32;
+const int R_J = 28;  // 記録 = vec4 x7のヘッダ + J1,M1,J2,M2(各3行 x ND)
+// ヘッダ: [0]=KIND,T1,T2,OWN [1]=F.xyz,P0 [2]=FS.xyz,P1 [3]=AREF.xyz,P2 [4]=R.xyz,D1*32+N1 [5]=AI0..3 [6]=AI4,AI5,D2*32+N2,0
 void chol_solve(in float L[CHS], int n, inout float y[ND]) {
     for (int i = 0; i < n; i++) { float s = y[i]; for (int k = 0; k < i; k++) s -= L[i*(i+1)/2+k]*y[k]; y[i] = s / L[i*(i+1)/2+i]; }
     for (int i = n-1; i >= 0; i--) { float s = y[i]; for (int k = i+1; k < n; k++) s -= L[k*(k+1)/2+i]*y[k]; y[i] = s / L[i*(i+1)/2+i]; }
@@ -63,6 +66,28 @@ void efc_kbi(float solref0, float solref1, float si0, float si1, float si2, floa
     if (x > 1.0f) imp_val = dmax_v;
 }
 shared float qsh[NV];
+float jrow(uint j4, int d0, int n) {   // 記録のJの1行(dof d0から長さn)と qsh の内積
+    float a = 0.0f;
+    for (int q = 0; q*4 < n; q++) {
+        vec4 j = scr4[j4 + uint(q)];
+        int i = d0 + 4*q, r = n - 4*q;
+        a += j.x*qsh[i];
+        if (r > 1) a += j.y*qsh[i+1];
+        if (r > 2) a += j.z*qsh[i+2];
+        if (r > 3) a += j.w*qsh[i+3];
+    }
+    return a;
+}
+void apply_m(uint m4, int d0, int n, vec3 df) {   // qsh[d0..] += M^T df (Mは3行)
+    for (int q = 0; q*4 < n; q++) {
+        vec4 r = scr4[m4 + uint(q)]*df.x + scr4[m4 + uint(ND/4+q)]*df.y + scr4[m4 + uint(2*(ND/4)+q)]*df.z;
+        int i = d0 + 4*q, rem = n - 4*q;
+        qsh[i] += r.x;
+        if (rem > 1) qsh[i+1] += r.y;
+        if (rem > 2) qsh[i+2] += r.z;
+        if (rem > 3) qsh[i+3] += r.w;
+    }
+}
 shared int s_cnt[NT+1];
 shared int s_start[NT+1];
 shared int s_cur[NT+1];
@@ -70,57 +95,91 @@ shared int s_chg[3];
 )GLSL";
   std::string header = h.str();
 
-  std::ostringstream s;
-  s << R"GLSL(
-uint bid = gl_WorkGroupID.x;
-uint NBATCH = gl_NumWorkGroups.x;
-int tid = int(gl_LocalInvocationID.x);
-)GLSL"
-    << "uint s_off = bid * uint(" << (S_LST + 2 * nrec) << ");\n"
-    << R"GLSL(
-#define SC(i) solver_scratch[(i)]
-#define RECB(r) (s_off + uint((r)*RS))
-#define LSTB (s_off + uint(S_LST))
-#define TBODY(b) int(isl_tab[3*NT + (b)])
-#define TDOF(d) int(isl_tab[3*NT + NB + (d)])
-int ncon = min(int(contact_count_in[bid]), MAX_CON);
-int nrec_u = ncon + NFL + NLIM + NEQ;   // 処理する記録の数(uの番号: u<nconは接触、以降はfrictionloss, limit)
-#define REC_OF(u) ((u) < ncon ? (u) : MAX_CON + ((u) - ncon))
-// ---- 段1: 木ごとにコレスキー、qacc0 = M^-1 qfrc_smooth ----
-for (int t = tid; t < NT; t += WG) {
-    int d0 = int(isl_tab[t*3]), d1 = int(isl_tab[t*3+1]), bo = int(isl_tab[t*3+2]);
-    int n = d1 - d0;
-    float L[CHS];
-    for (int i = 0; i < n; i++) for (int j = 0; j <= i; j++) L[i*(i+1)/2+j] = qM_in[uint(bo + i*(i+1)/2 + j)*NBATCH + bid];
-    for (int i = 0; i < n; i++) for (int j = 0; j <= i; j++) {
-        float sm = L[i*(i+1)/2+j];
-        for (int k = 0; k < j; k++) sm -= L[i*(i+1)/2+k]*L[j*(j+1)/2+k];
-        if (i == j) L[i*(i+1)/2+i] = sqrt(max(sm, 1e-12f)); else L[i*(i+1)/2+j] = sm / L[j*(j+1)/2+j];
+  // 段2のGLSLを、dofの添字が全て定数になるよう展開して作る(動的添字の配列はローカルメモリに落ちて遅いため)
+  // 段1: 木ごとにM^-1を作る(dofの添字を全て展開してレジスタ上で計算。nがNDに満たない分は単位行列で埋める)
+  std::string stage1;
+  {
+    auto T = [&](int i, int j) { return I(i * (i + 1) / 2 + j); };
+    std::string t = "for (int t = tid; t < NT; t += WG) {\n int d0 = int(isl_tab[t*3]), d1 = int(isl_tab[t*3+1]), bo = int(isl_tab[t*3+2]);\n int n = d1 - d0;\n float L[CHS], X[CHS], rd[ND];\n";
+    for (int i = 0; i < nd; i++) for (int j = 0; j <= i; j++) t += "L[" + T(i, j) + "] = (n > " + I(i) + ") ? qM_in[uint(bo + " + T(i, j) + ")*NBATCH + bid] : " + (i == j ? "1.0f" : "0.0f") + ";\n";
+    for (int i = 0; i < nd; i++) {
+      for (int j = 0; j <= i; j++) {
+        std::string e = "L[" + T(i, j) + "]";
+        for (int k = 0; k < j; k++) e += " - L[" + T(i, k) + "]*L[" + T(j, k) + "]";
+        if (i == j) t += "L[" + T(i, i) + "] = sqrt(max(" + e + ", 1e-12f)); rd[" + I(i) + "] = 1.0f / L[" + T(i, i) + "];\n";
+        else t += "L[" + T(i, j) + "] = (" + e + ") * rd[" + I(j) + "];\n";
+      }
     }
-    uint cb = s_off + uint(S_CHOL + t*CHS);
-    for (int k = 0; k < n*(n+1)/2; k++) SC(cb + uint(k)) = L[k];
-    float y[ND];
-    for (int i = 0; i < n; i++) y[i] = qfrc_smooth_in[uint(d0+i)*NBATCH + bid];
-    chol_solve(L, n, y);
-    for (int i = 0; i < n; i++) qsh[d0+i] = y[i];
-}
-for (int t = tid; t <= NT; t += WG) { s_cnt[t] = 0; s_cur[t] = 0; }
-if (tid < 3) s_chg[tid] = 0;
-barrier(); memoryBarrierBuffer();
-
-// ---- 段2: 拘束の記録を作る(スレッド=拘束) ----
-for (int u = tid; u < nrec_u; u += WG) {
-    int r = REC_OF(u);
-    uint rb = RECB(r);
-    SC(rb + uint(R_KIND)) = 0.0f;
-    // 記録の入力(2つの側): 木のdof範囲d0/本数n、J(3行 x ND)
-    float J1[3*ND], J2[3*ND], M1[3*ND], M2[3*ND];
-    for (int i = 0; i < 3*ND; i++) { J1[i] = 0.0f; J2[i] = 0.0f; }
-    int tr1 = -1, tr2 = -1, e1 = 0, e2 = 0, n1 = 0, n2 = 0;
-    int kind = 0;
-    float aref0 = 0.0f, aref1 = 0.0f, aref2 = 0.0f;
-    float R0 = 0.0f, R1 = 0.0f, R2 = 0.0f;
-    float pr0 = 0.0f, pr1 = 0.0f, pr2 = 0.0f;
+    // X = L^-1(下三角)
+    for (int c = 0; c < nd; c++) {
+      t += "X[" + T(c, c) + "] = rd[" + I(c) + "];\n";
+      for (int i = c + 1; i < nd; i++) {
+        std::string e;
+        for (int k = c; k < i; k++) e += std::string(k > c ? " + " : "") + "L[" + T(i, k) + "]*X[" + T(k, c) + "]";
+        t += "X[" + T(i, c) + "] = -(" + e + ") * rd[" + I(i) + "];\n";
+      }
+    }
+    // M^-1 = X^T X(下三角パック) を記録領域へvec4で書き、qacc0 = M^-1 qfrc_smooth
+    t += "float fs[ND];\n";
+    for (int i = 0; i < nd; i++) t += "fs[" + I(i) + "] = (n > " + I(i) + ") ? qfrc_smooth_in[uint(d0+" + I(i) + ")*NBATCH + bid] : 0.0f;\n";
+    t += "float Mv[CHS];\n";
+    for (int i = 0; i < nd; i++) for (int j = 0; j <= i; j++) {
+      std::string e;
+      for (int k = i; k < nd; k++) e += std::string(k > i ? " + " : "") + "X[" + T(k, i) + "]*X[" + T(k, j) + "]";
+      t += "Mv[" + T(i, j) + "] = " + e + ";\n";
+    }
+    t += "uint cb4 = (s_off + uint(S_CHOL + t*CHS)) >> 2;\n";
+    const int chs = sh.chs();
+    for (int q = 0; q < chs / 4; q++) {
+      t += "scr4[cb4 + " + I(q) + "u] = vec4(";
+      for (int c = 0; c < 4; c++) { int k = 4 * q + c; t += std::string(c ? "," : "") + (k < nd * (nd + 1) / 2 ? "Mv[" + I(k) + "]" : "0.0f"); }
+      t += ");\n";
+    }
+    for (int i = 0; i < nd; i++) {
+      std::string e;
+      for (int j = 0; j < nd; j++) e += std::string(j ? " + " : "") + "Mv[" + I(i >= j ? i * (i + 1) / 2 + j : j * (j + 1) / 2 + i) + "]*fs[" + I(j) + "]";
+      t += "if (n > " + I(i) + ") qsh[d0+" + I(i) + "] = " + e + ";\n";
+    }
+    stage1 = t + "}\n";
+  }
+  std::string stage2;
+  {
+    auto sym = [&](int i, int j) { return I(i >= j ? i * (i + 1) / 2 + j : j * (j + 1) / 2 + i); };
+    // 側sdのJ(配列J、tr/nは定義済み)から J M^-1 を作り、Aへ足し込み、記録へJとMを書く
+    auto jm = [&](int sd) {
+      const int oj = sd == 0 ? 0 : 6 * nd, om = oj + 3 * nd;
+      std::string t = "{ uint cbm = s_off + uint(S_CHOL + tr*CHS);\n float Mi[CHS];\n float M[3*ND];\n";
+      for (int q = 0; q < sh.chs() / 4; q++) {
+        t += "{ vec4 mv = scr4[(cbm >> 2) + " + I(q) + "u];\n";
+        for (int c = 0; c < 4 && 4 * q + c < nd * (nd + 1) / 2; c++) t += "Mi[" + I(4 * q + c) + "] = mv[" + I(c) + "];\n";
+        t += "}\n";
+      }
+      for (int k = 0; k < 3; k++) for (int i = 0; i < nd; i++) {
+        t += "M[" + I(k * nd + i) + "] = ";
+        for (int j = 0; j < nd; j++) t += std::string(j ? " + " : "") + "Mi[" + sym(i, j) + "]*J[" + I(k * nd + j) + "]";
+        t += ";\n";
+      }
+      for (int k = 0; k < 3; k++) for (int q = 0; q < nd / 4; q++) {  // vec4で書く(1スレッドが別々の記録へ書くので、命令数=メモリ処理の数を1/4にする)
+        std::string j4 = "vec4(", m4 = "vec4(";
+        for (int c = 0; c < 4; c++) { j4 += std::string(c ? "," : "") + "J[" + I(k * nd + 4 * q + c) + "]"; m4 += std::string(c ? "," : "") + "M[" + I(k * nd + 4 * q + c) + "]"; }
+        t += "scr4[(rb + uint(R_J + " + I(oj + k * nd + 4 * q) + ")) >> 2] = " + j4 + ");\nscr4[(rb + uint(R_J + " + I(om + k * nd + 4 * q) + ")) >> 2] = " + m4 + ");\n";
+      }
+      for (int k = 0; k < 3; k++) for (int l = 0; l < 3; l++) {
+        t += "A[" + I(k * 3 + l) + "] += ";
+        for (int i = 0; i < nd; i++) t += std::string(i ? " + " : "") + "J[" + I(k * nd + i) + "]*M[" + I(l * nd + i) + "]";
+        t += ";\n";
+      }
+      return t + "}\n";
+    };
+    // 1自由度の拘束: J(1行目)=cond(i)式、他の行は0
+    auto single = [&](const std::string& expr) {
+      std::string t = "{ int tr = tr1, n = n1; float J[3*ND];\n";
+      for (int i = 0; i < nd; i++) { std::string e = expr; for (size_t p; (p = e.find("$i")) != std::string::npos;) e.replace(p, 2, I(i)); t += "J[" + I(i) + "] = (" + e + ");\n"; }
+      for (int i = nd; i < 3 * nd; i++) t += "J[" + I(i) + "] = 0.0f;\n";
+      return t + jm(0) + "}\n";
+    };
+    std::ostringstream c;
+    c << R"GLSL(
     if (u < ncon) {
         int cio = int(bid) * MAX_CON * 8 + u * 8;
         vec3 cp = vec3(contact_data_in[cio], contact_data_in[cio+1], contact_data_in[cio+2]);
@@ -142,29 +201,34 @@ for (int u = tid; u < nrec_u; u += WG) {
             vec3 tt2 = cross(nn, tt1);
             bool cone = (condim >= 3 && fri0 > 1e-5f);
             tr1 = TBODY(body1); tr2 = TBODY(body2);
-            for (int sd = 0; sd < 2; sd++) {
-                int body = sd == 0 ? body1 : body2;
-                int tr = sd == 0 ? tr1 : tr2;
-                float sg = sd == 0 ? -1.0f : 1.0f;
-                if (tr < 0) continue;
-                int d0 = int(isl_tab[tr*3]), nn_ = int(isl_tab[tr*3+1]) - d0;
-                int rid = int(body_rootid_buf[body]);
-                vec3 o = cp - vec3(subtree_com_in[uint(rid*3)*NBATCH+bid], subtree_com_in[uint(rid*3+1)*NBATCH+bid], subtree_com_in[uint(rid*3+2)*NBATCH+bid]);
-                if (sd == 0) { e1 = d0; n1 = nn_; } else { e2 = d0; n2 = nn_; }
-                for (int i = 0; i < nn_; i++) {
-                    int di = d0 + i;
-                    if (body_dof_masks_buf[body*NV+di] < 0.5f) continue;
-                    vec3 a = vec3(cdof_in[uint(di*6)*NBATCH+bid], cdof_in[uint(di*6+1)*NBATCH+bid], cdof_in[uint(di*6+2)*NBATCH+bid]);
-                    vec3 l = vec3(cdof_in[uint(di*6+3)*NBATCH+bid], cdof_in[uint(di*6+4)*NBATCH+bid], cdof_in[uint(di*6+5)*NBATCH+bid]);
-                    vec3 jp = sg * (l + cross(a, o));
-                    float j0 = dot(nn, jp), j1 = dot(tt1, jp), j2 = dot(tt2, jp);
-                    if (sd == 0) { J1[i] = j0; J1[ND+i] = j1; J1[2*ND+i] = j2; } else { J2[i] = j0; J2[ND+i] = j1; J2[2*ND+i] = j2; }
-                }
-            }
-            kind = cone ? 1 : 3;
             float jd0 = 0.0f, jd1 = 0.0f, jd2 = 0.0f;
-            for (int i = 0; i < n1; i++) { float qv = qvel_in[int(bid)*NV + e1 + i]; jd0 += J1[i]*qv; jd1 += J1[ND+i]*qv; jd2 += J1[2*ND+i]*qv; }
-            for (int i = 0; i < n2; i++) { float qv = qvel_in[int(bid)*NV + e2 + i]; jd0 += J2[i]*qv; jd1 += J2[ND+i]*qv; jd2 += J2[2*ND+i]*qv; }
+)GLSL";
+    for (int sd = 0; sd < 2; sd++) {
+      const std::string S = I(sd + 1);
+      c << "            if (tr" << S << " >= 0) {\n"
+        << "                int tr = tr" << S << ", body = body" << S << ";\n"
+        << "                const float sg = " << (sd == 0 ? "-1.0f" : "1.0f") << ";\n"
+        << "                int d0 = int(isl_tab[tr*3]), n = int(isl_tab[tr*3+1]) - d0;\n"
+        << "                e" << S << " = d0; n" << S << " = n;\n"
+        << "                int rid = int(body_rootid_buf[body]);\n"
+        << "                vec3 o = cp - vec3(subtree_com_in[uint(rid*3)*NBATCH+bid], subtree_com_in[uint(rid*3+1)*NBATCH+bid], subtree_com_in[uint(rid*3+2)*NBATCH+bid]);\n"
+        << "                float J[3*ND];\n";
+      for (int i = 0; i < nd; i++) {
+        c << "                J[" << i << "] = 0.0f; J[" << nd + i << "] = 0.0f; J[" << 2 * nd + i << "] = 0.0f;\n"
+          << "                if (n > " << i << " && body_dof_masks_buf[body*NV+d0+" << i << "] > 0.5f) {\n"
+          << "                    int di = d0 + " << i << ";\n"
+          << "                    vec3 a = vec3(cdof_in[uint(di*6)*NBATCH+bid], cdof_in[uint(di*6+1)*NBATCH+bid], cdof_in[uint(di*6+2)*NBATCH+bid]);\n"
+          << "                    vec3 l = vec3(cdof_in[uint(di*6+3)*NBATCH+bid], cdof_in[uint(di*6+4)*NBATCH+bid], cdof_in[uint(di*6+5)*NBATCH+bid]);\n"
+          << "                    vec3 jp = sg * (l + cross(a, o));\n"
+          << "                    float j0 = dot(nn, jp), j1 = dot(tt1, jp), j2 = dot(tt2, jp);\n"
+          << "                    J[" << i << "] = j0; J[" << nd + i << "] = j1; J[" << 2 * nd + i << "] = j2;\n"
+          << "                    float qv = qvel_in[int(bid)*NV + di];\n"
+          << "                    jd0 += j0*qv; jd1 += j1*qv; jd2 += j2*qv;\n"
+          << "                }\n";
+      }
+      c << jm(sd) << "            }\n";
+    }
+    c << R"GLSL(            kind = cone ? 1 : 3;
             aref0 = -b_val*jd0 - k_val*imp_val*pos;
             float r_n = max(invw_t*(1.0f-imp_val)/imp_val, 1e-12f);
             R0 = r_n;
@@ -185,7 +249,8 @@ for (int u = tid; u < nrec_u; u += WG) {
             efc_kbi(fric_tab[fp+2], fric_tab[fp+3], fric_tab[fp+4], fric_tab[fp+5], fric_tab[fp+6], fric_tab[fp+7], fric_tab[fp+8], 0.0f, k_f, b_f, imp_f);
             tr1 = TDOF(dof);
             e1 = int(isl_tab[tr1*3]); n1 = int(isl_tab[tr1*3+1]) - e1;
-            J1[dof - e1] = 1.0f;
+)GLSL"
+      << single("dof - e1 == $i ? 1.0f : 0.0f") << R"GLSL(
             R0 = max(fric_tab[fp+9] * (1.0f - imp_f) / imp_f, 1e-12f);
             aref0 = -b_f * qvel_in[int(bid)*NV + dof];
             pr2 = fl;
@@ -205,8 +270,8 @@ for (int u = tid; u < nrec_u; u += WG) {
             efc_kbi(eq_tab[ep+11], eq_tab[ep+12], eq_tab[ep+13], eq_tab[ep+14], eq_tab[ep+15], eq_tab[ep+16], eq_tab[ep+17], pos, k_e, b_e, imp_e);
             tr1 = TDOF(d1);
             e1 = int(isl_tab[tr1*3]); n1 = int(isl_tab[tr1*3+1]) - e1;
-            J1[d1 - e1] = 1.0f;
-            if (d2 >= 0) J1[d2 - e1] = -dpoly;
+)GLSL"
+      << single("d1 - e1 == $i ? 1.0f : ((d2 >= 0 && d2 - e1 == $i) ? -dpoly : 0.0f)") << R"GLSL(
             R0 = max(eq_tab[ep+18] * (1.0f - imp_e) / imp_e, 1e-12f);
             aref0 = -b_e * vel - k_e * imp_e * pos;
             kind = 4;
@@ -225,7 +290,8 @@ for (int u = tid; u < nrec_u; u += WG) {
                 efc_kbi(lim_tab[lp+5], lim_tab[lp+6], lim_tab[lp+7], lim_tab[lp+8], lim_tab[lp+9], lim_tab[lp+10], lim_tab[lp+11], pos, k_l, b_l, imp_l);
                 tr1 = TDOF(dof);
                 e1 = int(isl_tab[tr1*3]); n1 = int(isl_tab[tr1*3+1]) - e1;
-                J1[dof - e1] = sgn;
+)GLSL"
+      << single("dof - e1 == $i ? sgn : 0.0f") << R"GLSL(
                 R0 = max(lim_tab[lp+12] * (1.0f - imp_l) / imp_l, 1e-12f);
                 aref0 = -b_l * (sgn * qvel_in[int(bid)*NV + dof]) - k_l * imp_l * pos;
                 kind = 3;
@@ -233,29 +299,46 @@ for (int u = tid; u < nrec_u; u += WG) {
         }
     }
     if (kind == 0) continue;
-    // J M^-1 (側ごと、3行)
-    for (int sd = 0; sd < 2; sd++) {
-        int tr = sd == 0 ? tr1 : tr2;
-        int n = sd == 0 ? n1 : n2;
-        if (tr < 0 || n == 0) continue;
-        float L[CHS];
-        uint cb = s_off + uint(S_CHOL + tr*CHS);
-        for (int k = 0; k < n*(n+1)/2; k++) L[k] = SC(cb + uint(k));
-        for (int k = 0; k < 3; k++) {
-            float y[ND];
-            for (int i = 0; i < n; i++) y[i] = (sd == 0) ? J1[k*ND+i] : J2[k*ND+i];
-            chol_solve(L, n, y);
-            for (int i = 0; i < n; i++) { if (sd == 0) M1[k*ND+i] = y[i]; else M2[k*ND+i] = y[i]; }
-        }
-    }
-    // A = J M^-1 J^T + R (3x3 対称)
+)GLSL";
+    stage2 = c.str();
+  }
+
+  std::ostringstream s;
+  s << R"GLSL(
+uint bid = gl_WorkGroupID.x;
+uint NBATCH = gl_NumWorkGroups.x;
+int tid = int(gl_LocalInvocationID.x);
+)GLSL"
+    << "uint s_off = bid * uint(" << island_env_stride(sh, nrec) << ");\n"
+    << R"GLSL(
+#define SC(i) solver_scratch[(i)]
+#define RECB(r) (s_off + uint((r)*RS))
+#define LSTB (s_off + uint(S_LST))
+#define TBODY(b) int(isl_tab[3*NT + (b)])
+#define TDOF(d) int(isl_tab[3*NT + NB + (d)])
+int ncon = min(int(contact_count_in[bid]), MAX_CON);
+int nrec_u = ncon + NFL + NLIM + NEQ;   // 処理する記録の数(uの番号: u<nconは接触、以降はfrictionloss, limit)
+#define REC_OF(u) ((u) < ncon ? (u) : MAX_CON + ((u) - ncon))
+// ---- 段1: 木ごとにコレスキー、qacc0 = M^-1 qfrc_smooth ----
+)GLSL" << stage1 << R"GLSL(
+for (int t = tid; t <= NT; t += WG) { s_cnt[t] = 0; s_cur[t] = 0; }
+if (tid < 3) s_chg[tid] = 0;
+barrier(); memoryBarrierBuffer();
+
+// ---- 段2: 拘束の記録を作る(スレッド=拘束) ----
+for (int u = tid; u < nrec_u; u += WG) {
+    int r = REC_OF(u);
+    uint rb = RECB(r);
+    scr4[rb >> 2] = vec4(0.0f);
+    // 記録の入力(2つの側)。Jは側ごとにレジスタ上(添字は全て定数に展開)で作り、J M^-1とAへの足し込み、記録への書き込みまで済ませる
+    int tr1 = -1, tr2 = -1, e1 = 0, e2 = 0, n1 = 0, n2 = 0;
+    int kind = 0;
+    float aref0 = 0.0f, aref1 = 0.0f, aref2 = 0.0f;
+    float R0 = 0.0f, R1 = 0.0f, R2 = 0.0f;
+    float pr0 = 0.0f, pr1 = 0.0f, pr2 = 0.0f;
     float A[9];
-    for (int k = 0; k < 3; k++) for (int l = 0; l < 3; l++) {
-        float a = 0.0f;
-        for (int i = 0; i < n1; i++) a += J1[k*ND+i]*M1[l*ND+i];
-        for (int i = 0; i < n2; i++) a += J2[k*ND+i]*M2[l*ND+i];
-        A[k*3+l] = a;
-    }
+    for (int i = 0; i < 9; i++) A[i] = 0.0f;
+)GLSL" << stage2 << R"GLSL(
     float ai[6];
     if (kind == 1) {
         A[0] += R0; A[4] += R1; A[8] += R2;
@@ -268,17 +351,14 @@ for (int u = tid; u < nrec_u; u += WG) {
     } else {
         ai[0] = 1.0f / (A[0] + R0); ai[1] = 0.0f; ai[2] = 0.0f; ai[3] = 0.0f; ai[4] = 0.0f; ai[5] = 0.0f;
     }
-    SC(rb + uint(R_T1)) = float(tr1); SC(rb + uint(R_T2)) = float(tr2);
-    SC(rb + uint(R_OWN)) = (tr1 >= tr2) ? 0.0f : 1.0f;
-    for (int k = 0; k < 3; k++) { SC(rb + uint(R_F + k)) = 0.0f; SC(rb + uint(R_FS + k)) = 0.0f; }
-    SC(rb + uint(R_AREF)) = aref0; SC(rb + uint(R_AREF+1)) = aref1; SC(rb + uint(R_AREF+2)) = aref2;
-    SC(rb + uint(R_R)) = R0; SC(rb + uint(R_R+1)) = R1; SC(rb + uint(R_R+2)) = R2;
-    for (int k = 0; k < 6; k++) SC(rb + uint(R_AI + k)) = ai[k];
-    SC(rb + uint(R_P)) = pr0; SC(rb + uint(R_P+1)) = pr1; SC(rb + uint(R_P+2)) = pr2;
-    SC(rb + uint(R_D1)) = float(e1); SC(rb + uint(R_D2)) = float(e2); SC(rb + uint(R_N1)) = float(n1); SC(rb + uint(R_N2)) = float(n2);
-    for (int k = 0; k < 3; k++) for (int i = 0; i < n1; i++) { SC(rb + uint(R_J + k*ND + i)) = J1[k*ND+i]; SC(rb + uint(R_J + 3*ND + k*ND + i)) = M1[k*ND+i]; }
-    for (int k = 0; k < 3; k++) for (int i = 0; i < n2; i++) { SC(rb + uint(R_J + 6*ND + k*ND + i)) = J2[k*ND+i]; SC(rb + uint(R_J + 9*ND + k*ND + i)) = M2[k*ND+i]; }
-    SC(rb + uint(R_KIND)) = float(kind);
+    uint r4 = rb >> 2;
+    scr4[r4+1] = vec4(0.0f, 0.0f, 0.0f, pr0);
+    scr4[r4+2] = vec4(0.0f, 0.0f, 0.0f, pr1);
+    scr4[r4+3] = vec4(aref0, aref1, aref2, pr2);
+    scr4[r4+4] = vec4(R0, R1, R2, float(e1*32 + n1));
+    scr4[r4+5] = vec4(ai[0], ai[1], ai[2], ai[3]);
+    scr4[r4+6] = vec4(ai[4], ai[5], float(e2*32 + n2), 0.0f);
+    scr4[r4] = vec4(float(kind), float(tr1), float(tr2), (tr1 >= tr2) ? 0.0f : 1.0f);
     if (tr1 >= 0) atomicAdd(s_cnt[tr1], 1);
     if (tr2 >= 0) atomicAdd(s_cnt[tr2], 1);
 }
@@ -290,8 +370,9 @@ barrier();
 for (int u = tid; u < nrec_u; u += WG) {
     int r = REC_OF(u);
     uint rb = RECB(r);
-    if (SC(rb + uint(R_KIND)) < 0.5f) continue;
-    int tr1 = int(SC(rb + uint(R_T1))), tr2 = int(SC(rb + uint(R_T2)));
+    vec4 h0 = scr4[rb >> 2];
+    if (h0.x < 0.5f) continue;
+    int tr1 = int(h0.y), tr2 = int(h0.z);
     if (tr1 >= 0) { int p = atomicAdd(s_cur[tr1], 1); SC(LSTB + uint(s_start[tr1] + p)) = float(u*2); }
     if (tr2 >= 0) { int p = atomicAdd(s_cur[tr2], 1); SC(LSTB + uint(s_start[tr2] + p)) = float(u*2+1); }
 }
@@ -312,56 +393,54 @@ for (int it = 0; it < NIT; it++) {
         for (int e = a; e < b; e++) {
             int ent = int(SC(LSTB + uint(e)));
             int u = ent >> 1, sd = ent & 1;
-            uint rb = RECB(REC_OF(u));
-            int own = int(SC(rb + uint(R_OWN)));
-            if (sd != own) {
-            vec3 f = vec3(SC(rb+uint(R_F)), SC(rb+uint(R_F+1)), SC(rb+uint(R_F+2)));
-            vec3 fs = vec3(SC(rb+uint(R_FS)), SC(rb+uint(R_FS+1)), SC(rb+uint(R_FS+2)));
-            vec3 df = f - fs;
-            if (df.x != 0.0f || df.y != 0.0f || df.z != 0.0f) {
-            SC(rb+uint(R_FS)) = f.x; SC(rb+uint(R_FS+1)) = f.y; SC(rb+uint(R_FS+2)) = f.z;
-            int d0 = int(SC(rb + uint(sd == 0 ? R_D1 : R_D2))), n = int(SC(rb + uint(sd == 0 ? R_N1 : R_N2)));
-            uint mb = rb + uint(R_J + (sd == 0 ? 3*ND : 9*ND));
-            for (int i = 0; i < n; i++) qsh[d0+i] += SC(mb+uint(i))*df.x + SC(mb+uint(ND+i))*df.y + SC(mb+uint(2*ND+i))*df.z;
-            }
+            uint r4 = RECB(REC_OF(u)) >> 2;
+            vec4 h0 = scr4[r4];
+            if (sd != int(h0.w)) {
+                vec4 h1 = scr4[r4+1];
+                vec4 h2 = scr4[r4+2];
+                vec3 df = h1.xyz - h2.xyz;
+                if (df.x != 0.0f || df.y != 0.0f || df.z != 0.0f) {
+                    scr4[r4+2] = vec4(h1.xyz, h2.w);
+                    int dn = int(sd == 0 ? scr4[r4+4].w : scr4[r4+6].z);
+                    apply_m(r4 + uint((R_J + (sd == 0 ? 3*ND : 9*ND)) >> 2), dn >> 5, dn & 31, df);
+                }
                 continue;
             }
-        // 持ち主の拘束を順に更新
-            int kind = int(SC(rb + uint(R_KIND)));
-            int d1 = int(SC(rb + uint(R_D1))), d2 = int(SC(rb + uint(R_D2))), n1 = int(SC(rb + uint(R_N1))), n2 = int(SC(rb + uint(R_N2)));
-            uint jb1 = rb + uint(R_J), jb2 = rb + uint(R_J + 6*ND);
-            vec3 jar = -vec3(SC(rb+uint(R_AREF)), SC(rb+uint(R_AREF+1)), SC(rb+uint(R_AREF+2)));
+            // 持ち主の拘束を更新
+            vec4 h1 = scr4[r4+1], h2 = scr4[r4+2], h3 = scr4[r4+3], h4 = scr4[r4+4], h5 = scr4[r4+5], h6 = scr4[r4+6];
+            int kind = int(h0.x);
+            int d1 = int(h4.w) >> 5, n1 = int(h4.w) & 31, d2 = int(h6.z) >> 5, n2 = int(h6.z) & 31;
+            uint jb1 = r4 + uint(R_J >> 2), jb2 = r4 + uint((R_J + 6*ND) >> 2);
+            vec3 jar = -h3.xyz;
             int nk = (kind == 1) ? 3 : 1;
             for (int k = 0; k < nk; k++) {
                 float a1 = 0.0f;
-                for (int i = 0; i < n1; i++) a1 += SC(jb1 + uint(k*ND+i)) * qsh[d1+i];
-                for (int i = 0; i < n2; i++) a1 += SC(jb2 + uint(k*ND+i)) * qsh[d2+i];
+                if (n1 > 0) a1 += jrow(jb1 + uint(k*(ND/4)), d1, n1);
+                if (n2 > 0) a1 += jrow(jb2 + uint(k*(ND/4)), d2, n2);
                 jar[k] += a1;
             }
-            vec3 f = vec3(SC(rb+uint(R_F)), SC(rb+uint(R_F+1)), SC(rb+uint(R_F+2)));
+            vec3 f = h1.xyz;
             vec3 fn;
             if (kind == 1) {
-                vec3 g = jar + vec3(SC(rb+uint(R_R)), SC(rb+uint(R_R+1)), SC(rb+uint(R_R+2))) * f;
-                float a00 = SC(rb+uint(R_AI)), a01 = SC(rb+uint(R_AI+1)), a02 = SC(rb+uint(R_AI+2)), a11 = SC(rb+uint(R_AI+3)), a12 = SC(rb+uint(R_AI+4)), a22 = SC(rb+uint(R_AI+5));
-                fn = f - vec3(a00*g.x + a01*g.y + a02*g.z, a01*g.x + a11*g.y + a12*g.z, a02*g.x + a12*g.y + a22*g.z);
+                vec3 g = jar + h4.xyz * f;
+                fn = f - vec3(h5.x*g.x + h5.y*g.y + h5.z*g.z, h5.y*g.x + h5.w*g.y + h6.x*g.z, h5.z*g.x + h6.x*g.y + h6.y*g.z);
                 if (fn.x <= 0.0f) fn = vec3(0.0f);
                 else {
-                    float s1 = SC(rb+uint(R_P)), s2 = SC(rb+uint(R_P+1));
-                    float sc = length(vec2(fn.y / s1, fn.z / s2));
+                    float sc = length(vec2(fn.y / h1.w, fn.z / h2.w));
                     if (sc > fn.x) { float kk = fn.x / sc; fn.y *= kk; fn.z *= kk; }
                 }
             } else {
-                float g = jar.x + SC(rb+uint(R_R)) * f.x;
-                float v = f.x - SC(rb+uint(R_AI)) * g;
-                if (kind == 2) { float fl = SC(rb+uint(R_P+2)); v = clamp(v, -fl, fl); } else if (kind == 3) v = max(v, 0.0f);
+                float g = jar.x + h4.x * f.x;
+                float v = f.x - h5.x * g;
+                if (kind == 2) { float fl = h3.w; v = clamp(v, -fl, fl); } else if (kind == 3) v = max(v, 0.0f);
                 fn = vec3(v, 0.0f, 0.0f);
             }
-            if (int(SC(rb+uint(R_T1))) >= 0 && int(SC(rb+uint(R_T2))) >= 0) fn = f + OMEGA * (fn - f);
+            if (h0.y > -0.5f && h0.z > -0.5f) fn = f + OMEGA * (fn - f);
             vec3 dlt = fn - f;
             chg = max(chg, max(abs(dlt.x), max(abs(dlt.y), abs(dlt.z))));
-            SC(rb+uint(R_F)) = fn.x; SC(rb+uint(R_F+1)) = fn.y; SC(rb+uint(R_F+2)) = fn.z;
-            if (sd == 0) { uint mb = rb + uint(R_J + 3*ND); for (int i = 0; i < n1; i++) qsh[d1+i] += SC(mb+uint(i))*dlt.x + SC(mb+uint(ND+i))*dlt.y + SC(mb+uint(2*ND+i))*dlt.z; }
-            else { uint mb = rb + uint(R_J + 9*ND); for (int i = 0; i < n2; i++) qsh[d2+i] += SC(mb+uint(i))*dlt.x + SC(mb+uint(ND+i))*dlt.y + SC(mb+uint(2*ND+i))*dlt.z; }
+            scr4[r4+1] = vec4(fn, h1.w);
+            if (sd == 0) apply_m(r4 + uint((R_J + 3*ND) >> 2), d1, n1, dlt);
+            else apply_m(r4 + uint((R_J + 9*ND) >> 2), d2, n2, dlt);
         }
     }
     if (TOL > 0.0f) atomicMax(s_chg[it%3], floatBitsToInt(chg));
@@ -378,10 +457,13 @@ for (int t = tid; t < NT; t += WG) {
     for (int e = a; e < b; e++) {
         int ent = int(SC(LSTB + uint(e)));
         int u = ent >> 1, sd = ent & 1;
-        uint rb = RECB(REC_OF(u));
-        vec3 f = vec3(SC(rb+uint(R_F)), SC(rb+uint(R_F+1)), SC(rb+uint(R_F+2)));
-        uint jb = rb + uint(R_J + (sd == 0 ? 0 : 6*ND));
-        for (int i = 0; i < n; i++) acc[i] += SC(jb+uint(i))*f.x + SC(jb+uint(ND+i))*f.y + SC(jb+uint(2*ND+i))*f.z;
+        uint r4 = RECB(REC_OF(u)) >> 2;
+        vec3 f = scr4[r4+1].xyz;
+        uint j4 = r4 + uint((R_J + (sd == 0 ? 0 : 6*ND)) >> 2);
+        for (int q = 0; q*4 < n; q++) {
+            vec4 r = scr4[j4 + uint(q)]*f.x + scr4[j4 + uint(ND/4+q)]*f.y + scr4[j4 + uint(2*(ND/4)+q)]*f.z;
+            acc[4*q] += r.x; acc[4*q+1] += r.y; acc[4*q+2] += r.z; acc[4*q+3] += r.w;
+        }
     }
     for (int i = 0; i < n; i++) {
         qfrc_constraint_out[int(bid)*NV + d0 + i] = acc[i];
@@ -389,9 +471,8 @@ for (int t = tid; t < NT; t += WG) {
     }
 }
 for (int u = tid; u < ncon; u += WG) {
-    uint rb = RECB(u);
-    float fn = SC(rb + uint(R_KIND)) > 0.5f ? SC(rb + uint(R_F)) : 0.0f;
-    contact_fn_out[bid * uint(MAX_CON) + uint(u)] = fn;
+    uint r4 = RECB(u) >> 2;
+    contact_fn_out[bid * uint(MAX_CON) + uint(u)] = scr4[r4].x > 0.5f ? scr4[r4+1].x : 0.0f;
 }
 if (tid == 0) overflow_out[bid] = 0.0f;
 )GLSL";

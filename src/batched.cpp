@@ -841,6 +841,7 @@ static std::vector<float> build_island_tab(const Model& m, const std::vector<flo
     for (int d = 0; d < nv; d++) tab.push_back((float)tree_of_dof[d]);
     sh.nt = nt; sh.nd = nd;
     *ok = nd <= mkx_kernels::ISL_ND_MAX && nd > 0;
+    sh.nd = (nd + 3) & ~3;  // 記録の行をvec4で読み書きするため4の倍数にそろえる(余りは0)
     return tab;
 }
 
@@ -1458,6 +1459,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         }
         ctx->solver_scratch_size = solver_scratch_per_env(m, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0, ctx->solver_sparse);
         if (getenv("MJMLX_PROF")) fprintf(stderr, "[prof] solver: fast=%d sparse=%d max_efc=%d scratch=%d float/env\n", (int)ctx->limits.fast, (int)ctx->solver_sparse, ctx->limits.max_efc, ctx->solver_scratch_size);
+        if (getenv("MJMLX_PROF") && ctx->solver_island) fprintf(stderr, "[prof] island: nt=%d nd=%d max_con=%d\n", isl_shape.nt, isl_shape.nd, ctx->limits.max_con);
         if (!ctx->solver_island && ctx->solver_scratch_size != mkx_kernels::solver_scratch_floats(m.nv, ctx->limits.max_efc, use_elliptic, ctx->limits.fast, ctx->block_m_size > 0, ctx->solver_sparse)) throw std::logic_error("mjmlx: solver scratch確保量がカーネルの必要量と不一致");
         if (ctx->solver_island) ctx->solver_scratch_size = mkx_kernels::island_scratch_floats(isl_shape, ctx->limits.max_con, ctx->solver_nfl, ctx->solver_nlim, ctx->solver_neq);
         ctx->solver_pair_props = build_solver_pair_props(m);
