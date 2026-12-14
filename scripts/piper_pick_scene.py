@@ -137,9 +137,12 @@ def sample_layout(n: int, cand: int, rng: np.random.Generator, layout: str = "sc
     out[:, 3] = 1.0
     out[0, :3] = (tx, ty, 0.0)
     pitch = 0.06
+    xmax, ymax = 0.47, 0.34
+    if n > 100:  # 100物体を超えるときは置く範囲を広げる(同じ範囲だと4層以上の塔になって倒れる)
+        pitch, xmax, ymax = 0.055, 0.62, 0.56
     slots = []
-    for px in np.arange(0.14, 0.47, pitch):
-        for py in np.arange(-0.33, 0.34, pitch):
+    for px in np.arange(0.14, xmax, pitch):
+        for py in np.arange(-(ymax - 0.01), ymax, pitch):
             # 指(x方向±0.03、y方向±0.10)が通る範囲と、対象のすぐ脇を避ける(掴む前に押さないよう、ふちから物体の半幅ぶん離す)
             if abs(px - tx) < 0.075 and abs(py - ty) < 0.125:
                 continue

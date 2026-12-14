@@ -1348,7 +1348,9 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         std::vector<float> awake_tab;
         if (broadphase_requested()) {
             if (ctx->coll_has_hfield || ctx->sleep_slots > 0 || m.cache.collision_pairs.empty()) fprintf(stderr, "[mjmlx WARNING] MJMLX_BROADPHASE=1を無視します(従来経路): hfield/sleepなしのモデルだけ対応\n");
-            else { ctx->coll_par_W = getenv("MJMLX_BP_W") ? atoi(getenv("MJMLX_BP_W")) : 32; ctx->coll_par_cap = getenv("MJMLX_BP_CAP") ? atoi(getenv("MJMLX_BP_CAP")) : 24; }
+            else { const int npr = (int)m.cache.collision_pairs.size();  // ペアが多いほどレーンを増やす(50物体1900ペアで32、200物体2.2万ペアで128が最速)
+            ctx->coll_par_W = getenv("MJMLX_BP_W") ? atoi(getenv("MJMLX_BP_W")) : (npr < 3000 ? 32 : npr < 10000 ? 64 : 128); // 1レーンの接触上限: 全体の上限をレーン数で割った値の2倍(接触はレーンごとに偏る)。足りないと接触を落として成功率が下がる(200物体で24だと11/24)。
+            ctx->coll_par_cap = getenv("MJMLX_BP_CAP") ? atoi(getenv("MJMLX_BP_CAP")) : std::min(128, std::max(24, 2 * ((ctx->limits.max_con + ctx->coll_par_W - 1) / ctx->coll_par_W))); }
         }
         ctx->collision_kernel = mkx_kernels::make_collision_kernel(
             m.ngeom, (int)m.cache.collision_pairs.size(), ctx->limits.max_con,
