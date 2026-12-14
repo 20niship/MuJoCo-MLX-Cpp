@@ -62,6 +62,11 @@ class BatchedSim:
     @property
     def num_free_joints(self) -> int: ...
 
+    def sleeping(self) -> NDArray[numpy.float32]:
+        """
+        Sleep flags (num_envs, sleepable bodies): 1 = asleep. Needs create_batched(sleep_tolerance>0).
+        """
+
     def set_eq_active(self, env_idx: int, eq_id: int, active: bool) -> None: ...
 
     def get_eq_active(self, env_idx: int, eq_id: int) -> bool: ...
@@ -69,7 +74,6 @@ class BatchedSim:
     @property
     def num_eq(self) -> int: ...
 
-    def sleeping(self) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C')]: ...
     def sync(self) -> None:
         """
         Wait until the queued steps have finished on the GPU (no host copy). step() is asynchronous, so use this to time it.
