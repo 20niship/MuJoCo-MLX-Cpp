@@ -24,7 +24,7 @@ inline int island_scratch_floats(const IslandShape& s, int max_con, int nfl, int
   return nrec * s.rs() + s.nt * s.chs() + 2 * nrec;
 }
 
-inline mkx::fast::Kernel<> make_island_solver_kernel(const IslandShape& sh, int nb, int nv, int nq, float timestep, bool refsafe, float impratio, int iters, int nlim, int nfl, int neq, int max_con, int W, float omega = 1.0f) {
+inline mkx::fast::Kernel<> make_island_solver_kernel(const IslandShape& sh, int nb, int nv, int nq, float timestep, bool refsafe, float impratio, int iters, int nlim, int nfl, int neq, int max_con, int W, float omega = 1.0f, float tol = 0.0f) {
   const int nd = sh.nd, nt = sh.nt, rs = sh.rs(), chs = sh.chs();
   const int nrec = max_con + nfl + nlim + neq;
   const int S_REC = 0, S_CHOL = nrec * rs, S_LST = S_CHOL + nt * chs;
@@ -35,7 +35,7 @@ inline mkx::fast::Kernel<> make_island_solver_kernel(const IslandShape& sh, int 
   h << "const int NV = " << nv << ";\nconst int NB = " << nb << ";\nconst int NQ = " << nq << ";\nconst int NT = " << nt << ";\nconst int ND = " << nd << ";\nconst int CHS = " << chs << ";\n"
     << "const int RS = " << rs << ";\nconst int WG = " << W << ";\nconst int MAX_CON = " << max_con << ";\nconst int NFL = " << nfl << ";\nconst int NLIM = " << nlim << ";\nconst int NEQ = " << neq << ";\n"
     << "const int NIT = " << iters << ";\nconst int S_REC = " << S_REC << ";\nconst int S_CHOL = " << S_CHOL << ";\nconst int S_LST = " << S_LST << ";\n"
-    << "const float OMEGA = " << F(omega) << ";\nconst float IMPRATIO = " << F(impratio) << ";\nconst float TIMESTEP = " << F(timestep) << ";\n"
+    << "const float TOL = " << F(tol) << ";\nconst float OMEGA = " << F(omega) << ";\nconst float IMPRATIO = " << F(impratio) << ";\nconst float TIMESTEP = " << F(timestep) << ";\n"
     // 質量行列ブロックのコレスキー(下三角パック、L(i,j)=L[i(i+1)/2+j])
     << R"GLSL(
 // 記録(1拘束)のフィールド位置
@@ -66,6 +66,7 @@ shared float qsh[NV];
 shared int s_cnt[NT+1];
 shared int s_start[NT+1];
 shared int s_cur[NT+1];
+shared int s_chg[3];
 )GLSL";
   std::string header = h.str();
 
@@ -104,6 +105,7 @@ for (int t = tid; t < NT; t += WG) {
     for (int i = 0; i < n; i++) qsh[d0+i] = y[i];
 }
 for (int t = tid; t <= NT; t += WG) { s_cnt[t] = 0; s_cur[t] = 0; }
+if (tid < 3) s_chg[tid] = 0;
 barrier(); memoryBarrierBuffer();
 
 // ---- 段2: 拘束の記録を作る(スレッド=拘束) ----
@@ -302,30 +304,29 @@ barrier(); memoryBarrierBuffer();
 
 // ---- 段4: PGS反復 ----
 for (int it = 0; it < NIT; it++) {
+    float chg = 0.0f;
+    if (tid == 0) s_chg[(it+1)%3] = 0;  // 次の反復の変化量。3つ回して、前の反復の判定読みと衝突しないようにする
     for (int t = tid; t < NT; t += WG) {
         int a = s_start[t], b = s_start[t+1];
-        // 相手側が更新した力の差分を取り込む
-        for (int e = a; e < b; e++) {
-            int ent = int(SC(LSTB + uint(e)));
-            int u = ent >> 1, sd = ent & 1;
-            uint rb = RECB(REC_OF(u));
-            if (sd == int(SC(rb + uint(R_OWN)))) continue;
-            vec3 f = vec3(SC(rb+uint(R_F)), SC(rb+uint(R_F+1)), SC(rb+uint(R_F+2)));
-            vec3 fs = vec3(SC(rb+uint(R_FS)), SC(rb+uint(R_FS+1)), SC(rb+uint(R_FS+2)));
-            vec3 df = f - fs;
-            if (df.x == 0.0f && df.y == 0.0f && df.z == 0.0f) continue;
-            SC(rb+uint(R_FS)) = f.x; SC(rb+uint(R_FS+1)) = f.y; SC(rb+uint(R_FS+2)) = f.z;
-            int d0 = int(SC(rb + uint(sd == 0 ? R_D1 : R_D2))), n = int(SC(rb + uint(sd == 0 ? R_N1 : R_N2)));
-            uint mb = rb + uint(R_J + (sd == 0 ? 3*ND : 9*ND));
-            for (int i = 0; i < n; i++) qsh[d0+i] += SC(mb+uint(i))*df.x + SC(mb+uint(ND+i))*df.y + SC(mb+uint(2*ND+i))*df.z;
-        }
-        // 持ち主の拘束を順に更新
+        // 相手側が更新した力の差分を取り込む(非持ち主の側)/持ち主の拘束を更新(持ち主の側)を、リスト順の1回の走査で行う
         for (int e = a; e < b; e++) {
             int ent = int(SC(LSTB + uint(e)));
             int u = ent >> 1, sd = ent & 1;
             uint rb = RECB(REC_OF(u));
             int own = int(SC(rb + uint(R_OWN)));
-            if (sd != own) continue;
+            if (sd != own) {
+            vec3 f = vec3(SC(rb+uint(R_F)), SC(rb+uint(R_F+1)), SC(rb+uint(R_F+2)));
+            vec3 fs = vec3(SC(rb+uint(R_FS)), SC(rb+uint(R_FS+1)), SC(rb+uint(R_FS+2)));
+            vec3 df = f - fs;
+            if (df.x != 0.0f || df.y != 0.0f || df.z != 0.0f) {
+            SC(rb+uint(R_FS)) = f.x; SC(rb+uint(R_FS+1)) = f.y; SC(rb+uint(R_FS+2)) = f.z;
+            int d0 = int(SC(rb + uint(sd == 0 ? R_D1 : R_D2))), n = int(SC(rb + uint(sd == 0 ? R_N1 : R_N2)));
+            uint mb = rb + uint(R_J + (sd == 0 ? 3*ND : 9*ND));
+            for (int i = 0; i < n; i++) qsh[d0+i] += SC(mb+uint(i))*df.x + SC(mb+uint(ND+i))*df.y + SC(mb+uint(2*ND+i))*df.z;
+            }
+                continue;
+            }
+        // 持ち主の拘束を順に更新
             int kind = int(SC(rb + uint(R_KIND)));
             int d1 = int(SC(rb + uint(R_D1))), d2 = int(SC(rb + uint(R_D2))), n1 = int(SC(rb + uint(R_N1))), n2 = int(SC(rb + uint(R_N2)));
             uint jb1 = rb + uint(R_J), jb2 = rb + uint(R_J + 6*ND);
@@ -357,12 +358,15 @@ for (int it = 0; it < NIT; it++) {
             }
             if (int(SC(rb+uint(R_T1))) >= 0 && int(SC(rb+uint(R_T2))) >= 0) fn = f + OMEGA * (fn - f);
             vec3 dlt = fn - f;
+            chg = max(chg, max(abs(dlt.x), max(abs(dlt.y), abs(dlt.z))));
             SC(rb+uint(R_F)) = fn.x; SC(rb+uint(R_F+1)) = fn.y; SC(rb+uint(R_F+2)) = fn.z;
             if (sd == 0) { uint mb = rb + uint(R_J + 3*ND); for (int i = 0; i < n1; i++) qsh[d1+i] += SC(mb+uint(i))*dlt.x + SC(mb+uint(ND+i))*dlt.y + SC(mb+uint(2*ND+i))*dlt.z; }
             else { uint mb = rb + uint(R_J + 9*ND); for (int i = 0; i < n2; i++) qsh[d2+i] += SC(mb+uint(i))*dlt.x + SC(mb+uint(ND+i))*dlt.y + SC(mb+uint(2*ND+i))*dlt.z; }
         }
     }
+    if (TOL > 0.0f) atomicMax(s_chg[it%3], floatBitsToInt(chg));
     barrier(); memoryBarrierBuffer();
+    if (TOL > 0.0f && it >= 1 && intBitsToFloat(s_chg[it%3]) < TOL) break;  // 全木で力がほぼ動かなくなったら打ち切る(envごとに判断。接触の少ないenvは早く終わる)
 }
 
 // ---- 段5: 出力 qfrc_constraint = J^T f ----
