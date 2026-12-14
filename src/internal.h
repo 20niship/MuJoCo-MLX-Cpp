@@ -638,6 +638,7 @@ struct BatchedSim {
     mx::array qfrc_actuator = mx::array({}); // (B, nv)
     // warmstart(MuJoCoのqacc_warmstart): 前stepのsolver qacc(SoA、B*nv)。solver_warmstartのときだけstepの入出力に使う。reset系で該当envを0に戻す
     bool solver_warmstart = false;
+    bool isl_ws = false;  // islandソルバの接触力warm start: qacc_prevの代わりに前stepの接触力(env毎にmax_contacts*8 float、AoS)を持ち回す
     int max_contacts = 128;  // 1envあたりの接触数の上限(GPU)
     mx::array qacc_prev = mx::zeros({1});
     // sleep: 眠れる物体(free jointが1つだけの木)の数と、その状態(SoA: [カウンタnslp本, 眠っているか nslp本] x B)。sleep_slots>0のときだけstepの入出力に使う

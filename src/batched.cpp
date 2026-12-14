@@ -101,7 +101,7 @@ struct ForwardHostConsts {
     std::vector<int> act_qposadr, act_dofadr;
     mkx_kernels::ActLimits act_lim;
     std::vector<int> dof_jtype, dof_rotaxis, dof_jid;
-    std::vector<std::vector<int>> body_dofs;
+    std::vector<mx::Shape> body_dofs;
     int jnt_dofadr0 = 0;
 };
 
@@ -852,7 +852,7 @@ static bool solver_sparse_requested() { return getenv("MJMLX_SOLVER_SPARSE") && 
 static mx::array build_solver_pair_dofs(const Model& m, bool* ok) {
     m.init_cache();
     const int nb = m.nbody, nv = m.nv, npairs = (int)m.cache.collision_pairs.size();
-    std::vector<std::vector<int>> bd(nb);
+    std::vector<mx::Shape> bd(nb);
     for (int b = 0; b < nb; b++) {
         mx::eval(m.cache.body_dof_masks[b]);
         auto ptr = m.cache.body_dof_masks[b].data<float>();
@@ -984,6 +984,7 @@ struct BatchedStepContext {
     int coll_par_W = 0, coll_par_cap = 24;  // MJMLX_BROADPHASE=1: 衝突のレーン数と1レーンの接触上限
     bool coll_awake = false;  // MJMLX_COLL_AWAKE=1: 衝突は起きている物体に関わるペアだけ回す
     mx::array coll_awake_tab = mx::zeros({1});
+    bool isl_warm = false;
     bool solver_island = false;  // MJMLX_SOLVER_ISLAND=1: 木ごとのブロックGauss-Seidelソルバ
     int island_W = 64;
     mx::array island_tab = mx::zeros({1});
@@ -1481,9 +1482,11 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         // iterationsが多いモデルはCPUが収束するので始点に依らず、GPUは上限(3回)で打ち切るため衝突直後などでwarmstart(qacc_smooth始点)の方が収束が遅く、有効にすると悪化する(flag_gravity_on等)。
         ctx->solver_warmstart = !(m.opt.disableflags & DisableBit::WARMSTART) && mkx_kernels::solver_use_shared(m.nv) && !is_rk4 && si >= std::max(m.opt.iterations, 1) && !(getenv("MJMLX_SOLVER_WARMSTART") && atoi(getenv("MJMLX_SOLVER_WARMSTART")) == 0);
         if (ctx->solver_island) {
+            ctx->isl_warm = fast_flag("MJMLX_ISL_WARM");
+            ctx->solver_warmstart = ctx->isl_warm;
             const char* wv = getenv("MJMLX_ISL_W"); const char* iv = getenv("MJMLX_ISL_ITERS");
             ctx->island_W = wv ? atoi(wv) : std::clamp(1 << (32 - __builtin_clz((unsigned)std::max(isl_shape.nt - 1, 1))), 64, 256);  // 1スレッド=1本の木。木の数以上の2冪(64〜256)にすると木が多いシーンでsolverが速い(木201本: 64スレッドの19.6msが256で11.5ms)
-            ctx->solver_kernel = mkx_kernels::make_island_solver_kernel(isl_shape, m.nbody, m.nv, m.nq, m.opt.timestep, refsafe, m.opt.impratio, iv ? atoi(iv) : 12, ctx->solver_nlim, ctx->solver_nfl, ctx->solver_neq, ctx->limits.max_con, ctx->island_W, getenv("MJMLX_ISL_OMEGA") ? (float)atof(getenv("MJMLX_ISL_OMEGA")) : 0.3f, getenv("MJMLX_ISL_TOL") ? (float)atof(getenv("MJMLX_ISL_TOL")) : 4e-3f);
+            ctx->solver_kernel = mkx_kernels::make_island_solver_kernel(isl_shape, m.nbody, m.nv, m.nq, m.opt.timestep, refsafe, m.opt.impratio, iv ? atoi(iv) : 12, ctx->solver_nlim, ctx->solver_nfl, ctx->solver_neq, ctx->limits.max_con, ctx->island_W, getenv("MJMLX_ISL_OMEGA") ? (float)atof(getenv("MJMLX_ISL_OMEGA")) : 0.3f, getenv("MJMLX_ISL_TOL") ? (float)atof(getenv("MJMLX_ISL_TOL")) : 4e-3f, ctx->isl_warm);
         } else
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
             m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0, ctx->solver_sparse);  // ABL_*: 計測用(物理が変わる)
@@ -1573,6 +1576,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
     m.init_cache();
     auto ctx = build_context(m, solver_iterations_override, env_rand, mocap, cfrc_wrench, eq_toggle, {max_con, max_efc, cg_iters}, sleep_tol, sleep_steps);
     if (warmstart_out) *warmstart_out = ctx->solver_warmstart;
+    if (owner) const_cast<BatchedSim*>(static_cast<const BatchedSim*>(owner))->isl_ws = ctx->isl_warm;
     if (sleep_slots_out) *sleep_slots_out = ctx->sleep_slots;
     if (mocap && !ctx->kin_kernel) throw std::runtime_error("mocap needs the GPU kinematics kernel");
     if (env_rand && !ctx->uses_gpu_forward) throw std::runtime_error("domain_rand needs the GPU forward kernel (the model must have collision pairs)");
@@ -1735,6 +1739,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
             mx::array ten_flat = mx::zeros({1});  // forwardのten_out(implicitのtendon経由Dに使う)
             mx::array solver_qacc = mx::zeros({1});
             bool have_solver_qacc = false;
+            std::optional<mx::array> isl_ws_next;
             // touchセンサがあるときだけ接触配列(collision/solverの出力)をstepの出力に足す(無ければ追加コストなし)
             const BatchedSim* bsim = static_cast<const BatchedSim*>(owner);
             const bool want_con = bsim && bsim->sensor && sensor_needs_contacts(*bsim->sensor);
@@ -1874,13 +1879,14 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                                 if (rf & mkx_kernels::DR_JOINT_LIMIT) solver_in.push_back(ctx->er->jlsr_a);
                                 if (rf & mkx_kernels::DR_INVWEIGHT) { solver_in.push_back(ctx->er->body_iw); solver_in.push_back(ctx->er->mass_a); }
                             }
-                            if (ctx->solver_warmstart) solver_in.push_back(mx::astype(mx::flatten(state[3]), mx::float32));  // 前stepのqacc(SoA)
+                            if (ctx->solver_warmstart && !ctx->isl_warm) solver_in.push_back(mx::astype(mx::flatten(state[3]), mx::float32));  // 前stepのqacc(SoA)
                             if (ctx->block_m_size > 0) solver_in.push_back(ctx->block_m_dof_tab);
                             if (ctx->solver_sparse) solver_in.push_back(ctx->solver_pair_dofs);
                             if (ctx->solver_island) solver_in.push_back(ctx->island_tab);
+                            if (ctx->isl_warm) solver_in.push_back(mx::astype(mx::flatten(state[3]), mx::float32));
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
-                                mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * ctx->limits.max_con * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
+                                mx::fast::kernel_shapes(ctx->isl_warm ? std::vector<mx::Shape>{{B * nv}, {B * scratch_sz}, {B * ctx->limits.max_con * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}, {B * ctx->limits.max_con * 8}} : std::vector<mx::Shape>{{B * nv}, {B * scratch_sz}, {B * ctx->limits.max_con * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
                                 ctx->solver_island ? std::array<uint32_t, 3>{static_cast<uint32_t>(B * ctx->island_W), 1, 1} : std::array<uint32_t, 3>{static_cast<uint32_t>(B * nv), 1, 1}, ctx->solver_island ? std::array<uint32_t, 3>{static_cast<uint32_t>(ctx->island_W), 1, 1} : std::array<uint32_t, 3>{static_cast<uint32_t>(nv), 1, 1}
                             );
                             // shapeは毎step固定のため永続化(issue #14)。
@@ -1889,7 +1895,9 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             MX_MARK_PERSISTENT(solver_raw[2], owner);
                             MX_MARK_PERSISTENT(solver_raw[3], owner);
                             MX_MARK_PERSISTENT(solver_raw[4], owner);
+                            // ws_out(接触力のwarm start)は次stepの入力になるので、永続化(同じバッファの使い回し)しない: 読みと書きが同じバッファになってしまう
                             solver = mx::fast::kernel_outputs(solver_raw);
+                            if (ctx->isl_warm) isl_ws_next = solver[5];
                             if (ctx->keep_scratch) {  // 評価済みの分は手放し、まだ評価前(syncまで溜まっている)stepの出力だけ握る
                                 auto& ka = ctx->keep_alive;
                                 ka.erase(std::remove_if(ka.begin(), ka.end(), [](const mx::array& a) { return a.node()->evaluated; }), ka.end());
@@ -2019,7 +2027,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                 out.push_back(con_cnt_o ? *con_cnt_o : mx::zeros({0}));
                 out.push_back(con_fn_o ? *con_fn_o : mx::zeros({0}));
             }
-            if (ctx->solver_warmstart) out.push_back(have_solver_qacc ? solver_qacc : mx::zeros({B * nv}));  // 次stepのqacc_prev(位置固定のため必ず末尾)
+            if (ctx->solver_warmstart) out.push_back(ctx->isl_warm ? (isl_ws_next ? *isl_ws_next : mx::zeros({B * ctx->limits.max_con * 8})) : have_solver_qacc ? solver_qacc : mx::zeros({B * nv}));  // 次stepのqacc_prev(位置固定のため必ず末尾)
             if (ctx->sleep_slots > 0) out.push_back(sleep_next ? *sleep_next : sleep_in);  // 次stepのsleep状態(sleepの印を出せない経路では今の状態のまま)
             return out;
         };
@@ -2393,7 +2401,7 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 config->sleep_tolerance > 0.0f ? config->sleep_tolerance : (getenv("MJMLX_SLEEP_TOL") ? (float)atof(getenv("MJMLX_SLEEP_TOL")) : 0.0f),
                 config->sleep_steps > 0 ? config->sleep_steps : (getenv("MJMLX_SLEEP_STEPS") ? atoi(getenv("MJMLX_SLEEP_STEPS")) : 25), &handle->sim.sleep_slots);
             if (handle->sim.sleep_slots > 0) handle->sim.sleep_state = mx::zeros({2 * handle->sim.sleep_slots * B});
-            if (handle->sim.solver_warmstart) handle->sim.qacc_prev = mx::zeros({B * model->model.nv});
+            if (handle->sim.solver_warmstart) handle->sim.qacc_prev = mx::zeros({B * (handle->sim.isl_ws ? handle->sim.max_contacts * 8 : model->model.nv)});
             handle->mj_model = model->mj_model;
             handle->sim.sensor = mjmlx::make_sensor_ctx(model->mj_model, B);
             mjmlx::setup_activation(handle->sim, model->model);
@@ -2994,6 +3002,7 @@ static void ws_reset(mjmlx::BatchedSim& s, const int* mask) {
     std::vector<float> keep(B);
     for (int i = 0; i < B; i++) keep[i] = mask[i] ? 0.0f : 1.0f;
     auto k = mx::reshape(mx::array(keep.data(), {B}, mx::float32), {1, B});
+    if (s.isl_ws) { s.qacc_prev = mx::flatten(mx::where(mx::greater(mx::reshape(k, {B, 1}), mx::array(0.5f)), mx::reshape(s.qacc_prev, {B, s.max_contacts * 8}), mx::array(0.0f))); return; }
     s.qacc_prev = mx::flatten(mx::where(mx::greater(k, mx::array(0.5f)), mx::reshape(s.qacc_prev, {nv, B}), mx::array(0.0f)));
 }
 

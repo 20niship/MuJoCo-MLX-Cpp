@@ -25,7 +25,7 @@ inline int island_scratch_floats(const IslandShape& s, int max_con, int nfl, int
   return island_env_stride(s, nrec);
 }
 
-inline mkx::fast::Kernel<> make_island_solver_kernel(const IslandShape& sh, int nb, int nv, int nq, float timestep, bool refsafe, float impratio, int iters, int nlim, int nfl, int neq, int max_con, int W, float omega = 1.0f, float tol = 0.0f) {
+inline mkx::fast::Kernel<> make_island_solver_kernel(const IslandShape& sh, int nb, int nv, int nq, float timestep, bool refsafe, float impratio, int iters, int nlim, int nfl, int neq, int max_con, int W, float omega = 1.0f, float tol = 0.0f, bool warm = false) {
   const int nd = sh.nd, nt = sh.nt, rs = sh.rs(), chs = sh.chs();
   const int nrec = max_con + nfl + nlim + neq;
   const int S_REC = 0, S_CHOL = nrec * rs, S_LST = S_CHOL + nt * chs;
@@ -34,9 +34,10 @@ inline mkx::fast::Kernel<> make_island_solver_kernel(const IslandShape& sh, int 
 
   std::ostringstream h;
   h << "const int NV = " << nv << ";\nconst int NB = " << nb << ";\nconst int NQ = " << nq << ";\nconst int NT = " << nt << ";\nconst int ND = " << nd << ";\nconst int CHS = " << chs << ";\n"
-    << "layout(std430, binding = " << (int)16 + 1 << ") buffer BUF_scr4 { vec4 scr4[]; };\n"
+    << "layout(std430, binding = " << (int)16 + 1 + (warm ? 1 : 0) << ") buffer BUF_scr4 { vec4 scr4[]; };\n"
     << "const int RS = " << rs << ";\nconst int WG = " << W << ";\nconst int MAX_CON = " << max_con << ";\nconst int NFL = " << nfl << ";\nconst int NLIM = " << nlim << ";\nconst int NEQ = " << neq << ";\n"
     << "const int NIT = " << iters << ";\nconst int S_REC = " << S_REC << ";\nconst int S_CHOL = " << S_CHOL << ";\nconst int S_LST = " << S_LST << ";\n"
+    << "const int WSE = " << max_con * 8 << ";\n"
     << "const float TOL = " << F(tol) << ";\nconst float OMEGA = " << F(omega) << ";\nconst float IMPRATIO = " << F(impratio) << ";\nconst float TIMESTEP = " << F(timestep) << ";\n"
     // 質量行列ブロックのコレスキー(下三角パック、L(i,j)=L[i(i+1)/2+j])
     << R"GLSL(
@@ -175,6 +176,69 @@ shared int s_chg[3];
     }
     stage1 = t + "}\n";
   }
+  // warm start: 前stepの接触力(世界系)を、同じペア・近い接触点の接触の初期値にする。ws_in/ws_outはenvごとにMAX_CON個x8 float([ペア+1,点xyz,力xyz,(先頭のみ[7]=前stepの接触数)])
+  std::string warm_load, warm_pre, warm_store;
+  if (warm) {
+    warm_load = R"GLSL(
+            {
+                int np = min(int(ws_in[bid*uint(WSE) + 7u]), MAX_CON);
+                float pid1 = contact_data_in[cio+7] + 1.0f;
+                int j = np > 0 ? u % np : 0;
+                for (int k = 0; k < np; k++) {
+                    uint wo = bid*uint(WSE) + uint(j*8);
+                    if (ws_in[wo] == pid1) {
+                        vec3 dp = vec3(ws_in[wo+1u], ws_in[wo+2u], ws_in[wo+3u]) - cp;
+                        if (dot(dp, dp) < 1e-4f) {
+                            vec3 fw = vec3(ws_in[wo+4u], ws_in[wo+5u], ws_in[wo+6u]);
+                            f0 = vec3(dot(fw, nn), dot(fw, tt1), dot(fw, tt2));
+                            break;
+                        }
+                    }
+                    if (++j >= np) j = 0;
+                }
+                if (f0.x <= 0.0f) f0 = vec3(0.0f);
+                else if (cone) { float sc = length(vec2(f0.y / pr0, f0.z / pr1)); if (sc > f0.x) { float kk = f0.x / sc; f0.y *= kk; f0.z *= kk; } }
+                else f0 = vec3(f0.x, 0.0f, 0.0f);
+            }
+)GLSL";
+    warm_pre = R"GLSL(
+for (int t = tid; t < NT; t += WG) {
+    int a = s_start[t], b = s_start[t+1];
+    if (a == b) continue;
+)GLSL" + mv_load + R"GLSL(
+    for (int e = a; e < b; e++) {
+        int ent = int(SC(LSTB + uint(e)));
+        int u = ent >> 1, sd = ent & 1;
+        uint r4 = RECB(REC_OF(u)) >> 2;
+        if (sd != int(scr4[r4].w)) continue;
+        vec3 f = scr4[r4+1].xyz;
+        if (f.x == 0.0f) continue;
+        int dn = int(sd == 0 ? scr4[r4+4].w : scr4[r4+6].z);
+        apply_j(r4 + uint((R_J + (sd == 0 ? 0 : 3*ND/2)) >> 2), dn >> 5, dn & 31, f, Mv);
+    }
+}
+)GLSL";
+    warm_store = R"GLSL(
+for (int u = tid; u < ncon; u += WG) {
+    int cio = int(bid) * MAX_CON * 8 + u * 8;
+    uint r4 = RECB(u) >> 2;
+    uint wo = bid*uint(WSE) + uint(u*8);
+    if (scr4[r4].x > 0.5f) {
+        vec3 nn = vec3(contact_data_in[cio+3], contact_data_in[cio+4], contact_data_in[cio+5]);
+        vec3 tt1;
+        if (abs(nn.z) < 0.999f) tt1 = cross(nn, vec3(0,0,1)); else tt1 = cross(nn, vec3(0,1,0));
+        float tl = length(tt1); tt1 = tl > 1e-12f ? tt1 / tl : vec3(0,0,1);
+        vec3 tt2 = cross(nn, tt1);
+        vec3 f = scr4[r4+1].xyz;
+        vec3 fw = f.x*nn + f.y*tt1 + f.z*tt2;
+        ws_out[wo] = contact_data_in[cio+7] + 1.0f;
+        ws_out[wo+1u] = contact_data_in[cio]; ws_out[wo+2u] = contact_data_in[cio+1]; ws_out[wo+3u] = contact_data_in[cio+2];
+        ws_out[wo+4u] = fw.x; ws_out[wo+5u] = fw.y; ws_out[wo+6u] = fw.z;
+    } else ws_out[wo] = 0.0f;
+}
+if (tid == 0) ws_out[bid*uint(WSE) + 7u] = float(ncon);
+)GLSL";
+  }
   std::string stage2;
   {
     // 側sdのJ(配列J、tr/nは定義済み)から J M^-1 を作り、Aへ足し込み、記録へJとMを書く
@@ -269,6 +333,7 @@ shared int s_chg[3];
                 R1 = r_n / IMPRATIO; R2 = R1 * (fri0*fri0)/(s2*s2);
                 pr0 = fri0; pr1 = s2;
             }
+)GLSL" << warm_load << R"GLSL(
         }
     } else {
         int q = u - ncon;
@@ -334,6 +399,7 @@ shared int s_chg[3];
     stage2 = c.str();
   }
 
+
   std::ostringstream s;
   s << R"GLSL(
 uint bid = gl_WorkGroupID.x;
@@ -370,6 +436,7 @@ for (int u = tid; u < nrec_u; u += WG) {
     float aref0 = 0.0f, aref1 = 0.0f, aref2 = 0.0f;
     float R0 = 0.0f, R1 = 0.0f, R2 = 0.0f;
     float pr0 = 0.0f, pr1 = 0.0f, pr2 = 0.0f;
+    vec3 f0 = vec3(0.0f);
     float A[9];
     for (int i = 0; i < 9; i++) A[i] = 0.0f;
 )GLSL" << stage2 << R"GLSL(
@@ -386,7 +453,7 @@ for (int u = tid; u < nrec_u; u += WG) {
         ai[0] = 1.0f / (A[0] + R0); ai[1] = 0.0f; ai[2] = 0.0f; ai[3] = 0.0f; ai[4] = 0.0f; ai[5] = 0.0f;
     }
     uint r4 = rb >> 2;
-    scr4[r4+1] = vec4(0.0f, 0.0f, 0.0f, pr0);
+    scr4[r4+1] = vec4(f0, pr0);
     scr4[r4+2] = vec4(0.0f, 0.0f, 0.0f, pr1);
     scr4[r4+3] = vec4(aref0, aref1, aref2, pr2);
     scr4[r4+4] = vec4(R0, R1, R2, float(e1*32 + n1));
@@ -418,6 +485,7 @@ for (int t = tid; t < NT; t += WG) {
 barrier(); memoryBarrierBuffer();
 
 // ---- 段4: PGS反復 ----
+)GLSL" << warm_pre << R"GLSL(
 for (int it = 0; it < NIT; it++) {
     float chg = 0.0f;
     if (tid == 0) s_chg[(it+1)%3] = 0;  // 次の反復の変化量。3つ回して、前の反復の判定読みと衝突しないようにする
@@ -507,10 +575,13 @@ for (int u = tid; u < ncon; u += WG) {
     contact_fn_out[bid * uint(MAX_CON) + uint(u)] = scr4[r4].x > 0.5f ? scr4[r4+1].x : 0.0f;
 }
 if (tid == 0) overflow_out[bid] = 0.0f;
-)GLSL";
+)GLSL" << warm_store;
   std::string body = s.str();
   std::vector<std::string> in_names = {"qM_in", "qfrc_smooth_in", "cdof_in", "subtree_com_in", "qvel_in", "contact_data_in", "contact_count_in", "pair_props", "body_dof_masks_buf", "body_rootid_buf", "qpos_in", "lim_tab", "fric_tab", "eq_tab", "mtab", "isl_tab"};
-  return mkx::fast::compute_kernel("mjmlx_island_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, body, header + helpers);
+  if (warm) in_names.push_back("ws_in");
+  std::vector<std::string> out_names = {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"};
+  if (warm) out_names.push_back("ws_out");
+  return mkx::fast::compute_kernel("mjmlx_island_solver", in_names, out_names, body, header + helpers);
 }
 
 }  // namespace mjmlx::mkx_kernels
