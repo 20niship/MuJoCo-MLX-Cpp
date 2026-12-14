@@ -414,7 +414,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
   }
 
   std::ostringstream ss;
-  if(par) { header = "shared int PL_CNT[" + std::to_string(par_lanes) + "];\nshared int PL_DET[" + std::to_string(par_lanes) + "];\nshared vec3 GP[" + std::to_string(ng) + "];\n" + header; ss << "int lane = int(gl_LocalInvocationID.x);\n"; }
+  if(par) { header = "shared int PL_CNT[" + std::to_string(par_lanes) + "];\nshared int PL_DET[" + std::to_string(par_lanes) + "];\nshared vec3 GP[" + std::to_string(ng) + "];\nshared int QN;\nshared int QP[512];\n" + header; ss << "int lane = int(gl_LocalInvocationID.x);\n"; }
   ss << (par ? "uint bid = gl_WorkGroupID.x;\nuint NBATCH = gl_NumWorkGroups.x;\n" : "uint bid = gl_GlobalInvocationID.x;\nuint NBATCH = gl_NumWorkGroups.x * gl_WorkGroupSize.x;\n")
      << "const int NG = " << ng << ";\n"
      << "const int NUM_PAIRS = " << nloop << ";\n"
@@ -433,7 +433,7 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
      << (geom_slot && skip_fast ? "bool ZG[NG];\nfor (int g = 0; g < NG; g++) { int s_ = SLP_G[g]; ZG[g] = s_ == -2 || (s_ >= 0 && sleep_in[uint(s_)*NBATCH+bid] > 0.5); }\n\n" : std::string())
      << "const int PAIR_STRIDE = 6;\n\n"
      // geomの位置は全ペアで繰り返し使うので、最初に1回だけ(独立なloadをまとめて発行して)ローカルへ読む
-     << (par ? "for (int g = lane; g < NG; g += " + std::to_string(par_lanes) + ") GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);\nbarrier();\n\n"  // レーンで分担して共有メモリへ(全レーンが全geomを読むと同じ読み込みがレーン数倍になる)
+     << (par ? "if (lane == 0) QN = 0;\nfor (int g = lane; g < NG; g += " + std::to_string(par_lanes) + ") GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);\nbarrier();\n\n"  // レーンで分担して共有メモリへ(全レーンが全geomを読むと同じ読み込みがレーン数倍になる)
             : std::string("vec3 GP[NG];\nfor (int g = 0; g < NG; g++) GP[g] = vec3(geom_xpos[uint(g*3)*NBATCH+bid], geom_xpos[uint(g*3+1)*NBATCH+bid], geom_xpos[uint(g*3+2)*NBATCH+bid]);\n\n"));
 
   // 球-球/球-カプセル/カプセル-カプセルの解析接触は、該当ペアがあるモデルだけシェーダに含める(無ければ従来と同じGLSL)。
@@ -829,6 +829,8 @@ for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {
             if (msl_len(dir) < 1e-12f) dir = vec3(1,0,0);
         }
 
+        bool defer_ = false;
+        MJMLX_DEFER_HOOK
         if (!gjk_overlap) {
             vec3 p0=sdiff[0], p1=(sn>=2)?sdiff[1]:sdiff[0];
             vec3 seg=p1-p0; float seg_sq=msl_dot(seg,seg);
@@ -844,7 +846,7 @@ for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {
                 c_norm[0]=n.x;c_norm[1]=n.y;c_norm[2]=n.z;
                 c_dist=gap_d; has_contact=true;
             }
-        } else {
+        } else if (!defer_) {
             float bw=1e30f; vec3 bn=vec3(0,0,1),bpa,bpb;
             const float D=0.577350269f;
             vec3 sd[14]=vec3[](vec3(1,0,0),vec3(-1,0,0),vec3(0,1,0),vec3(0,-1,0),vec3(0,0,1),vec3(0,0,-1),
@@ -882,7 +884,7 @@ for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {
         //GJK_END
         // 貫入側は本物のEPAで法線・深さ・接触点を求める(上の14方向探索は粗く、平らな面の接触点が面の端に飛んで横向きのトルクを生んでいた)。
         // GJKの最終四面体から多面体を広げ、原点に最も近い面が動かなくなったら、その面上の重心座標で両geom上の最近点を出す。退化したら上の結果のまま。
-        if (gjk_overlap) {
+        if (gjk_overlap && !defer_) {
             vec3 ev[24], eA[24], eB[24];
             int ef[144];
             vec3 efn[48]; float efd[48];
@@ -974,7 +976,11 @@ PAR_TAIL
   {
     auto rep1 = [&](const std::string& a, const std::string& b) { size_t q = body.find(a); if(q == std::string::npos) throw std::logic_error("mjmlx collision: " + a); body.replace(q, a.size(), b); };
     if(par) {
-      rep1("P0_", "lane"); rep1("PSTEP_", std::to_string(par_lanes));
+      // GJKで貫入と分かったペア(EPAが重い)は共有メモリの待ち行列に積み、全ペアの走査後に全レーンで均等に分けてEPAを回す(1レーンだけEPAで他が遊ぶワープ内の偏りをなくす)。
+      { size_t q = body.find("for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {"); if(q == std::string::npos) throw std::logic_error("mjmlx collision: loop");
+        body.replace(q, 47, "for (int ph_ = 0; ph_ < 2; ph_++) {\n if (ph_ == 1) { memoryBarrierShared(); barrier(); }\n int nit_ = ph_ == 0 ? NUM_PAIRS : min(QN, 512);\n for (int it_ = lane; it_ < nit_; it_ += " + std::to_string(par_lanes) + ") {\n int p = ph_ == 0 ? it_ : QP[it_];");
+        size_t h = body.find("MJMLX_DEFER_HOOK"); body.replace(h, 16, "if (gjk_overlap && ph_ == 0) { int q_ = atomicAdd(QN, 1); if (q_ < 512) { QP[q_] = p; defer_ = true; } }"); }
+      rep1("PAR_TAIL", "}\nPAR_TAIL");
       rep1("PAR_TAIL", "PL_CNT[lane] = ncon; PL_DET[lane] = ndet;\nmemoryBarrierBuffer(); barrier();\n"
         "int off_ = 0, tot_ = 0, det_ = 0;\n"
         "for (int i_ = 0; i_ < " + std::to_string(par_lanes) + "; i_++) { if (i_ < lane) off_ += PL_CNT[i_]; tot_ += PL_CNT[i_]; det_ += PL_DET[i_]; }\n"
@@ -983,6 +989,7 @@ PAR_TAIL
         "if (lane == 0) { int fin_ = min(tot_, FMAX); contact_count[bid] = float(fin_); contact_overflow[bid] = float(det_ - fin_); }");
     } else {
       rep1("int p = P0_; p < NUM_PAIRS; p += PSTEP_", "int p = 0; p < NUM_PAIRS; p++");
+      rep1("MJMLX_DEFER_HOOK", "");
       rep1("PAR_TAIL", "contact_count[bid] = float(ncon);\ncontact_overflow[bid] = float(ndet - ncon);");
     }
   }
