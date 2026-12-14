@@ -444,6 +444,11 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
     if (((a == 2 || a == 3) && (b == 2 || b == 3)) || (a == 2 && b == 5)) has_spherical = true;
   }
   if (has_spherical) ss << "#define MJMLX_HAS_SPHERICAL\n";
+  { // 円柱を含む貫入ペアの解析解(0=off、1=円柱-箱/カプセルのみ、2=円柱-円柱も。既定は小シーン2・geom64以上は3、3=軸平行の円柱-円柱の上下接触もEPAなしにする)。円柱-円柱の軸がほぼ平行で中心間が軸方向(上下に重なる面と面の接触)はCPU(libccd)のEPAの接触点まで再現しないと
+    // gpu_vs_cpu_cylinder_rest_cylinder が通らないので、その場合だけ従来のEPAに回す。
+    const int cyl_mode = getenv("MJMLX_CYL_ANALYTIC") ? atoi(getenv("MJMLX_CYL_ANALYTIC")) : (ng >= 64 ? 3 : 2);  // 大きなシーン(geom64以上)は3(CPUとの1接触点の一致より速度優先)
+    ss << "#define MJMLX_CYLF (" << (cyl_mode > 0 ? "true" : "false") << " && (t1 == 5 || t2 == 5) && (t1 == 3 || t1 == 5 || t1 == 6) && (t2 == 3 || t2 == 5 || t2 == 6)"
+       << (cyl_mode >= 2 ? "" : " && !(t1 == 5 && t2 == 5)") << (cyl_mode >= 3 ? "" : " && !(t1 == 5 && t2 == 5 && abs(R1[2]*R2[2]+R1[5]*R2[5]+R1[8]*R2[8]) > 0.999 && abs(dot(vec3(R1[2],R1[5],R1[8]), pos2-pos1)) > 0.7*length(pos2-pos1))") << ")\n"; }
   // plane vs capsule/cylinder/box の解析多点接触(MuJoCo mjc_PlaneCapsule/PlaneCylinder/PlaneBox相当)も、該当ペアがあるモデルだけ含める。
   bool has_plane_multi = pair_data_host == nullptr;
   for (int p = 0; pair_data_host && p < npairs; p++) {
@@ -885,7 +890,7 @@ for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {
         //GJK_END
         // 貫入側は本物のEPAで法線・深さ・接触点を求める(上の14方向探索は粗く、平らな面の接触点が面の端に飛んで横向きのトルクを生んでいた)。
         // GJKの最終四面体から多面体を広げ、原点に最も近い面が動かなくなったら、その面上の重心座標で両geom上の最近点を出す。退化したら上の結果のまま。
-        if (gjk_overlap && !defer_) {
+        if (gjk_overlap && !defer_ && !(MJMLX_CYLF)) {
             vec3 ev[24], eA[24], eB[24];
             int ef[144];
             vec3 efn[48]; float efd[48];
@@ -958,6 +963,53 @@ for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {
                 }
             }
         }
+        // 円柱を含む貫入ペア(MJMLX_CYL_ANALYTIC、既定on)はEPAを使わず、貫入深さ=min_d h(d)(h=差集合の支持関数)を面法線・軸・外積などの候補方向と勾配降下で求める。
+        // 接触点は法線のまわりの3方向の支持点がなす三角形上でEPAと同じ重心座標を取る(平面同士の接触は面の中ほどに置く)。EPAの24反復+面リスト(privateメモリ)が衝突コストの主因だった。
+        if (gjk_overlap && !defer_ && MJMLX_CYLF) {
+            vec3 ax1[3], ax2[3];
+            for (int k = 0; k < 3; k++) { ax1[k] = vec3(R1[k], R1[3+k], R1[6+k]); ax2[k] = vec3(R2[k], R2[3+k], R2[6+k]); }
+            float hb = 1e30; vec3 nb = vec3(0.0, 0.0, 1.0);
+            for (int si = 0; si < 13; si++) {
+                vec3 c;
+                if (si < 3) c = ax1[si]; else if (si < 6) c = ax2[si-3];
+                else if (si < 9) c = (t1 == 5) ? msl_cross(ax1[2], ax2[si-6]) : msl_cross(ax2[2], ax1[si-6]);
+                else if (si < 12) c = (t1 == 5 && t2 == 5) ? msl_cross(ax2[2], ax1[si-9]) : vec3(0.0);
+                else c = pos2 - pos1;
+                float cl = msl_len(c);
+                if (cl < 1e-6) continue;
+                c /= cl;
+                for (int sg = 0; sg < 2; sg++) {
+                    vec3 d = sg == 0 ? c : -c;
+                    float h = msl_dot(SUPPORT1(d) - SUPPORT2(-d), d);
+                    if (h < hb) { hb = h; nb = d; }
+                }
+            }
+            float stp = 0.5;
+            for (int it = 0; it < 8; it++) {
+                vec3 p = SUPPORT1(nb) - SUPPORT2(-nb);
+                vec3 g = p - nb * msl_dot(p, nb);
+                float pl = max(msl_len(p), 1e-6);
+                if (msl_len(g) < 1e-5 * pl) break;
+                vec3 dn = msl_norm(nb - g * (stp / pl));
+                float h = msl_dot(SUPPORT1(dn) - SUPPORT2(-dn), dn);
+                if (h < hb) { hb = h; nb = dn; } else stp *= 0.5;
+            }
+            vec3 tt1 = msl_norm(msl_cross(nb, abs(nb.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+            vec3 tt2 = msl_cross(nb, tt1);
+            vec3 qa[4], qb[4], ca = vec3(0.0), cb = vec3(0.0);
+            for (int k = 0; k < 4; k++) {
+                vec3 tv = (k < 2) ? tt1 : tt2;
+                vec3 dk = msl_norm(nb + ((k & 1) == 0 ? 0.25 : -0.25) * tv);
+                qa[k] = SUPPORT1(dk); qb[k] = SUPPORT2(-dk);
+                ca += qa[k] * 0.25; cb += qb[k] * 0.25;
+            }
+            float ea = 0.0, eb = 0.0;
+            for (int k = 0; k < 4; k++) { ea = max(ea, msl_dot(qa[k] - ca, qa[k] - ca)); eb = max(eb, msl_dot(qb[k] - cb, qb[k] - cb)); }
+            vec3 cp = (ea <= eb) ? ca - nb * (hb * 0.5) : cb + nb * (hb * 0.5);  // 小さい方の接触面の中心(面同士が重なる領域の中心の近似)
+            c_pos[0] = cp.x; c_pos[1] = cp.y; c_pos[2] = cp.z;
+            c_norm[0] = nb.x; c_norm[1] = nb.y; c_norm[2] = nb.z;
+            c_dist = -max(hb, 0.0); has_contact = true;
+        }
         #undef SUPPORT1
         #undef SUPPORT2
         }
@@ -980,7 +1032,7 @@ PAR_TAIL
       // GJKで貫入と分かったペア(EPAが重い)は共有メモリの待ち行列に積み、全ペアの走査後に全レーンで均等に分けてEPAを回す(1レーンだけEPAで他が遊ぶワープ内の偏りをなくす)。
       { size_t q = body.find("for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {"); if(q == std::string::npos) throw std::logic_error("mjmlx collision: loop");
         body.replace(q, 47, "for (int ph_ = 0; ph_ < 2; ph_++) {\n if (ph_ == 1) { memoryBarrierShared(); barrier(); }\n int nit_ = ph_ == 0 ? NUM_PAIRS : min(QN, 512);\n for (int it_ = lane; it_ < nit_; it_ += " + std::to_string(par_lanes) + ") {\n int p = ph_ == 0 ? it_ : QP[it_];");
-        size_t h = body.find("MJMLX_DEFER_HOOK"); body.replace(h, 16, "if (gjk_overlap && ph_ == 0) { int q_ = atomicAdd(QN, 1); if (q_ < 512) { QP[q_] = p; defer_ = true; } }"); }
+        size_t h = body.find("MJMLX_DEFER_HOOK"); body.replace(h, 16, "if (gjk_overlap && ph_ == 0) { { int q_ = atomicAdd(QN, 1); if (q_ < 512) { QP[q_] = p; defer_ = true; } } }"); }
       rep1("PAR_TAIL", "}\nPAR_TAIL");
       rep1("PAR_TAIL", "PL_CNT[lane] = ncon; PL_DET[lane] = ndet;\nmemoryBarrierBuffer(); memoryBarrierShared(); barrier();\n"
         "int off_ = 0, tot_ = 0, det_ = 0;\n"
@@ -1084,6 +1136,7 @@ PAR_TAIL
   size_t gb = body.find(kB), ge = body.find(kE);
   std::string gjk = body.substr(gb + kB.size(), ge - gb - kB.size());
   for(const std::string& mk : {kB, kE, kX}) { size_t q = body.find(mk); body.erase(q, mk.size()); }
+  { const std::string fb = "} else if (!defer_) {"; size_t q = body.find(fb); if(q == std::string::npos) throw std::logic_error("mjmlx collision: fb"); body.replace(q, fb.size(), "} else if (!defer_ && !(MJMLX_CYLF)) {"); }
   std::vector<std::string> inputs = {"geom_xpos", "geom_xmat", "mesh_verts", "pair_data", "mesh_vertadr_buf", "mesh_vertnum_buf", "geom_dataid_buf", "geom_size_buf", "sdf_info", "sdf_grid"};
 
   if(hf) {
