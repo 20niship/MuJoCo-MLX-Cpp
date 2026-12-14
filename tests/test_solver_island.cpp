@@ -1,4 +1,4 @@
-// MJMLX_SOLVER_ISLAND=1(木ごとのブロックPGS)が、従来のNewtonソルバと近い結果になり、箱が床にめり込まず発散しないこと。PGSは反復解なので厳密一致ではなく緩い許容(楕円錐のみ対応)。
+// 既定(自由関節14個以上で自動on: 木ごとのブロックPGS=islandソルバ)が、従来のNewtonソルバ(MjmlxBatchedConfig.legacy=1)と近い結果になり、箱が床にめり込まず発散しないこと。PGSは反復解なので厳密一致ではなく緩い許容(楕円錐のみ対応)。
 #include "test_utils.h"
 #include <algorithm>
 #include <cmath>
@@ -17,14 +17,11 @@ static std::string scene(const char* cone) {
 }
 
 static std::vector<float> run(bool island, const char* cone, int steps, int* nvout) {
-    setenv("MJMLX_TREE_PAR", "1", 1);
-    setenv("MJMLX_BLOCK_M", "1", 1);
-    setenv("MJMLX_SOLVER_ISLAND", island ? "1" : "0", 1);
     auto* model = mjmlx_load_model_from_string(scene(cone).c_str());
     if (!model) { printf("FAIL: load\n"); exit(1); }
     const auto info = mjmlx_model_info(model);
     MjmlxBatchedConfig cfg = {};
-    cfg.num_envs = 3; cfg.use_gpu = 1; cfg.integrator = MJMLX_INTEGRATOR_EULER;
+    cfg.legacy = island ? 0 : 1; cfg.num_envs = 3; cfg.use_gpu = 1; cfg.integrator = MJMLX_INTEGRATOR_EULER;
     auto* sim = mjmlx_batched_create(model, &cfg);
     const int B = 3, nq = info.nq, nv = info.nv, nu = info.nu;
     *nvout = nv;

@@ -314,30 +314,6 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    add_executable(test_sleep_skip tests/test_sleep_skip.cpp)
-    target_link_libraries(test_sleep_skip PRIVATE mjmlx mujoco_imported tensor_backend)
-    target_include_directories(test_sleep_skip PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    add_executable(test_tree_par tests/test_tree_par.cpp)
-    target_link_libraries(test_tree_par PRIVATE mjmlx mujoco_imported tensor_backend)
-    target_include_directories(test_tree_par PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    add_executable(test_vram_fix tests/test_vram_fix.cpp)
-    target_link_libraries(test_vram_fix PRIVATE mjmlx mujoco_imported tensor_backend)
-    target_include_directories(test_vram_fix PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    add_executable(test_solver_sparse tests/test_solver_sparse.cpp)
-    target_link_libraries(test_solver_sparse PRIVATE mjmlx mujoco_imported tensor_backend)
-    target_include_directories(test_solver_sparse PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
     add_executable(test_solver_island tests/test_solver_island.cpp)
     target_link_libraries(test_solver_island PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_solver_island PRIVATE
@@ -347,24 +323,6 @@ if(MJMLX_BUILD_TESTS)
     add_executable(test_solver_island_sensor tests/test_solver_island_sensor.cpp)
     target_link_libraries(test_solver_island_sensor PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_solver_island_sensor PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    add_executable(test_coll_broadphase tests/test_coll_broadphase.cpp)
-    target_link_libraries(test_coll_broadphase PRIVATE mjmlx mujoco_imported tensor_backend)
-    target_include_directories(test_coll_broadphase PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    add_executable(test_coll_awake tests/test_coll_awake.cpp)
-    target_link_libraries(test_coll_awake PRIVATE mjmlx mujoco_imported tensor_backend)
-    target_include_directories(test_coll_awake PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    add_executable(test_block_m tests/test_block_m.cpp)
-    target_link_libraries(test_block_m PRIVATE mjmlx mujoco_imported tensor_backend)
-    target_include_directories(test_block_m PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
@@ -644,15 +602,8 @@ if(MJMLX_BUILD_TESTS)
     # 接触数/拘束行の上限超過(issue #53): 貫入の深い接触を残す・超過カウンタ・警告。legacyは従来方式(MJMLX_OVERFLOW_PRIORITY=0)、warnはMJMLX_WARN_OVERFLOW=1。
     # GPUのsleep(静止物体を計算から外す): 静止した物体は眠って動かず、近づく物体に起こされ、sleepなしと同じ所に落ち着く
     add_test(NAME sleep COMMAND test_sleep)
-    add_test(NAME sleep_skip COMMAND test_sleep_skip)
-    add_test(NAME tree_par COMMAND test_tree_par)
-    add_test(NAME block_m COMMAND test_block_m)
-    add_test(NAME vram_fix COMMAND test_vram_fix)
-    add_test(NAME solver_sparse COMMAND test_solver_sparse)
     add_test(NAME solver_island COMMAND test_solver_island)
     add_test(NAME solver_island_sensor COMMAND test_solver_island_sensor)
-    add_test(NAME coll_broadphase COMMAND test_coll_broadphase)
-    add_test(NAME coll_awake COMMAND test_coll_awake)
     set_tests_properties(sleep PROPERTIES LABELS "correctness")
 
     add_test(NAME contact_overflow COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml)
@@ -667,14 +618,13 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME elliptic_cone_slope_stick COMMAND test_elliptic_cone ${_M}/elliptic_slope_stick.xml --steps 400 --tol-q 1e-3 --tol-v 1e-3 --min-effect 3e-3 --static-max 2e-2)
     add_test(NAME elliptic_cone_slope_slide COMMAND test_elliptic_cone ${_M}/elliptic_slope_slide.xml --steps 400 --tol-q 1e-2 --tol-v 1.0 --min-effect 0.05)
     add_test(NAME elliptic_cone_drop_balls COMMAND test_elliptic_cone ${_M}/elliptic_drop_balls.xml --steps 400 --tol-q 5e-2 --tol-v 0.2)
-    add_test(NAME elliptic_cone_contact_stress COMMAND test_elliptic_cone ${_M}/contact_stress.xml --force-elliptic --steps 170 --tol-q 0.5 --tol-v 6 --rel 2.0)
+    add_test(NAME elliptic_cone_contact_stress COMMAND test_elliptic_cone ${_M}/contact_stress.xml --force-elliptic --legacy --steps 170 --tol-q 0.5 --tol-v 6 --rel 2.0)
     # 非共有メモリ(solver_use_shared=false、CG+逐次直線探索)とCG(共有メモリ)の経路。
     add_test(NAME elliptic_cone_slope_stick_global COMMAND test_elliptic_cone ${_M}/elliptic_slope_stick.xml --steps 400 --tol-q 1e-3 --tol-v 1e-3 --min-effect 3e-3 --static-max 2e-2)
     add_test(NAME elliptic_cone_slope_slide_global COMMAND test_elliptic_cone ${_M}/elliptic_slope_slide.xml --steps 400 --tol-q 1e-2 --tol-v 1.0 --min-effect 0.05)
     add_test(NAME elliptic_cone_slope_stick_cg COMMAND test_elliptic_cone ${_M}/elliptic_slope_stick.xml --steps 400 --tol-q 1e-3 --tol-v 1e-3 --min-effect 3e-3 --static-max 2e-2)
     set_tests_properties(elliptic_cone_slope_stick_global elliptic_cone_slope_slide_global PROPERTIES ENVIRONMENT "MJMLX_SOLVER_SHARED=0")
     # contact_stressは自由関節50個で高速経路(island PGS、近似ソルバ)が自動onになる。ここは厳密な楕円錐ソルバのCPU一致を見る試験なので従来経路に固定する(islandの精度はsolver_islandで見る)。
-    set_tests_properties(elliptic_cone_contact_stress PROPERTIES ENVIRONMENT "MJMLX_LEGACY=1")
     set_tests_properties(elliptic_cone_slope_stick_cg PROPERTIES ENVIRONMENT "MJMLX_SOLVER_CG=1")
     set_tests_properties(elliptic_cone_slope_ball elliptic_cone_slope_stick elliptic_cone_slope_slide elliptic_cone_drop_balls elliptic_cone_contact_stress
                          elliptic_cone_slope_stick_global elliptic_cone_slope_slide_global elliptic_cone_slope_stick_cg PROPERTIES LABELS "correctness")

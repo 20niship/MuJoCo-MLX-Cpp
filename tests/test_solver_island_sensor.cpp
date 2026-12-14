@@ -1,4 +1,4 @@
-// 自由関節14個以上のシーンで、既定(islandソルバ)とMJMLX_LEGACY=1(従来経路)のsensordataを比べる。
+// 自由関節14個以上のシーンで、既定(islandソルバ)とMjmlxBatchedConfig.legacy=1(従来経路)のsensordataを比べる。
 // touch(接触を使うセンサ)がisland経路でも接触を取れること(静止した箱のtouch = 質量 x 重力)、force/torque/accelerometer/gyro/framepos/jointposが従来経路と近いことを見る。
 #include "test_utils.h"
 #include <algorithm>
@@ -19,12 +19,11 @@ static std::string scene() {
 }
 
 static std::vector<float> run(bool legacy, int* nsd) {
-    setenv("MJMLX_LEGACY", legacy ? "1" : "0", 1);
     auto* model = mjmlx_load_model_from_string(scene().c_str());
     if (!model) { printf("FAIL: load\n"); exit(1); }
     const auto info = mjmlx_model_info(model);
     MjmlxBatchedConfig cfg = {};
-    cfg.num_envs = 2; cfg.use_gpu = 1; cfg.integrator = MJMLX_INTEGRATOR_EULER;
+    cfg.legacy = legacy ? 1 : 0; cfg.num_envs = 2; cfg.use_gpu = 1; cfg.integrator = MJMLX_INTEGRATOR_EULER;
     auto* sim = mjmlx_batched_create(model, &cfg);
     std::vector<float> ctrl(2 * info.nu, 0.f);
     for (int t = 0; t < 300; t++) { ctrl[0] = ctrl[1] = (t < 150 ? 0.5f : -0.3f); mjmlx_batched_step(sim, ctrl.data()); }

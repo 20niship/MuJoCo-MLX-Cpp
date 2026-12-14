@@ -72,6 +72,8 @@ struct Option {
     float density = 0.0f;
     int sdf_initpoints = 40;  // mjOption.sdf_initpoints
     int sdf_iterations = 10;  // mjOption.sdf_iterations
+    bool sleep_enable = false;  // mjENBL_SLEEP(<flag sleep="enable"/>)
+    float sleep_tolerance = 1e-4f;  // mjOption.sleep_tolerance
 };
 
 // ── Statistic ────────────────────────────────────────────────
@@ -638,7 +640,6 @@ struct BatchedSim {
     mx::array qfrc_actuator = mx::array({}); // (B, nv)
     // warmstart(MuJoCoのqacc_warmstart): 前stepのsolver qacc(SoA、B*nv)。solver_warmstartのときだけstepの入出力に使う。reset系で該当envを0に戻す
     bool solver_warmstart = false;
-    bool isl_ws = false;  // islandソルバの接触力warm start: qacc_prevの代わりに前stepの接触力(env毎にmax_contacts*8 float、AoS)を持ち回す
     int max_contacts = 128;  // 1envあたりの接触数の上限(GPU)
     mx::array qacc_prev = mx::zeros({1});
     // sleep: 眠れる物体(free jointが1つだけの木)の数と、その状態(SoA: [カウンタnslp本, 眠っているか nslp本] x B)。sleep_slots>0のときだけstepの入出力に使う
@@ -735,7 +736,7 @@ std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
 make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterations_override = 0, const void* owner = nullptr,
                   std::function<std::vector<mx::array>(const mx::array&)>* kinematics_out = nullptr,
                   std::shared_ptr<EnvRand> env_rand = nullptr, std::shared_ptr<MocapBuf> mocap = nullptr, bool cfrc_wrench = false, std::shared_ptr<EqToggle> eq_toggle = nullptr,
-                  bool* warmstart_out = nullptr, int max_con = 128, int max_efc = 256, int cg_iters = 30, float sleep_tol = 0.0f, int sleep_steps = 25, int* sleep_slots_out = nullptr);  // sleep_slots_out: sleepが有効なら眠れる物体の数(stepは入力の末尾にsleep状態、出力の末尾に次の状態を持つ)  // warmstart_out: solverがwarmstartを使うなら true(stepは入力[3]にqacc_prev、出力の末尾に次のqacc_prevを持つ)
+                  bool* warmstart_out = nullptr, int max_con = 128, int max_efc = 256, int cg_iters = 30, float sleep_tol = 0.0f, int sleep_steps = 25, int* sleep_slots_out = nullptr, bool legacy = false);  // sleep_slots_out: sleepが有効なら眠れる物体の数(stepは入力の末尾にsleep状態、出力の末尾に次の状態を持つ)  // warmstart_out: solverがwarmstartを使うなら true(stepは入力[3]にqacc_prev、出力の末尾に次のqacc_prevを持つ)
 
 // ── Vmap-compatible functions (pure MLX graph, no eval/data) ──
 

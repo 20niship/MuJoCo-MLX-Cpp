@@ -343,7 +343,7 @@ NB_MODULE(vkmujoco, m) {
 
     m.def("create_batched", [](std::shared_ptr<RlModel> model, int num_envs, int frame_skip,
                                 bool use_gpu, int solver_iterations, bool domain_rand, bool eq_toggle,
-                                int max_contacts, int max_constraints, int cg_iterations, float sleep_tolerance, int sleep_steps) -> std::shared_ptr<RlBatchedSim> {
+                                int max_contacts, int max_constraints, int cg_iterations, float sleep_tolerance, int sleep_steps, bool legacy) -> std::shared_ptr<RlBatchedSim> {
         MjmlxBatchedConfig cfg{};
         cfg.num_envs           = num_envs;
         cfg.integrator         = MJMLX_INTEGRATOR_EULER;
@@ -356,6 +356,7 @@ NB_MODULE(vkmujoco, m) {
         cfg.cg_iterations      = cg_iterations;
         cfg.sleep_tolerance    = sleep_tolerance;
         cfg.sleep_steps        = sleep_steps;
+        cfg.legacy             = legacy ? 1 : 0;
         (void)frame_skip; // frame skipping is done by calling step() repeatedly from Python
 
         auto sim = std::make_shared<RlBatchedSim>();
@@ -368,7 +369,7 @@ NB_MODULE(vkmujoco, m) {
         return sim;
     }, nb::arg("model"), nb::arg("num_envs"), nb::arg("frame_skip") = 1,
        nb::arg("use_gpu") = true, nb::arg("solver_iterations") = 0, nb::arg("domain_rand") = false, nb::arg("eq_toggle") = false,
-       nb::arg("max_contacts") = 0, nb::arg("max_constraints") = 0, nb::arg("cg_iterations") = 0, nb::arg("sleep_tolerance") = 0.0f, nb::arg("sleep_steps") = 0);
+       nb::arg("max_contacts") = 0, nb::arg("max_constraints") = 0, nb::arg("cg_iterations") = 0, nb::arg("sleep_tolerance") = 0.0f, nb::arg("sleep_steps") = 0, nb::arg("legacy") = false);
 
     m.def("version", []() -> std::string { return mjmlx_version(); });
     m.attr("__version__") = mjmlx_version();

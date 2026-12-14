@@ -321,6 +321,8 @@ static Model convert_model(mjModel* m) {
     model.opt.density = static_cast<float>(m->opt.density);
     model.opt.sdf_initpoints = m->opt.sdf_initpoints;
     model.opt.sdf_iterations = m->opt.sdf_iterations;
+    model.opt.sleep_enable = (m->opt.enableflags & mjENBL_SLEEP) != 0;
+    model.opt.sleep_tolerance = static_cast<float>(m->opt.sleep_tolerance);
 
     // Statistics
     model.stat.meaninertia = static_cast<float>(m->stat.meaninertia);

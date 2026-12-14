@@ -4,9 +4,9 @@
 #include <algorithm>
 #include <sstream>
 
-static std::string scene() {
+static std::string scene(bool xml_sleep = false) {
     std::ostringstream x;
-    x << "<mujoco><option timestep='0.002' cone='elliptic' impratio='10'/><worldbody><geom type='plane' size='2 2 .1'/>";
+    x << "<mujoco><option timestep='0.002' cone='elliptic' impratio='10'" << (xml_sleep ? " sleep_tolerance='0.1'><flag sleep='enable'/></option>" : "/>") << "<worldbody><geom type='plane' size='2 2 .1'/>";
     for (int i = 0; i < 12; i++) x << "<body pos='" << 0.1 * (i % 4) << " " << 0.1 * (i / 4) << " 0.0205'><freejoint/><geom type='box' size='.02 .02 .02' mass='.05'/></body>";
     x << "<body pos='-0.3 0 0.0205'><freejoint/><geom type='box' size='.02 .02 .02' mass='.05'/></body></worldbody></mujoco>";
     return x.str();
@@ -14,8 +14,8 @@ static std::string scene() {
 
 struct Out { std::vector<float> q, asleep_mid, asleep_end; int slots = 0; };
 
-static Out run(float tol, int steps_mid, int steps_end) {
-    auto* model = mjmlx_load_model_from_string(scene().c_str());
+static Out run(float tol, int steps_mid, int steps_end, bool xml_sleep = false) {
+    auto* model = mjmlx_load_model_from_string(scene(xml_sleep).c_str());
     if (!model) { printf("FAIL: load\n"); exit(1); }
     const auto info = mjmlx_model_info(model);
     MjmlxBatchedConfig cfg = {};
@@ -55,6 +55,11 @@ int main() {
     TEST_BEGIN("sleep_slots_and_off_by_default");
     CHECK(s.slots == 13, "眠れる物体の数が13でない");
     CHECK(n.slots == 0, "sleep無効なのに眠れる物体がある");
+    TEST_END();
+
+    TEST_BEGIN("sleep_from_mjcf_flag");  // <flag sleep="enable"/> + <option sleep_tolerance>だけで(Configのsleep_tolerance=0でも)sleepが有効になる
+    const Out x = run(0.f, 40, 1500, true);
+    CHECK(x.slots == 13, "MJCFのsleep指定でsleepが有効にならない");
     TEST_END();
 
     TEST_BEGIN("sleep_far_boxes_sleep_and_stay");

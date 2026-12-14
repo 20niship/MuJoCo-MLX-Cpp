@@ -128,16 +128,16 @@ inline bool solver_use_shared(int nv) { static const bool on = !getenv("MJMLX_SO
 // 拘束行が溢れたとき、接触を貫入の深い順に残す(既定on)。MJMLX_OVERFLOW_PRIORITY=0で従来(接触の並び順で打ち切り)。溢れない場合はどちらも同じ。
 inline bool solver_overflow_priority() { static const bool on = !getenv("MJMLX_OVERFLOW_PRIORITY") || atoi(getenv("MJMLX_OVERFLOW_PRIORITY")) != 0; return on; }
 // 1envあたりの接触数・拘束行数の上限(超過分の接触は落ちる)。小さいほどscratchが小さくキャッシュに載りやすい。
-// 指定値(config)>0ならそれ、次に環境変数MJMLX_MAX_CON/MJMLX_MAX_EFC、どちらも無ければfree joint数から決める(10個以下は従来の128/256のまま)。
+// 指定値(config)>0ならそれ、無ければfree joint数から決める(10個以下は従来の128/256のまま)。
 // cg_iters: Newton 1反復あたりのCG回数。物体が多いとnvが大きく、30回ではimpratioが大きいモデルが収束せず発散する(50物体+impratio=10で確認)ので100にする。
-// fast: 物体が多いシーン(free jointが11個以上)向けの並列化版solver(globalメモリ版のみ)。10個以下は従来と同じカーネルを使う。MJMLX_SOLVER_FAST=0/1で強制。
-inline bool solver_fast_default(int nfree) { return getenv("MJMLX_SOLVER_FAST") ? atoi(getenv("MJMLX_SOLVER_FAST")) != 0 : nfree > 10; }
+// fast: 物体が多いシーン(free jointが11個以上)向けの並列化版solver(globalメモリ版のみ)。10個以下は従来と同じカーネルを使う。
+inline bool solver_fast_default(int nfree) { return nfree > 10; }
 struct SolverLimits { int max_con, max_efc, cg_iters; bool fast = false; };
 inline SolverLimits solver_limits(int nv, int nfree, int req_con = 0, int req_efc = 0, int req_cg = 0) {
-  auto pick = [](int req, const char* env, int def) { return req > 0 ? req : getenv(env) ? atoi(getenv(env)) : def; };
-  const int con = std::max(1, pick(req_con, "MJMLX_MAX_CON", std::max(128, 8 * nfree)));
-  const int efc = std::max(16, pick(req_efc, "MJMLX_MAX_EFC", std::max(256, 24 * nfree)));
-  const int cg = pick(req_cg, "MJMLX_CGITERS", nfree > 10 ? 100 : 30);
+  auto pick = [](int req, int def) { return req > 0 ? req : def; };
+  const int con = std::max(1, pick(req_con, std::max(128, 8 * nfree)));
+  const int efc = std::max(16, pick(req_efc, std::max(256, 24 * nfree)));
+  const int cg = pick(req_cg, nfree > 10 ? 100 : 30);
   return {con, solver_use_shared(nv) ? std::min(efc, 72) : efc, cg, solver_fast_default(nfree) && !solver_use_shared(nv)};
 }
 
