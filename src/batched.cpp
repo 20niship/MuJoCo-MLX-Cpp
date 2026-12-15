@@ -1222,14 +1222,16 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
                         mx::eval(ctx->block_m_dof_tab, ctx->block_m_idx);
                     }
                 }
-                ctx->forward_kernel = mkx_kernels::make_forward_tree_kernel(L, m.nbody, m.nv, m.nq, fwd_nu, m.njnt, fc.gravity, fc.body_parentid, fc.body_mass, fc.body_inertia,
-                    fc.dof_bodyid, fc.dof_parentid, fc.dof_damping, fc.dof_armature, fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
-                    fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
-                    fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, er ? er->flags : 0, &fc.act_lim, ctx->block_m_size > 0, skp);
                 ctx->fwd_tree_T = L.T;
                 std::vector<int> fslot;
                 if (skp) for (int t = 0; t < L.T; t++) fslot.push_back(L.d1[t] - L.d0[t] == 6 ? ctx->skip_slot_of_dof[L.d0[t]] : -1);
                 auto tab = mkx_kernels::tree_forward_table(L, ctx->block_m_size > 0 ? &bp.fwd_off : nullptr, skp ? &fslot : nullptr);
+                std::vector<float> ctab;  // 定数表はftabの後ろに載せる(定数配列のままだとスレッドごとのローカルメモリでVRAMが膨らむ)
+                ctx->forward_kernel = mkx_kernels::make_forward_tree_kernel(L, m.nbody, m.nv, m.nq, fwd_nu, m.njnt, fc.gravity, fc.body_parentid, fc.body_mass, fc.body_inertia,
+                    fc.dof_bodyid, fc.dof_parentid, fc.dof_damping, fc.dof_armature, fc.dof_stiffness, fc.dof_qposadr, fc.qpos_spring, fc.act_gain0, fc.act_bias0,
+                    fc.dof_jtype, fc.dof_rotaxis, fc.dof_jid, fc.act_gain1, fc.act_gain2, fc.act_bias1, fc.act_bias2,
+                    fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, er ? er->flags : 0, &fc.act_lim, ctx->block_m_size > 0, skp, &ctab, (int)tab.size());
+                tab.insert(tab.end(), ctab.begin(), ctab.end());
                 ctx->fwd_tree_tab = mx::array(tab.data(), {(int)tab.size()}, mx::float32);
                 mx::eval(ctx->fwd_tree_tab);
             }
@@ -1774,7 +1776,14 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             ctx->coll_par_W > 0 ? std::array<uint32_t, 3>{static_cast<uint32_t>(B * ctx->coll_par_W), 1, 1} : std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1},
                             ctx->coll_par_W > 0 ? std::array<uint32_t, 3>{static_cast<uint32_t>(ctx->coll_par_W), 1, 1} : std::array<uint32_t, 3>{env_threadgroup(B, "COLL", 32u), 1, 1}
                         );
-                        if (ctx->coll_par_W > 0) MX_MARK_PERSISTENT(coll_raw[3], owner);
+                        if (ctx->coll_par_W > 0) {
+                            MX_MARK_PERSISTENT(coll_raw[3], owner);
+                            if (ctx->keep_scratch) {  // 作業キュー(B*W*cap*8 float)は誰も握らないため、握らないと評価のたびに使い捨てバッファが確保されsyncまで溜まる(ソルバのscratchと同じ対処)
+                                auto& ka = ctx->keep_alive;
+                                ka.erase(std::remove_if(ka.begin(), ka.end(), [](const mx::array& a) { return a.node()->evaluated; }), ka.end());
+                                ka.push_back(mx::fast::kernel_outputs(coll_raw)[3]);
+                            }
+                        }
                         // shapeはcon_buf_sz(=B*max_con*CONTACT_STRIDE)固定のため永続化(issue #14)。
                         MX_MARK_PERSISTENT(coll_raw[0], owner);
                         MX_MARK_PERSISTENT(coll_raw[1], owner);
