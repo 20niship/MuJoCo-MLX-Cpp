@@ -348,6 +348,7 @@ float qm_rowt(int bo, int i, int j, uint bid, uint NB) {
      << "const float GTOL_REL = " << solver_fmt_float(gtol_rel) << "f;\n"
      << "const float LS_TOL = " << solver_fmt_float(ls_tol) << "f;\n"
      << "const bool EXPORT_QACC = " << (export_qacc ? "true" : "false") << ";\n"
+     << "const bool WARMSTART = " << (warmstart ? "true" : "false") << ";\n"
      << "const float NEWTON_TOL = " << solver_fmt_float(newton_tol) << "f;\n"
      << "const float MJMINVAL_CV = 1e-12f;\n"
      << "const float MJMINVAL_SV = 1e-14f;\n"
@@ -948,7 +949,10 @@ WS_END
 barrier(); memoryBarrierBuffer();
 
 SABL2
-if (tid == 0u) { float gn = 0.0f; for (int i = 0; i < NV; i++) gn += grad(i)*grad(i); tg_g0 = gn; tg_done = 0;
+if (tid == 0u) { float gn = 0.0f; for (int i = 0; i < NV; i++) gn += grad(i)*grad(i);
+  // warmstartでは初期勾配が小さく、相対GTOL_RELが厳しくなって反復が減らない。0始点の勾配規模(|qfrc_smooth|^2)を下限にして閾値を揃える。
+  if (WARMSTART) { float qs = 0.0f; for (int i = 0; i < NV; i++) qs += QFS(i)*QFS(i); gn = max(gn, qs); }
+  tg_g0 = gn; tg_done = 0;
   float tr = 0.0f; for (int i = 0; i < NV; i++) tr += QM(i,i); tg_ntol = NEWTON_TOL * tr; }
 barrier(); memoryBarrierBuffer(); memoryBarrierShared();
 for (int iter = 0; iter < NSOLVE; iter++) {
@@ -1450,12 +1454,87 @@ if (tid == 0u) {
     {  // warmstart(MuJoCo mj_fwdConstraint): 前stepのqaccとqacc_smooth(=M^-1 qfrc_smooth)のコスト(Gauss+拘束)が小さい方を初期値にする。無効時はWS_*を消すだけで従来と同じGLSL
       auto rep_all = [&](const std::string& key, const std::string& with) { for(size_t q = body.find(key); q != std::string::npos; q = body.find(key, q + with.size())) body.replace(q, key.size(), with); };
       if(warmstart) {
-        // qacc_smooth: 拘束なしのコレスキー(kDirectSolveから拘束行とcone項を除き、右辺を qfrc_smooth にしたもの)。結果はsearch_dに入る。
-        std::string chol = kDirectSolve;
-        auto sub = [&](const std::string& a, const std::string& b) { size_t q = chol.find(a); if(q == std::string::npos) throw std::logic_error("mjmlx solver: warmstart用コレスキーの置換元が見つからない: " + a); for(; q != std::string::npos; q = chol.find(a, q + b.size())) chol.replace(q, a.size(), b); };
-        sub("r2 < nefc", "r2 < 0");
-        sub("ELL_HB", "");
-        sub("-grad(int(tid))", "QFS(int(tid))");
+        // qacc_smooth = M^-1 qfrc_smooth を木(Mのブロック対角)ごとに並列なコレスキーで解く。結果はsearch_dに入る。
+        // 全dofを1列ずつ分解すると逐次のbarrierがNV回になるが、各木を同時に1列ずつ進めれば最大の木のdof数回で済む(Go2は18 -> 6)。
+        // 木の境界は行の最後の非零列の累積最大から決める(数値的に0の要素があっても境界を誤らない)。
+        const std::string chol = R"GLSL(
+    {
+        int hi_ = int(tid);
+        for (int j = NV - 1; j > int(tid); j--) if (QM(int(tid), j) != 0.0f) { hi_ = j; break; }
+        sh_bc[int(tid)] = float(hi_);
+        barrier();
+        int bs_ = 0, be_ = NV - 1; bool fe_ = false; float cm_ = 0.0f;
+        for (int j = 0; j < NV; j++) {
+            cm_ = max(cm_, sh_bc[j]);
+            if (int(cm_) <= j) { if (j < int(tid)) bs_ = j + 1; else if (!fe_) { be_ = j; fe_ = true; } }
+        }
+        barrier();
+        sh_bc[NV + int(tid)] = float(be_ - bs_ + 1);
+        barrier();
+        int mb_ = 0; for (int j = 0; j < NV; j++) mb_ = max(mb_, int(sh_bc[NV + j]));
+        const int nb_ = be_ - bs_ + 1;
+        if (mb_ <= 6) {
+            // 木が6dof以下なら、各レーンが自分の木を私有レジスタ上で冗長に解く(共有メモリのbarrierなし)。余りは単位行列/右辺0で埋める。
+            float A[6][6]; float y[6];
+            for (int i = 0; i < 6; i++) {
+                for (int j = 0; j < 6; j++) A[i][j] = (i == j) ? 1.0f : 0.0f;
+                y[i] = 0.0f;
+            }
+            for (int i = 0; i < 6; i++) if (i < nb_) {
+                for (int j = 0; j <= i; j++) A[i][j] = QM(bs_ + i, bs_ + j) + ((i == j) ? MJMINVAL_SV : 0.0f);
+                y[i] = QFS(bs_ + i);
+            }
+            for (int j = 0; j < 6; j++) {
+                float d = A[j][j];
+                for (int k = 0; k < j; k++) d -= A[j][k]*A[j][k];
+                d = sqrt(max(d, 1e-6f));
+                A[j][j] = d;
+                for (int i = j + 1; i < 6; i++) {
+                    float sj = A[i][j];
+                    for (int k = 0; k < j; k++) sj -= A[i][k]*A[j][k];
+                    A[i][j] = sj / d;
+                }
+            }
+            for (int i = 0; i < 6; i++) { float sj = y[i]; for (int k = 0; k < i; k++) sj -= A[i][k]*y[k]; y[i] = sj / A[i][i]; }
+            for (int i = 5; i >= 0; i--) { float sj = y[i]; for (int k = i + 1; k < 6; k++) sj -= A[k][i]*y[k]; y[i] = sj / A[i][i]; }
+            search_d(int(tid)) = y[int(tid) - bs_];
+        } else {
+        for (int c = bs_; c <= int(tid); c++) H(int(tid)*NV + c) = QM(int(tid), c) + ((c == int(tid)) ? MJMINVAL_SV : 0.0f);
+        barrier();
+        for (int jj = 0; jj < mb_; jj++) {
+            const int j = bs_ + jj;
+            if (jj < nb_) {
+                float dj = H(j*NV + j);
+                for (int k = bs_; k < j; k++) { float l = H(j*NV + k); dj -= l*l; }
+                dj = sqrt(max(dj, 1e-6f));
+                if (int(tid) > j) {
+                    float sj = H(int(tid)*NV + j);
+                    for (int k = bs_; k < j; k++) sj -= H(int(tid)*NV + k) * H(j*NV + k);
+                    H(int(tid)*NV + j) = sj / dj;
+                }
+                if (int(tid) == j) sh_ld[j] = dj;
+            }
+            barrier();
+        }
+        float bt = QFS(int(tid));
+        for (int ii = 0; ii < mb_; ii++) {
+            const int i = bs_ + ii;
+            if (ii < nb_ && int(tid) == i) sh_bc[i] = bt / sh_ld[i];
+            barrier();
+            if (ii < nb_ && int(tid) > i) bt -= H(int(tid)*NV + i) * sh_bc[i];
+        }
+        float yt = sh_bc[int(tid)];
+        for (int ii = mb_ - 1; ii >= 0; ii--) {
+            const int i = bs_ + ii;
+            if (ii < nb_ && int(tid) == i) sh_bc[NV + i] = yt / sh_ld[i];
+            barrier();
+            if (ii < nb_ && int(tid) < i) yt -= H(i*NV + int(tid)) * sh_bc[NV + i];
+        }
+        search_d(int(tid)) = sh_bc[NV + int(tid)];
+        }
+    }
+    barrier();
+)GLSL";
         std::string cone_c;
         if(elliptic) {
           cone_c = "for (int ci2 = int(tid); ci2 < tg_ncp; ci2 += NV) { int r0_ = tg_crow0[ci2]; if (tg_crow0[ci2+1] - r0_ != 3) continue; float c_; vec3 f_; mat3 H_; vec3 p_ = CONE_P3(r0_);\n"
