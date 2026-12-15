@@ -16,7 +16,7 @@ constexpr int ISL_ND_MAX = 16;  // 木のdof数の上限(ローカル配列の�
 
 struct IslandShape {
   int nt = 0, nd = 0;  // 木の数、木のdof数の最大
-  int rs() const { return 28 + 3 * nd; }  // ヘッダ(vec4 x7) + 2側 x 3行 x nd個のfp16(=nd/2 float)
+  int rs() const { return 24 + 3 * nd; }  // ヘッダ(vec4 x6) + 2側 x 3行 x nd個のfp16(=nd/2 float)
   int chs() const { return (nd * (nd + 1) / 2 + 3) & ~3; }  // 4の倍数(vec4アクセスの整列のため)
 };
 inline int island_env_stride(const IslandShape& s, int nrec) { return (nrec * s.rs() + s.nt * s.chs() + 2 * nrec + 3) & ~3; }
@@ -41,8 +41,8 @@ inline mkx::fast::Kernel<> make_island_solver_kernel(const IslandShape& sh, int 
     // 質量行列ブロックのコレスキー(下三角パック、L(i,j)=L[i(i+1)/2+j])
     << R"GLSL(
 // 記録(1拘束)のフィールド位置
-const int R_J = 28;  // 記録 = vec4 x7のヘッダ + J1,M1,J2,M2(各3行 x ND)
-// ヘッダ: [0]=KIND,T1,T2,OWN [1]=F.xyz,P0 [2]=FS.xyz,P1 [3]=AREF.xyz,P2 [4]=R.xyz,D1*32+N1 [5]=AI0..3 [6]=AI4,AI5,D2*32+N2,0
+const int R_J = 24;  // 記録 = vec4 x6のヘッダ + J1,M1,J2,M2(各3行 x ND)
+// ヘッダ: [0]=KIND,T1,T2,OWN [1]=F.xyz,P0 [2]=FS.xyz,P1 [3]=AREF.xyz,P2 [4]=R.xyz,D1*32+N1 [5]=AI0..5(fp16x2パック3個),D2*32+N2
 void chol_solve(in float L[CHS], int n, inout float y[ND]) {
     for (int i = 0; i < n; i++) { float s = y[i]; for (int k = 0; k < i; k++) s -= L[i*(i+1)/2+k]*y[k]; y[i] = s / L[i*(i+1)/2+i]; }
     for (int i = n-1; i >= 0; i--) { float s = y[i]; for (int k = i+1; k < n; k++) s -= L[k*(k+1)/2+i]*y[k]; y[i] = s / L[i*(i+1)/2+i]; }
@@ -391,8 +391,8 @@ for (int u = tid; u < nrec_u; u += WG) {
     scr4[r4+2] = vec4(0.0f, 0.0f, 0.0f, pr1);
     scr4[r4+3] = vec4(aref0, aref1, aref2, pr2);
     scr4[r4+4] = vec4(R0, R1, R2, float(e1*32 + n1));
-    scr4[r4+5] = vec4(ai[0], ai[1], ai[2], ai[3]);
-    scr4[r4+6] = vec4(ai[4], ai[5], float(e2*32 + n2), 0.0f);
+    // AI(拘束空間の逆行列)は反復の収束の速さだけに効き、不動点(g=0)は変えないのでfp16で持つ
+    scr4[r4+5] = vec4(uintBitsToFloat(packHalf2x16(vec2(ai[0], ai[1]))), uintBitsToFloat(packHalf2x16(vec2(ai[2], ai[3]))), uintBitsToFloat(packHalf2x16(vec2(ai[4], ai[5]))), float(e2*32 + n2));
     scr4[r4] = vec4(float(kind), float(tr1), float(tr2), (tr1 >= tr2) ? 0.0f : 1.0f);
     if (tr1 >= 0) atomicAdd(s_cnt[tr1], 1);
     if (tr2 >= 0) atomicAdd(s_cnt[tr2], 1);
@@ -438,15 +438,15 @@ for (int it = 0; it < NIT; it++) {
                 vec3 df = h1.xyz - h2.xyz;
                 if (df.x != 0.0f || df.y != 0.0f || df.z != 0.0f) {
                     scr4[r4+2] = vec4(h1.xyz, h2.w);
-                    int dn = int(sd == 0 ? scr4[r4+4].w : scr4[r4+6].z);
+                    int dn = int(sd == 0 ? scr4[r4+4].w : scr4[r4+5].w);
                     apply_j(r4 + uint((R_J + (sd == 0 ? 0 : 3*ND/2)) >> 2), dn >> 5, dn & 31, df, Mv);
                 }
                 continue;
             }
             // 持ち主の拘束を更新
-            vec4 h1 = scr4[r4+1], h2 = scr4[r4+2], h3 = scr4[r4+3], h4 = scr4[r4+4], h5 = scr4[r4+5], h6 = scr4[r4+6];
+            vec4 h1 = scr4[r4+1], h2 = scr4[r4+2], h3 = scr4[r4+3], h4 = scr4[r4+4], h5 = scr4[r4+5];
             int kind = int(h0.x);
-            int d1 = int(h4.w) >> 5, n1 = int(h4.w) & 31, d2 = int(h6.z) >> 5, n2 = int(h6.z) & 31;
+            int d1 = int(h4.w) >> 5, n1 = int(h4.w) & 31, d2 = int(h5.w) >> 5, n2 = int(h5.w) & 31;
             uint jb1 = r4 + uint(R_J >> 2), jb2 = r4 + uint((R_J + 3*ND/2) >> 2);
             vec3 jar = -h3.xyz;
             int nk = (kind == 1) ? 3 : 1;
@@ -460,7 +460,8 @@ for (int it = 0; it < NIT; it++) {
             vec3 fn;
             if (kind == 1) {
                 vec3 g = jar + h4.xyz * f;
-                fn = f - vec3(h5.x*g.x + h5.y*g.y + h5.z*g.z, h5.y*g.x + h5.w*g.y + h6.x*g.z, h5.z*g.x + h6.x*g.y + h6.y*g.z);
+                vec2 a01 = unpackHalf2x16(floatBitsToUint(h5.x)), a23 = unpackHalf2x16(floatBitsToUint(h5.y)), a45 = unpackHalf2x16(floatBitsToUint(h5.z));
+                fn = f - vec3(a01.x*g.x + a01.y*g.y + a23.x*g.z, a01.y*g.x + a23.y*g.y + a45.x*g.z, a23.x*g.x + a45.x*g.y + a45.y*g.z);
                 if (fn.x <= 0.0f) fn = vec3(0.0f);
                 else {
                     float sc = length(vec2(fn.y / h1.w, fn.z / h2.w));
@@ -468,7 +469,7 @@ for (int it = 0; it < NIT; it++) {
                 }
             } else {
                 float g = jar.x + h4.x * f.x;
-                float v = f.x - h5.x * g;
+                float v = f.x - unpackHalf2x16(floatBitsToUint(h5.x)).x * g;
                 if (kind == 2) { float fl = h3.w; v = clamp(v, -fl, fl); } else if (kind == 3) v = max(v, 0.0f);
                 fn = vec3(v, 0.0f, 0.0f);
             }

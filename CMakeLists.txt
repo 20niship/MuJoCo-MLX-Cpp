@@ -320,6 +320,12 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
+    add_executable(test_island_geom_types tests/test_island_geom_types.cpp)
+    target_link_libraries(test_island_geom_types PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_island_geom_types PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
     add_executable(test_solver_island_sensor tests/test_solver_island_sensor.cpp)
     target_link_libraries(test_solver_island_sensor PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_solver_island_sensor PRIVATE
@@ -604,6 +610,7 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME sleep COMMAND test_sleep)
     add_test(NAME solver_island COMMAND test_solver_island)
     add_test(NAME solver_island_sensor COMMAND test_solver_island_sensor)
+    add_test(NAME island_geom_types COMMAND test_island_geom_types)
     set_tests_properties(sleep PROPERTIES LABELS "correctness")
 
     add_test(NAME contact_overflow COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml)
@@ -766,6 +773,7 @@ if(MJMLX_BUILD_TESTS)
         add_test(NAME gpu_vs_cpu_sdf_mesh COMMAND test_sdf_mesh "${MJMLX_SDF_PLUGIN}" ${_M}/sdf_mesh.xml 0.003 0.35)
         set_tests_properties(gpu_vs_cpu_sdf_meshsdf gpu_vs_cpu_sdf_mesh PROPERTIES LABELS "correctness")
         # SDF vs 非SDF形状(plane/box/cylinder/sphere/capsule/ellipsoid)。静止高さを解析値と比べる
+        add_test(NAME island_geom_types_sdf COMMAND test_island_geom_types "${MJMLX_SDF_PLUGIN}")
         add_test(NAME gpu_vs_cpu_sdf_primitive COMMAND test_sdf_primitive "${MJMLX_SDF_PLUGIN}" ${_M}/sdf_primitive.xml 0.003)
         set_tests_properties(gpu_vs_cpu_sdf_primitive PROPERTIES LABELS "correctness")
     endif()

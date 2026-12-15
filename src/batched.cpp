@@ -429,6 +429,7 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
 }
 // 物体が多い(自由関節14個以上)かつ非対応機能なしのモデルでは、下の高速経路(木ごと並列forward/euler・ブロックM・islandソルバ・衝突レーン並列・scratch永続化)を使う(build_contextの先頭で決める)。
 // MjmlxBatchedConfig.legacy=1のときは全て従来経路。個別の切替は持たない。
+constexpr int kAutoFastMinFree = 5;  // 高速経路を自動でonにする自由関節の数の下限
 static thread_local bool g_auto_fast = false;
 static bool tree_par_enabled() { return g_auto_fast; }
 static bool block_m_enabled() { return g_auto_fast; }
@@ -956,11 +957,11 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     auto ctx = std::make_shared<BatchedStepContext>();
     ctx->limits = limits;
     g_auto_fast = false;
-    if (!legacy && (int)m.cache.free_joints.size() >= 14 && m.ntendon == 0 && !er && !et && !build_fluid_host(m).on) {
+    if (!legacy && (int)m.cache.free_joints.size() >= kAutoFastMinFree && !m.has_sdf && m.ntendon == 0 && !er && !et && !build_fluid_host(m).on) {
         const ForwardHostConsts fc0 = extract_forward_host_consts(m);
         g_auto_fast = fc0.act_lim.muscle.empty() && fc0.act_lim.site.empty();
     }
-    ctx->limits.fast = mkx_kernels::solver_fast_default((int)m.cache.free_joints.size()) && !mkx_kernels::solver_use_shared(m.nv);
+    ctx->limits.fast = (mkx_kernels::solver_fast_default((int)m.cache.free_joints.size()) || g_auto_fast) && !mkx_kernels::solver_use_shared(m.nv);
     ctx->er = er;
     ctx->mocap = mocap;
     ctx->et = et;
@@ -1135,7 +1136,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     mkx_kernels::EulerTree E_tree;
     std::function<void(const std::vector<int>&)> euler_block_rebuild;  // 木ごと並列のeulerをブロック版の質量行列に作り直す(forward側が決まってから呼ぶ)
     int euler_stack = 2 * m.nv * m.nv + 4 * m.nv + m.nq;
-    if (euler_stack * 4 <= 24000 && m.nv <= 80) {
+    if (!tree_par_enabled() && euler_stack * 4 <= 24000 && m.nv <= 80) {  // 自動の高速経路(木ごと並列)は小さいnvでもdevmem側の木ごとeulerを使う(ブロックMとislandに必要)
         ctx->euler_kernel = mkx_kernels::make_euler_kernel(m.nv, m.nq, m.opt.timestep, s_qa, s_da, fj, bj, damp_vals, rand_damp ? &damp_joint : nullptr, idd->empty() ? nullptr : idd.get());
         // 陰的なdamping/actuator速度項が無ければEulerの加速度は M^-1(qfrc_smooth+qfrc_constraint) でsolverのqaccと同じ。solverは収束許容まで解いているので再計算を省く
         bool no_implicit = idd->empty() && std::all_of(damp_vals.begin(), damp_vals.end(), [](float v) { return v == 0.0f; });
