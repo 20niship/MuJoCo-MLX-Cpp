@@ -50,7 +50,7 @@ inline std::vector<Con> gpu_contacts(const mjModel* m, const mjData* d) {
     auto A = [](const std::vector<float>& v) { return mx::array(v.data(), {(int)v.size()}, mx::float32); };
     mx::array z = mx::zeros({1});
     auto raw = kern(mx::fast::kernel_inputs({A(xp), A(xm), z, A(pd), z, z, z, A(sz), z, z}),
-                    mx::fast::kernel_shapes({{MAXC * STRIDE}, {1}}),
+                    mx::fast::kernel_shapes({{MAXC * STRIDE}, {1}, {1}}),
                     std::array<uint32_t, 3>{1, 1, 1}, std::array<uint32_t, 3>{1, 1, 1});
     auto o = mx::fast::kernel_outputs(raw);
     mx::eval(o[0], o[1]);

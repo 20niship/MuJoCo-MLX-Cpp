@@ -15,6 +15,7 @@ option(MJMLX_BUILD_TESTS "Build tests" ON)
 option(MJMLX_BUILD_BENCHMARKS "Build benchmark executables" ON)
 option(MJMLX_BUILD_PYTHON "Build Python bindings via nanobind" OFF)
 option(MJMLX_BUILD_EXAMPLES "Build example programs" ON)
+option(MJMLX_VULKAN_VALIDATION "Enable VK_LAYER_KHRONOS_validation + debug messenger (diagnostics only, needs the validation layer installed)" OFF)
 
 # ── Tensor backend: MKX (Vulkan版MLX相当) ──
 # git submoduleとしてvendor化(FetchContent+MKX_GIT_TAGのpin取り違え事故対策、issue #14)。
@@ -24,6 +25,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extern/mlx_vulkan/CMakeLists.txt")
 endif()
 # mkx's own CMakeLists builds a plain STATIC lib (no PIC); linking that into our .so needs -fPIC on Linux.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(MKX_ENABLE_VALIDATION ${MJMLX_VULKAN_VALIDATION} CACHE BOOL "" FORCE)  # mkx側の診断用マクロ(OFFなら従来と完全に同じ)
 add_subdirectory(extern/mlx_vulkan)
 
 add_library(tensor_backend INTERFACE)
