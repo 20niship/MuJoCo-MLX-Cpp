@@ -2366,6 +2366,8 @@ static void check_overflow_warn(const mjmlx::BatchedSim& s) {
     }
 }
 
+static constexpr int kMaxPendingSubsteps = 4;  // 評価せずに溜めるsubstepの上限(高速経路)
+
 MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat, int n) {
     if (!sim) return;
 
@@ -2415,6 +2417,10 @@ MJMLX_API void mjmlx_batched_step_n(MjmlxBatchedSim* sim, const float* ctrl_flat
         if (s.solver_warmstart) s.qacc_prev = results.back();  // warmstart時のみ、次のqacc_prevを(sleep状態の手前に)持つ
         if (warn_overflow_on()) check_overflow_warn(s);
     }
+    // stepは遅延評価で、syncしないと全stepの中間バッファ(接触・ソルバのscratch等)がグラフに残りVRAMがstep数に比例して増える。
+    // 高速経路のsimは一定substep溜まるごとに評価して履歴を切る(GPUはevalでしか走らないので、待ってもCPUと重なる処理は無く、むしろ速い)。
+    s.pending_substeps += n;
+    if (mjmlx::g_vram_fix_any && s.pending_substeps >= kMaxPendingSubsteps) mjmlx_batched_eval_state(sim);
 }
 
 MJMLX_API void mjmlx_batched_step(MjmlxBatchedSim* sim, const float* ctrl_flat) { mjmlx_batched_step_n(sim, ctrl_flat, 1); }
@@ -2922,12 +2928,14 @@ MJMLX_API int mjmlx_batched_raycast(MjmlxBatchedSim* sim, const float* pnt, cons
 
 MJMLX_API void mjmlx_batched_eval_state(const MjmlxBatchedSim* sim) {
     if (!sim || sim->cpu_mode) return;
-    mx::eval({sim->sim.qpos, sim->sim.qvel});
+    mjmlx::BatchedSim& s = const_cast<mjmlx::BatchedSim&>(sim->sim);
+    mx::eval({s.qpos, s.qvel});
+    s.pending_substeps = 0;
     if (mjmlx::g_vram_fix_any) {  // 状態配列が全stepの履歴を保持し続けないよう、評価済みの入力参照を切る
-        mx::cut_history(sim->sim.qpos);
-        mx::cut_history(sim->sim.qvel);
-        if (sim->sim.sleep_slots > 0) mx::cut_history(sim->sim.sleep_state);
-        if (sim->sim.solver_warmstart) mx::cut_history(sim->sim.qacc_prev);
+        mx::cut_history(s.qpos);
+        mx::cut_history(s.qvel);
+        if (s.sleep_slots > 0) mx::cut_history(s.sleep_state);
+        if (s.solver_warmstart) mx::cut_history(s.qacc_prev);
     }
 }
 

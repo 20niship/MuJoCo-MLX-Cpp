@@ -644,6 +644,7 @@ struct BatchedSim {
     mx::array qacc_prev = mx::zeros({1});
     // sleep: 眠れる物体(free jointが1つだけの木)の数と、その状態(SoA: [カウンタnslp本, 眠っているか nslp本] x B)。sleep_slots>0のときだけstepの入出力に使う
     int sleep_slots = 0;
+    int pending_substeps = 0;  // 未評価のまま積んだsubstep数(mjmlx_batched_step_nが数え、evalで0に戻す)
     mx::array sleep_state = mx::zeros({1});
     mx::array cfrc_ext = mx::array({});      // (B, nbody, 6)
     mx::array overflow_coll = mx::array({}), overflow_solver = mx::array({});  // 直近stepで上限超過により落とした接触数(B)。GPU衝突+ソルバ経路のみ
