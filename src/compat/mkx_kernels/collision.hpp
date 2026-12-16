@@ -415,11 +415,11 @@ float mjmlx_sdf_descend(int ga, int gb, mat3 R21, vec3 p21, inout vec3 x, int ty
     const int cyl_mode = (ng >= 64 ? 3 : 2);  // 大きなシーン(geom64以上)は3(CPUとの1接触点の一致より速度優先)
     ss << "#define MJMLX_CYLF (" << (cyl_mode > 0 ? "true" : "false") << " && (t1 == 5 || t2 == 5) && (t1 == 3 || t1 == 5 || t1 == 6) && (t2 == 3 || t2 == 5 || t2 == 6)"
        << (cyl_mode >= 2 ? "" : " && !(t1 == 5 && t2 == 5)") << (cyl_mode >= 3 ? "" : " && !(t1 == 5 && t2 == 5 && abs(R1[2]*R2[2]+R1[5]*R2[5]+R1[8]*R2[8]) > 0.999 && abs(dot(vec3(R1[2],R1[5],R1[8]), pos2-pos1)) > 0.7*length(pos2-pos1))") << ")\n"; }
-  // plane vs capsule/cylinder/box の解析多点接触(MuJoCo mjc_PlaneCapsule/PlaneCylinder/PlaneBox相当)も、該当ペアがあるモデルだけ含める。
+  // plane vs capsule/cylinder/box/mesh の多点接触(MuJoCo mjc_PlaneCapsule/PlaneCylinder/PlaneBox/PlaneConvex相当)も、該当ペアがあるモデルだけ含める。
   bool has_plane_multi = pair_data_host == nullptr;
   for (int p = 0; pair_data_host && p < npairs; p++) {
     int a = int(pair_data_host[p * 6 + 2]), b = int(pair_data_host[p * 6 + 3]);
-    if ((a == 0 && (b == 3 || b == 5 || b == 6)) || (b == 0 && (a == 3 || a == 5 || a == 6))) has_plane_multi = true;
+    if ((a == 0 && (b == 3 || b == 5 || b == 6 || b == 7)) || (b == 0 && (a == 3 || a == 5 || a == 6 || a == 7))) has_plane_multi = true;
   }
   if (has_plane_multi) ss << "#define MJMLX_HAS_PLANE_MULTI\n";
   // box-box の多点接触(MuJoCo mjc_BoxBox相当)。
@@ -548,7 +548,46 @@ for (int p = P0_; p < NUM_PAIRS; p += PSTEP_) {
         int nverts = (xt == 7) ? int(mesh_vertnum_buf[mesh_id]) : 0;
 
 #ifdef MJMLX_HAS_PLANE_MULTI
-        if (xt == 3 || xt == 5 || xt == 6) {
+        if (xt == 7) {
+            // 凸mesh: 最深の頂点Aと、margin内の頂点のうちAから平面内で最も遠いB、ABの両側で三角形の面積が最大のC,Dの最大4点(MuJoCo mjc_PlaneConvexと同じく面で支える。最深1点だけだと1点で傾いて跳ね続け、柔らかい接触で1cm以上沈む)。
+            vec3 ln = vec3(xR[0]*normal.x+xR[3]*normal.y+xR[6]*normal.z, xR[1]*normal.x+xR[4]*normal.y+xR[7]*normal.z, xR[2]*normal.x+xR[5]*normal.y+xR[8]*normal.z);
+            float off = msl_dot(xpos_ - ppos, normal) - pair_margin;  // vertex distance - margin = off + dot(v, ln)
+            vec3 va = vec3(0.0); float da = 1e30;
+            for (int vi = 0; vi < nverts; vi++) {
+                vec3 v = vec3(mesh_verts[(adr+vi)*3], mesh_verts[(adr+vi)*3+1], mesh_verts[(adr+vi)*3+2]);
+                float dd = msl_dot(v, ln);
+                if (dd < da) { da = dd; va = v; }
+            }
+            if (off + da < 0.0) {
+                vec3 vb = va; float lb = 0.0;
+                for (int vi = 0; vi < nverts; vi++) {
+                    vec3 v = vec3(mesh_verts[(adr+vi)*3], mesh_verts[(adr+vi)*3+1], mesh_verts[(adr+vi)*3+2]);
+                    vec3 t = v - va; t -= ln * msl_dot(t, ln);
+                    float l2 = msl_dot(t, t);
+                    if (off + msl_dot(v, ln) < 0.0 && l2 > lb) { lb = l2; vb = v; }
+                }
+                vec3 vc = va, vd = va; float ac = 1e-6 * lb, ad = ac;
+                if (lb > 0.0) {
+                    vec3 ab = vb - va;
+                    for (int vi = 0; vi < nverts; vi++) {
+                        vec3 v = vec3(mesh_verts[(adr+vi)*3], mesh_verts[(adr+vi)*3+1], mesh_verts[(adr+vi)*3+2]);
+                        if (off + msl_dot(v, ln) >= 0.0) continue;
+                        float ar = msl_dot(msl_cross(ab, v - va), ln);
+                        if (ar > ac) { ac = ar; vc = v; } else if (-ar > ad) { ad = -ar; vd = v; }
+                    }
+                }
+                for (int k = 0; k < 4; k++) {
+                    vec3 lv = (k == 0) ? va : (k == 1) ? vb : (k == 2) ? vc : vd;
+                    if (k == 1 && lb <= 0.0) continue;
+                    if (k == 2 && ac <= 1e-6 * lb) continue;
+                    if (k == 3 && ad <= 1e-6 * lb) continue;
+                    vec3 w = vec3(xR[0]*lv.x+xR[1]*lv.y+xR[2]*lv.z, xR[3]*lv.x+xR[4]*lv.y+xR[5]*lv.z, xR[6]*lv.x+xR[7]*lv.y+xR[8]*lv.z) + xpos_;
+                    float d = msl_dot(w - ppos, normal);
+                    vec3 cp = w - normal * (d * 0.5f);
+                    MJMLX_EMIT(cp, normal, d);
+                }
+            }
+        } else if (xt == 3 || xt == 5 || xt == 6) {
             vec3 ax = vec3(xR[2], xR[5], xR[8]);
             if (xt == 3) {
                 // カプセル: 両端球それぞれがmargin内なら接触(最大2点)

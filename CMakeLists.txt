@@ -328,6 +328,12 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
+    add_executable(test_mesh_plane_rest tests/test_mesh_plane_rest.cpp)
+    target_link_libraries(test_mesh_plane_rest PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_mesh_plane_rest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
     add_executable(test_solver_island_sensor tests/test_solver_island_sensor.cpp)
     target_link_libraries(test_solver_island_sensor PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_solver_island_sensor PRIVATE
@@ -613,6 +619,7 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME solver_island COMMAND test_solver_island)
     add_test(NAME solver_island_sensor COMMAND test_solver_island_sensor)
     add_test(NAME island_geom_types COMMAND test_island_geom_types)
+    add_test(NAME mesh_plane_rest COMMAND test_mesh_plane_rest)
     set_tests_properties(sleep PROPERTIES LABELS "correctness")
 
     add_test(NAME contact_overflow COMMAND test_contact_overflow ${_M}/contact_overflow.xml ${_M}/contact_overflow_rev.xml ${_M}/contact_no_overflow.xml)
