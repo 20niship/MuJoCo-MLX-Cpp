@@ -162,7 +162,7 @@ inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float time
   if(warmstart) export_qacc = true;  // 次stepの初期値にするため、拘束が無いenvでもqaccを必ず書く
   // fast版は前処理付きCGの打ち切りを緩める(1e-6だと反復上限まで回り、1e-3でも物体の挙動(高さ・速度)は変わらず約1.6倍速い)。
   const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : (limits.fast && !solver_use_shared(nv) ? 1e-3f : 1e-6f);
-  const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : (warmstart ? 1e-6f : 1e-10f);  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効。warmstartは0始点より初期値が良く、1e-10(float32の精度限界)まで回すと反復が減らないので緩める
+  const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : (warmstart ? 1e-8f : 1e-10f);  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効。warmstartは1e-8まで緩める(1e-6だとGo2のCPU差が緩やかな動きで数倍に増える。1e-10との速度差は物理stepで約1.5%)
   const float newton_tol = getenv("MJMLX_NTOL") ? (float)atof(getenv("MJMLX_NTOL")) : 1e-4f;  // Newton減少量(g.s)がtrace(M)のこの倍未満なら収束とみなす(CPUとの差は1e-4でも変わらない)。0で無効
   // tendonの拘束行があるモデルは、スレッドごとに判定する早期打ち切り(Newtonのbreakと同じ理由)を出さない。CIのlavapipeで一部のスレッドだけ抜けてbarrierがずれ、qvelが発散した。
   const float ls_tol = (ntlim + ntfl + nteq > 0) ? 0.0f : (getenv("MJMLX_LSTOL") ? (float)atof(getenv("MJMLX_LSTOL")) : 1e-3f);  // 直線探索の二分法を、導関数が初期勾配のこの割合未満で打ち切る。0で無効
