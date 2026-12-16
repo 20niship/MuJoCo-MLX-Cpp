@@ -2,6 +2,7 @@
 // MJMLX_TREE_PAR=1用: 1env=1ワークグループ、1スレッド=1本の木(Mが木ごとのブロック対角で独立のため)。Mは従来どおり密なnv x nv。
 
 #include <algorithm>
+#include <cctype>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -86,11 +87,44 @@ inline int tree_fwd_ln(int T, int B) { int ln = tree_fwd_lnmax(T); while(ln > 1 
 inline int tree_euler_ln(int T, int B) { (void)T; int ln = 32; while(ln > 1 && B % ln) ln /= 2; return ln; }
 
 // tendon/fluid/muscle/site actuator/自由関節の空気抵抗は未対応(呼び側が従来カーネルに戻す)。
+// ソース中の `const int|float NAME[N] = int[](...)|float[](...);` を、実行時の読み取り専用バッファftabの中身(tabの末尾へ追記, 先頭=base)に置き換える。
+// 動的添字の定数配列はSPIR-VのPrivate変数になり、ドライバがスレッドごとのローカルメモリ(物体250個で約63KB/スレッド=VRAM約2.6GB)を確保するため。
+// NAME[expr] は int(ftab[OFF+(expr)]) / ftab[OFF+(expr)] になる。intは float に載せる(2^24未満)。
+inline void externalize_const_tables(std::string& src, std::vector<float>& tab, int base) {
+  struct T { std::string name; int off; bool isint; };
+  std::vector<T> ts;
+  for(size_t p = 0; (p = src.find("const ", p)) != std::string::npos;) {
+    const bool at_line = (p == 0 || src[p - 1] == '\n');
+    const bool isint = src.compare(p, 10, "const int ") == 0, isfl = src.compare(p, 12, "const float ") == 0;
+    size_t nb = p + (isint ? 10 : 12), br = src.find('[', nb), eol = src.find('\n', p);
+    if(!at_line || !(isint || isfl) || br == std::string::npos || br > eol) { p += 6; continue; }
+    size_t lit = src.find("[](", br);
+    if(lit == std::string::npos || lit > eol) { p += 6; continue; }
+    size_t end = src.find(')', lit);
+    T t{src.substr(nb, br - nb), base + (int)tab.size(), isint};
+    std::string body = src.substr(lit + 3, end - lit - 3);
+    for(size_t a = 0; a < body.size();) { size_t c = body.find(',', a); if(c == std::string::npos) c = body.size(); tab.push_back(std::stof(body.substr(a, c - a))); a = c + 1; }
+    src.erase(p, eol + 1 - p);
+    ts.push_back(t);
+  }
+  for(const auto& t : ts) {
+    const std::string key = t.name + "[";
+    for(size_t q = 0; (q = src.find(key, q)) != std::string::npos;) {
+      if(q > 0 && (std::isalnum((unsigned char)src[q - 1]) || src[q - 1] == '_')) { q += key.size(); continue; }
+      size_t e = q + key.size(); int d = 1;
+      while(d > 0) { d += (src[e] == '[') - (src[e] == ']'); e++; }
+      const std::string idx = src.substr(q + key.size(), e - 1 - q - key.size());
+      const std::string acc = "ftab[" + std::to_string(t.off) + "+(" + idx + ")]";
+      src.replace(q, e - q, t.isint ? "int(" + acc + ")" : acc);
+    }
+  }
+}
+
 inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb, int nv, int nq, int nu, int njnt, std::array<float, 3> gravity, const std::vector<int>& body_parentid, const std::vector<float>& body_mass, const std::vector<float>& body_inertia,
                                                     const std::vector<int>& dof_bodyid, const std::vector<int>& dof_parentid, const std::vector<float>& dof_damping, const std::vector<float>& dof_armature, const std::vector<float>& dof_stiffness, const std::vector<int>& dof_qposadr,
                                                     const std::vector<float>& qpos_spring, const std::vector<float>& act_gain0, const std::vector<float>& act_bias0, const std::vector<int>& dof_jtype, const std::vector<int>& dof_rotaxis, const std::vector<int>& dof_jid,
                                                     const std::vector<float>& act_gain1, const std::vector<float>& act_gain2, const std::vector<float>& act_bias1, const std::vector<float>& act_bias2,
-                                                    const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, int rand, const ActLimits* lim, bool block_m = false, const SleepSkip* sk = nullptr) {
+                                                    const std::vector<float>& act_gear, const std::vector<int>& act_qposadr, const std::vector<int>& act_dofadr, const std::vector<float>& body_gravcomp, int rand, const ActLimits* lim, bool block_m = false, const SleepSkip* sk = nullptr, std::vector<float>* ctab = nullptr, int ctab_base = 0) {
   using namespace detail_forward;
   const bool r_base = rand & DR_BASE, r_damp = rand & DR_DAMPING, r_arm = rand & DR_ARMATURE, r_stiff = rand & DR_STIFFNESS, r_grav = rand & DR_GRAVITY;
   const int T = L.T, MB = L.maxB, MD = L.maxD;
@@ -450,7 +484,9 @@ inline mkx::fast::Kernel<> make_forward_tree_kernel(const TreeLayout& L, int nb,
   // worldのsubtree_comを求めるため、各木のrootの部分木質量/質量加重位置をワークグループ内で共有する
   const int lnmax = tree_fwd_lnmax(T);
   std::string header = "shared float fw_m[" + std::to_string(T * lnmax) + "];\nshared float fw_p[" + std::to_string(T * 3 * lnmax) + "];\n";
-  return mkx::fast::compute_kernel("mjmlx_forward_tree", in_names, out_names, ss.str(), header);
+  std::string body = ss.str();
+  if(ctab) externalize_const_tables(body, *ctab, ctab_base);
+  return mkx::fast::compute_kernel("mjmlx_forward_tree", in_names, out_names, body, header);
 }
 
 struct EulerTree {
