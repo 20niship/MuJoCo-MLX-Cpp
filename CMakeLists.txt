@@ -296,6 +296,13 @@ if(MJMLX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    add_executable(bench_flex tests/bench_flex.cpp)
+    target_link_libraries(bench_flex PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(bench_flex PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
     add_executable(test_cfrc_wrench_gpu tests/test_cfrc_wrench_gpu.cpp)
     target_link_libraries(test_cfrc_wrench_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_cfrc_wrench_gpu PRIVATE
