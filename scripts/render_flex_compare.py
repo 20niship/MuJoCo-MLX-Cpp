@@ -122,7 +122,7 @@ def main():
             t = f"t={(f + 1) * stride * model.opt.timestep:.2f}s"
             left = tile(cpu[f], f"CPU MuJoCo {mujoco.__version__}", t)
             if gpu is not None:
-                right = tile(gpu[f], "GPU (本レポ)", f"{t} maxerr={err[: f + 1].max() * 1e3:.2f}mm (now {err[f] * 1e3:.2f}mm)")
+                right = tile(gpu[f], "GPU (this repo)", f"{t} maxerr={err[: f + 1].max() * 1e3:.2f}mm (now {err[f] * 1e3:.2f}mm)")
             else:
                 right = np.zeros_like(left)
                 im = Image.fromarray(right)
