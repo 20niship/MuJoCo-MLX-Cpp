@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.10", "nanobind>=2.4.0", "mujoco==3.5.0"]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.4.0", "mujoco==4.0.1"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -8,15 +8,15 @@ version = "0.1.0"
 description = "MuJoCo-compatible batched GPU physics on Vulkan (MKX backend) with nanobind bindings"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 dependencies = [
-    "mujoco==3.5.0",
+    "mujoco==4.0.1",
     "numpy>=1.26.4",
 ]
 
 [tool.scikit-build]
 wheel.packages = []  # 単一モジュールvkmujoco(拡張)とvkmujoco.pyiはCMakeがinstallする
-wheel.py-api = "cp312"  # 3.12+はabi3 wheel、3.10/3.11はバージョン別wheel
+wheel.py-api = "cp312"  # 3.12+はabi3 wheel、3.11はバージョン別wheel
 wheel.exclude = ["include/**", "lib/**", "lib64/**"]  # mlx_vulkan経由のdoctest等のinstall物を除外
 minimum-version = "build-system.requires"
 build-dir = "build/skbuild/{wheel_tag}"
@@ -60,7 +60,7 @@ default-groups = ["train", "lint"]
 
 [tool.ruff]
 line-length = 200  # 既存スクリプトが長い行を使っている
-target-version = "py310"
+target-version = "py311"
 extend-exclude = ["python/vkmujoco.pyi", "extern", "build*", "runs", "benchmarks"]
 
 [tool.ruff.lint]
