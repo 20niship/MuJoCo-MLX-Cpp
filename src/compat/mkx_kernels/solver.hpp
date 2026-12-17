@@ -351,7 +351,7 @@ float qm_rowt(int bo, int i, int j, uint bid, uint NB) {
      << "const bool EXPORT_QACC = " << (export_qacc ? "true" : "false") << ";\n"
      << "const bool WARMSTART = " << (warmstart ? "true" : "false") << ";\n"
      << "const float NEWTON_TOL = " << solver_fmt_float(newton_tol) << "f;\n"
-     << "const float MJMINVAL_CV = 1e-12f;\n"
+     << "const float MJMINVAL_CV = 1e-5f;\n"  // 4.0はhinge等のみの体のbody_invweight0(並進)が0になりRが床値まで落ち、float32では1e-12だと拘束が発散するため
      << "const float MJMINVAL_SV = 1e-14f;\n"
      << "const float MJMINIMP = 0.0001f;\n"
      << "const float MJMAXIMP = 0.9999f;\n\n";

@@ -22,7 +22,10 @@
     </mesh>
   </asset>
 
-  <option sdf_iterations="5" sdf_initpoints="20"/>
+  <option sdf_iterations="5" sdf_initpoints="20">
+    <!-- 4.0のmulticcd既定onはCPUだけ多点接触にするが、GPUは未実装(1接触)なので揃えて切る -->
+    <flag multiccd="disable"/>
+  </option>
 
   <default>
     <geom solref="0.01 1" solimp=".95 .99 .0001" friction="0.2"/>
