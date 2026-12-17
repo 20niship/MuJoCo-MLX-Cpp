@@ -35,7 +35,7 @@ set(MJMLX_RPATH_DIR "")
 # ── Find MuJoCo ──────────────────────────────────────────────
 set(MUJOCO_ROOT "" CACHE PATH "Path to MuJoCo installation")
 
-# wheelビルド(SKBUILD)は実行時に依存するpip版mujoco(==3.5.0)のみを使う(システムの別バージョンにリンクしない)
+# wheelビルド(SKBUILD)は実行時に依存するpip版mujoco(==4.0.1)のみを使う(システムの別バージョンにリンクしない)
 if(NOT MUJOCO_ROOT AND NOT SKBUILD)
     # Try common locations
     foreach(candidate
@@ -285,6 +285,13 @@ if(MJMLX_BUILD_TESTS)
     add_executable(test_equality_gpu tests/test_equality_gpu.cpp)
     target_link_libraries(test_equality_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
     target_include_directories(test_equality_gpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+
+    add_executable(test_flex_gpu tests/test_flex_gpu.cpp)
+    target_link_libraries(test_flex_gpu PRIVATE mjmlx mujoco_imported tensor_backend)
+    target_include_directories(test_flex_gpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
@@ -686,6 +693,8 @@ if(MJMLX_BUILD_TESTS)
     endforeach()
     # 等式拘束 connect(4節リンクの閉ループ+worldへのball)/ weld(アーム先端のボディ+worldへのweld, torquescale)のGPUバッチ vs MuJoCo C(mj_step)。
     # --min-effect: 等式無効のMuJoCo Cと十分違う(GPUが拘束を無視していない)こと。inactiveはactive=falseが壊れていない確認。
+    add_test(NAME flex_cloth_gpu COMMAND test_flex_gpu ${_M}/flex_cloth.xml --steps 400)
+    add_test(NAME flex_solid_gpu COMMAND test_flex_gpu ${_M}/flex_solid.xml --steps 400)
     add_test(NAME equality_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400)

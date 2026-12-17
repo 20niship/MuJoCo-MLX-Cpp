@@ -860,6 +860,8 @@ struct BatchedStepContext {
     std::vector<KernelFn> rk4_advance;  // RK4のみ(空ならEuler等): 段1..3と最終のqpos,qvel前進(mj_integratePos相当)。係数(A/B)はkernelごとのコンパイル時定数
     std::optional<KernelFn> euler_acc_kernel;  // solverのqaccをそのまま積分する軽量版(コレスキーをやり直さない)
     std::optional<KernelFn> forward_kernel;
+    std::optional<KernelFn> flex_kernel;  // flexの弾性力をqfrc_smoothへ足す(flexが無ければ作らない)
+    mx::array flex_data = mx::array({});
     bool uses_devmem_euler = false;
     bool euler_uses_ten = false, euler_uses_ctrl = false;  // implicit/implicitfastでtendon経由のD(ten_out)/gain2(ctrl)をEulerカーネルに渡す(無ければ従来の5入力)
     bool uses_gpu_forward = false;
@@ -957,7 +959,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     auto ctx = std::make_shared<BatchedStepContext>();
     ctx->limits = limits;
     g_auto_fast = false;
-    if (!legacy && (int)m.cache.free_joints.size() >= kAutoFastMinFree && !m.has_sdf && m.ntendon == 0 && !er && !et && !build_fluid_host(m).on) {
+    if (!legacy && (int)m.cache.free_joints.size() >= kAutoFastMinFree && !m.has_sdf && !m.flex.on && m.ntendon == 0 && !er && !et && !build_fluid_host(m).on) {
         const ForwardHostConsts fc0 = extract_forward_host_consts(m);
         g_auto_fast = fc0.act_lim.muscle.empty() && fc0.act_lim.site.empty();
     }
@@ -1247,6 +1249,11 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             fc.act_gear, fc.act_qposadr, fc.act_dofadr, fc.body_gravcomp, ctx->ten.nten > 0 ? &ctx->ten : nullptr, er ? er->flags : 0, er ? er->free_dof : std::vector<int>{}, &fc.act_lim, fluid_host.on ? &fluid_host : nullptr);
         ctx->fwd_site_xpos = fwd_nu > 0 && !fc.act_lim.site.empty() && !ctx->ten.has_spatial;
         ctx->uses_gpu_forward = true;
+        if (m.flex.on) {
+            ctx->flex_kernel = mkx_kernels::make_flex_kernel(m.flex);
+            ctx->flex_data = mx::array(m.flex.data.data(), {(int)std::max<size_t>(m.flex.data.size(), 1)}, mx::float32);
+            mx::eval(ctx->flex_data);
+        }
         if (tree_par_enabled() && getenv("MJMLX_PROF")) fprintf(stderr, "[prof] tree_par: forward trees=%d euler trees=%d (0=従来経路) block_m=%d(1envあたり要素数、0=密)\n", ctx->fwd_tree_T, ctx->euler_tree_T, ctx->block_m_size);
     }
 
@@ -1740,6 +1747,13 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
 
                 qM_flat = fwd[0];
                 qfrc_smooth_flat = fwd[1];
+                if (ctx->flex_kernel) {
+                    auto fx = (*ctx->flex_kernel)(
+                        mx::fast::kernel_inputs({mx::flatten(qpos_batch), mx::flatten(qvel_batch), qfrc_smooth_flat, ctx->flex_data}),
+                        mx::fast::kernel_shapes({{B * nv}}),
+                        std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "FLEX", 64u), 1, 1});
+                    qfrc_smooth_flat = mx::fast::kernel_outputs(fx)[0];
+                }
                 if (has_ten) ten_flat = fwd[8];
                 // forwardの出力はSoA(成分*B+env)。solver/eulerはSoAのまま読み、state出力は転置してAoSに戻す。
                 auto fwd_aos = [&](int idx, int per, mx::Shape shp) { return mx::reshape(mx::transpose(mx::reshape(fwd[idx], {per, B})), shp); };

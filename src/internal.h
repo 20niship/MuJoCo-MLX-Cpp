@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "compat/mkx_kernels/flex.hpp"
 #include "compat/mx_compat.h"
 #include "mjmlx/mjmlx_types.h"
 
@@ -245,6 +246,7 @@ struct Model {
     // geom_sdf_info: (ngeom, SDF_INFO_STRIDE) = [格子先頭, aabb中心(3), aabb半幅(3), 格子半幅(3), rbound, 軸ごとのセル数(3), 種別(0=格子,1=gearを解析評価), gear属性(5)]。SDFでないgeomは先頭が-1
     static constexpr int SDF_INFO_STRIDE = 20;
     bool has_sdf = false;
+    mkx_kernels::FlexHost flex;  // flexを持たないモデルでは on=false
     mx::array geom_sdf_info = mx::array({});
     mx::array sdf_grid = mx::array({});         // (全SDFのセル数合計,) float: 符号付き距離
 
