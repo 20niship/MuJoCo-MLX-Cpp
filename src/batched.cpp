@@ -431,8 +431,10 @@ static ForwardHostConsts extract_forward_host_consts(const Model& m) {
 // MjmlxBatchedConfig.legacy=1のときは全て従来経路。個別の切替は持たない。
 constexpr int kAutoFastMinFree = 5;  // 高速経路を自動でonにする自由関節の数の下限
 static thread_local bool g_auto_fast = false;
-static bool tree_par_enabled() { return g_auto_fast; }
-static bool block_m_enabled() { return g_auto_fast; }
+constexpr int kFlexSolverFastMinNv = 256;  // これより大きいflexはsolverも疎(非零リスト+Jacobi前処理CG)版にする: nv=192では差が出ず、768では約5倍速い
+static thread_local bool g_flex_fast = false;  // flexの頂点は木が小さく大量にあるので、forward/eulerを木ごと並列+ブロック質量行列にする(solverは従来のまま)
+static bool tree_par_enabled() { return g_auto_fast || g_flex_fast; }
+static bool block_m_enabled() { return g_auto_fast || g_flex_fast; }
 static bool vram_fix_enabled() { return g_auto_fast; }
 static bool g_vram_fix_any = false;  // いずれかのsimがkeep_scratchを使う(resetのcut_history用。cut_historyは値を変えない)
 // 眠った木のkin/forward/euler/衝突の計算を飛ばす機能は、速度の利得が小さく自動では使わない(カーネル側のコードは残してある)。
@@ -968,7 +970,9 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         const ForwardHostConsts fc0 = extract_forward_host_consts(m);
         g_auto_fast = fc0.act_lim.muscle.empty() && fc0.act_lim.site.empty();
     }
-    ctx->limits.fast = (mkx_kernels::solver_fast_default((int)m.cache.free_joints.size()) || g_auto_fast) && !mkx_kernels::solver_use_shared(m.nv);
+    g_flex_fast = !g_auto_fast && !legacy && m.flex.on && m.nv > 32 && !getenv("MJMLX_FLEX_NOFAST") && !m.has_sdf && m.ntendon == 0 && !er && !et && !build_fluid_host(m).on;
+    ctx->limits.fast = (mkx_kernels::solver_fast_default((int)m.cache.free_joints.size()) || g_auto_fast || (g_flex_fast && m.nv > kFlexSolverFastMinNv)) && !mkx_kernels::solver_use_shared(m.nv);
+    if (g_flex_fast && ctx->limits.fast) ctx->limits.cg_tol = 1e-5f;
     ctx->er = er;
     ctx->mocap = mocap;
     ctx->et = et;
