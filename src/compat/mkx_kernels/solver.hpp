@@ -156,7 +156,7 @@ inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false, boo
 // sparse用: 接触ペアごとの関与dofリスト(pair_dofs: 1ペア SP_KR+1 float = [個数, dof昇順...])。sparse可能かの判定のため、ペアあたりの最大dof数も返す。
 constexpr int SP_PD = SP_KR + 1;
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false, SolverLimits limits = {128, 256, 30}, bool block_m = false, bool sparse = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false, SolverLimits limits = {128, 256, 30}, bool block_m = false, bool sparse = false, int flex_nrigid = -1) {
   using namespace detail_solver;
   if(warmstart && !solver_use_shared(nv)) warmstart = false;  // 共有メモリ版のみ対応(非共有版は従来どおり0始点)
   if(warmstart) export_qacc = true;  // 次stepの初期値にするため、拘束が無いenvでもqaccを必ず書く
@@ -1303,6 +1303,26 @@ if (tid == 0u) {
   {
     static const int sabl = getenv("MJMLX_SABL") ? atoi(getenv("MJMLX_SABL")) : 0;  // 計測用: 1=拘束構築直後、2=初期勾配直後でqfrc_constraint=0を書いて終了
     std::string body = ss.str();
+    if(flex_nrigid >= 0) {  // flex接触(pair番号>=flex_nrigid): flex側の並進ヤコビアンは重心座標で配分した頂点(world直下のslide x/y/z)の単位行列。flexが無いモデルではこの置換は走らない。
+      if(sparse) throw std::logic_error("mjmlx solver: flex接触はsparseと併用できない");
+      const std::string k2 = "    {\n        int rid = int(body_rootid_buf[body2]);", k1 = "    {\n        int rid = int(body_rootid_buf[body1]);";
+      const size_t q2 = body.find(k2), q1 = body.find(k1, q2);
+      if(q2 == std::string::npos || q1 == std::string::npos) throw std::logic_error("mjmlx solver: flex接触の置換位置が見つからない");
+      const std::string flex_blk = "    if (pair_idx >= " + std::to_string(flex_nrigid) + ") {\n"
+        "        int xo_ = (int(bid) * MAX_CON + ci) * 12;\n"
+        "        for (int k_ = 0; k_ < 4; k_++) { int da_ = int(fcon_in[xo_+k_]); float w_ = fcon_in[xo_+4+k_];\n"
+        "            if (da_ >= 0) { jacp_tmp(da_*3) += w_; jacp_tmp((da_+1)*3+1) += w_; jacp_tmp((da_+2)*3+2) += w_; } }\n"
+        "        invw_t += fcon_in[xo_+8];\n"
+        "    } else\n";
+      body.insert(q2, flex_blk);
+      // 接線方向をmju_makeFrameと同じにする(ピラミッド錐は接線の向きで結果が変わる): y基準は|n.y|<0.5なら(0,1,0)、さもなくば(0,0,1)
+      const std::string tk = "if (abs(nn.z) < 0.999f) tt1 = msl_cross(nn, vec3(0,0,1));\n    else tt1 = msl_cross(nn, vec3(0,1,0));\n    tt1 = msl_norm(tt1);";
+      const std::string tk2 = "if (abs(nn.z) < 0.999f) tt1 = msl_cross(nn, vec3(0,0,1));\n            else tt1 = msl_cross(nn, vec3(0,1,0));\n            tt1 = msl_norm(tt1);";
+      const std::string mk = "{ vec3 yr_ = abs(nn.y) < 0.5f ? vec3(0,1,0) : vec3(0,0,1); tt1 = msl_norm(yr_ - nn * dot(nn, yr_)); }";
+      for(const std::string* kk : {&tk, &tk2})
+        for(size_t q = body.find(*kk); q != std::string::npos; q = body.find(*kk, q + mk.size())) body.replace(q, kk->size(), mk);
+      // else節は直後の1ブロックだけ。body2ブロックの終端(= body1ブロックの直前)まで { } で囲む必要はない(`else {...}`の1文)。
+    }
     {  // J行の書き込み(等式・frictionloss・limit・接触)。密(従来)は元のテキスト、sparse(MJMLX_SOLVER_SPARSE)は(列番号,値)のリストを書く。
       auto rall = [&](const std::string& key, const std::string& with) { for(size_t q = body.find(key); q != std::string::npos; q = body.find(key, q + with.size())) body.replace(q, key.size(), with); };
       if(!sparse) {
@@ -1740,6 +1760,7 @@ barrier();
   if(warmstart) in_names.push_back("qacc_prev_in");
   if(block_m) in_names.push_back("mtab");
   if(sparse) in_names.push_back("pair_dofs");
+  if(flex_nrigid >= 0) in_names.push_back("fcon_in");
   return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, ss.str(), header);
 }
 

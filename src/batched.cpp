@@ -773,7 +773,8 @@ MJMLX_NO_VECTORIZE static mx::array build_solver_pair_props(const Model& m) {
         data[p*18+16] = cp.invweight_t;
         data[p*18+17] = cp.invweight_r;
     }
-    return mx::array(data.data(), {npairs * 18}, mx::float32);
+    data.insert(data.end(), m.flex.pair_props.begin(), m.flex.pair_props.end());  // flexペアはrigidペアの後ろ(pair番号 = npairs + flexペア番号)
+    return mx::array(data.data(), {(int)data.size()}, mx::float32);
 }
 
 // Build body_dof_masks buffer (nb × nv flat)
@@ -860,6 +861,8 @@ struct BatchedStepContext {
     std::vector<KernelFn> rk4_advance;  // RK4のみ(空ならEuler等): 段1..3と最終のqpos,qvel前進(mj_integratePos相当)。係数(A/B)はkernelごとのコンパイル時定数
     std::optional<KernelFn> euler_acc_kernel;  // solverのqaccをそのまま積分する軽量版(コレスキーをやり直さない)
     std::optional<KernelFn> forward_kernel;
+    std::optional<KernelFn> flex_coll_kernel;  // flex x geom 接触(flexに接触ペアがある時だけ作る)
+    int flex_nrigid_pairs = 0;
     std::optional<KernelFn> flex_kernel;  // flexの弾性力をqfrc_smoothへ足す(flexが無ければ作らない)
     mx::array flex_data = mx::array({});
     bool uses_devmem_euler = false;
@@ -1336,8 +1339,15 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         ctx->uses_gpu_collision = true;
     }
 
+    if (!m.flex.cpairs.empty() && !dis_contact) {
+        ctx->flex_nrigid_pairs = (int)m.cache.collision_pairs.size();
+        ctx->flex_coll_kernel = mkx_kernels::make_flex_collision_kernel(m.flex, m.ngeom, ctx->limits.max_con, ctx->flex_nrigid_pairs);
+        ctx->flex_data = mx::array(m.flex.data.data(), {(int)std::max<size_t>(m.flex.data.size(), 1)}, mx::float32);
+        mx::eval(ctx->flex_data);
+    }
+
     // Build solver kernel (constraint construction + Newton solver) whenever there's anything to collide.
-    if (m.cache.collision_pairs.size() > 0 && !dis_constraint) {
+    if ((m.cache.collision_pairs.size() > 0 || !m.flex.cpairs.empty()) && !dis_constraint) {
         {
             auto lt = build_solver_limit_table(m, ctx->solver_nlim, ctx->solver_nblim);
             auto ft = build_solver_friction_table(m, ctx->solver_nfl);
@@ -1369,7 +1379,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         int raw_si = (solver_iters_override > 0) ? solver_iters_override : std::max(m.opt.iterations, 1);
         // モデル既定のiterations(CPU厳密Cholesky向けに100等)はGPUのCGソルバでは過大なので3で頭打ちにする。呼び出し側がsolver_iterationsで明示した値は尊重する(接触が複数重なると3回では収束せず速度が発散する場合がある)。
         // SDF接触は1ペアで多数点(sdf_initpoints)になり剛性も高いため、3回ではNewtonが収束せず発散/脱落する(SDFギアは5回以上で一致)。
-        int si = (solver_iters_override > 0) ? solver_iters_override : std::min(raw_si, m.has_sdf ? 10 : 3);
+        int si = (solver_iters_override > 0) ? solver_iters_override : std::min(raw_si, (m.has_sdf || !m.flex.cpairs.empty()) ? 10 : 3);  // flexの接触は数が多く3回では収束しない(布とboxで10回でCPUと一致)
         const int cgi = ctx->limits.cg_iters;  // CPUとの差を小さくするため十分に回す(CG_TOLで早期終了する)
         // frictionloss拘束(区分二次で飽和する)は有効/無効の切り替わりを反復で辿るため、3回では静止付近で1e-2級のずれが残る(8回で1e-4)。速度優先ならconfigのsolver_iterationsで下げられる。
         if (ctx->solver_nfl > 0 || ctx->solver_ntfl > 0) si = std::max(si, std::min(raw_si, 8));
@@ -1431,7 +1441,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             ctx->solver_kernel = mkx_kernels::make_island_solver_kernel(isl_shape, m.nbody, m.nv, m.nq, m.opt.timestep, refsafe, m.opt.impratio, 12, ctx->solver_nlim, ctx->solver_nfl, ctx->solver_neq, ctx->limits.max_con, ctx->island_W, 0.3f, 4e-3f);
         } else
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0, ctx->solver_sparse);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0, ctx->solver_sparse, ctx->flex_coll_kernel ? ctx->flex_nrigid_pairs : -1);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
         if (!dis_contact)  // 接触が無ければcfrc_ext(接触力のbody別合計)も不要
             ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, ctx->limits.max_con)
@@ -1810,6 +1820,24 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         have_ovf = true;
                     }
 
+                    mx::array flex_fcon = mx::zeros({1});
+                    if (ctx->flex_coll_kernel) {  // rigidの接触の後ろへflex x geomの接触を足す
+                        auto ovf_in = ctx->uses_gpu_collision ? coll[2] : mx::zeros({B});
+                        auto fc = (*ctx->flex_coll_kernel)(
+                            mx::fast::kernel_inputs({geom_xpos_flat, geom_xmat_flat, mx::flatten(qpos_batch), ctx->flex_data, coll[0], coll[1], ovf_in}),
+                            mx::fast::kernel_shapes({{con_buf_sz}, {B}, {B}, {B * ctx->limits.max_con * mkx_kernels::FlexHost::CON_X}}),
+                            std::array<uint32_t, 3>{static_cast<uint32_t>(B), 1, 1}, std::array<uint32_t, 3>{env_threadgroup(B, "FLEXC", 32u), 1, 1});
+                        // MX_MARK_PERSISTENTは行番号で確保先を決めるので1行に1つ
+                        MX_MARK_PERSISTENT(fc[0], owner);
+                        MX_MARK_PERSISTENT(fc[1], owner);
+                        MX_MARK_PERSISTENT(fc[2], owner);
+                        MX_MARK_PERSISTENT(fc[3], owner);
+                        coll = mx::fast::kernel_outputs(fc);
+                        flex_fcon = coll[3];
+                        ovf_coll = coll[2];
+                        have_ovf = true;
+                    }
+
                     if (ctx->uses_gpu_solver) {
                         int scratch_sz = ctx->solver_scratch_size;
                         std::vector<mx::array> solver;
@@ -1836,6 +1864,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             if (ctx->block_m_size > 0) solver_in.push_back(ctx->block_m_dof_tab);
                             if (ctx->solver_sparse) solver_in.push_back(ctx->solver_pair_dofs);
                             if (ctx->solver_island) solver_in.push_back(ctx->island_tab);
+                            if (ctx->flex_coll_kernel) solver_in.push_back(flex_fcon);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
                                 mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * ctx->limits.max_con * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),
@@ -1859,7 +1888,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                         }
                         qfrc_constraint_flat = solver[0];
                         prof_stage("solver", solver);
-                        if (ctx->uses_gpu_collision) {
+                        if (ctx->uses_gpu_collision || ctx->flex_coll_kernel) {
                         std::vector<mx::array> cfrc_in = {coll[0], coll[1], solver[2], ctx->solver_pair_props};
                         if (ctx->cfrc_wrench) { cfrc_in.push_back(mx::flatten(subtree_com_out)); cfrc_in.push_back(ctx->solver_body_rootid); }
                         if (want_con) { con_data_o = coll[0]; con_cnt_o = coll[1]; con_fn_o = solver[2]; }
@@ -2344,7 +2373,8 @@ MJMLX_API MjmlxBatchedSim* mjmlx_batched_create(
                 handle->sim.mocap = mc;
             }
             model->model.init_cache();
-            const auto limits = mjmlx::mkx_kernels::solver_limits(nv, (int)model->model.cache.free_joints.size(), config->max_contacts, config->max_constraints, config->cg_iterations);
+            const bool flex_con = !model->model.flex.cpairs.empty();  // flexの接触は1要素ごとに出るため既定の上限(128/256)では足りない
+            const auto limits = mjmlx::mkx_kernels::solver_limits(nv, (int)model->model.cache.free_joints.size(), config->max_contacts > 0 ? config->max_contacts : (flex_con ? 512 : 0), config->max_constraints > 0 ? config->max_constraints : (flex_con ? 1024 : 0), config->cg_iterations);
             handle->sim.max_contacts = limits.max_con;
             const float sleep_tol_cfg = model->model.opt.sleep_enable ? model->model.opt.sleep_tolerance : config->sleep_tolerance;  // MJCFの<flag sleep="enable"/>を優先し、無いときだけConfigの値
             handle->sim.compiled_step = mjmlx::make_batched_step(

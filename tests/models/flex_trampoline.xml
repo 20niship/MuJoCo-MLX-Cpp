@@ -1,0 +1,12 @@
+<mujoco>
+  <option integrator="Euler" timestep="0.0005" gravity="0 0 -9.81"/>
+  <worldbody>
+    <geom type="plane" size="2 2 .1" pos="0 0 -.5"/>
+    <body pos="0 0 .2"><freejoint/><geom type="sphere" size=".05" mass=".3"/></body>
+    <flexcomp name="f" type="grid" count="8 8 1" spacing=".05 .05 .05" dim="2" radius=".005" mass=".5" pos="0 0 .15">
+      <pin id="0 7 56 63"/>
+      <elasticity young="3e4" poisson="0.2" thickness="1e-2" damping="0.01" elastic2d="both"/>
+      <contact selfcollide="none"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>
