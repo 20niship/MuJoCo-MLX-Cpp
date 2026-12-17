@@ -157,7 +157,7 @@ inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false, boo
 // sparse用: 接触ペアごとの関与dofリスト(pair_dofs: 1ペア SP_KR+1 float = [個数, dof昇順...])。sparse可能かの判定のため、ペアあたりの最大dof数も返す。
 constexpr int SP_PD = SP_KR + 1;
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false, SolverLimits limits = {128, 256, 30}, bool block_m = false, bool sparse = false, int flex_nrigid = -1, int flex_edge_rows = 0) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false, SolverLimits limits = {128, 256, 30}, bool block_m = false, bool sparse = false, int flex_nrigid = -1, int flex_edge_rows = 0, int flex_slots = 4) {
   using namespace detail_solver;
   if(warmstart && !solver_use_shared(nv)) warmstart = false;  // 共有メモリ版のみ対応(非共有版は従来どおり0始点)
   if(warmstart) export_qacc = true;  // 次stepの初期値にするため、拘束が無いenvでもqaccを必ず書く
@@ -1313,10 +1313,10 @@ if (tid == 0u) {
       const size_t q2 = body.find(k2), q1 = body.find(k1, q2);
       if(q2 == std::string::npos || q1 == std::string::npos) throw std::logic_error("mjmlx solver: flex接触の置換位置が見つからない");
       const std::string flex_blk = "    if (pair_idx >= " + std::to_string(flex_nrigid) + ") {\n"
-        "        int xo_ = (int(bid) * MAX_CON + ci) * 12;\n"
-        "        for (int k_ = 0; k_ < 4; k_++) { int da_ = int(fcon_in[xo_+k_]); float w_ = fcon_in[xo_+4+k_];\n"
+        "        int xo_ = (int(bid) * MAX_CON + ci) * " + std::to_string(2 * flex_slots + 4) + ";\n"
+        "        for (int k_ = 0; k_ < " + std::to_string(flex_slots) + "; k_++) { int da_ = int(fcon_in[xo_+k_]); float w_ = fcon_in[xo_+" + std::to_string(flex_slots) + "+k_];\n"
         "            if (da_ >= 0) { jacp_tmp(da_*3) += w_; jacp_tmp((da_+1)*3+1) += w_; jacp_tmp((da_+2)*3+2) += w_; } }\n"
-        "        invw_t += fcon_in[xo_+8];\n"
+        "        invw_t += fcon_in[xo_+" + std::to_string(2 * flex_slots) + "];\n"
         "    } else\n";
       body.insert(q2, flex_blk);
       // 接線方向をmju_makeFrameと同じにする(ピラミッド錐は接線の向きで結果が変わる): y基準は|n.y|<0.5なら(0,1,0)、さもなくば(0,0,1)

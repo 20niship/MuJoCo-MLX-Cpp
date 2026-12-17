@@ -19,6 +19,7 @@
 namespace mjmlx::mkx_kernels {
 
 constexpr int FXV = 6;  // 頂点表の1頂点あたりfloat数
+constexpr int IVS = 8;  // 補間flexの頂点表の1頂点あたりfloat数
 
 struct FlexHost {
   bool on = false;
@@ -32,6 +33,9 @@ struct FlexHost {
     float kd = 0, damp = 0, radius = 0;  // 伸びのRayleigh減衰 = damping/dt、曲げの減衰 = damping
     bool stretch = false;
     int cbase = 0, ncelem = 0;  // 接触用: 有効な要素の頂点番号表(dim+1個/要素)
+    // 補間flex(trilinear/quadratic)。vbaseは頂点表(IVSfloat/頂点: セル,局所座標xyz,基準座標xyz,予備)、nbaseはノード表(FXV/ノード)、cellbaseはセル表
+    int interp = 0, cx = 0, cy = 0, cz = 0, nnode = 0, nbase = 0, ncell = 0, cellbase = 0, cstride = 0;
+    int npc() const { return (interp + 1) * (interp + 1) * (interp + 1); }
   };
   struct CPair {  // flexと衝突するgeom(拘束の係数はpair_propsに18float/ペアで持つ)
     int g = 0, f = 0, type = 0;
@@ -41,7 +45,8 @@ struct FlexHost {
   std::vector<float> pair_props;  // solverのpair_props形式(batched.cppのbuild_solver_pair_propsと同じ18float)
   int fe_rows = 0;                // edge equalityの行数
   std::vector<float> fe_tab;      // 1行20float: [qa1,da1,p1xyz, qa2,da2,p2xyz, L0, solref2, solimp5, invweight, 予備]
-  static constexpr int CON_X = 12;  // 接触ごとの頂点情報: dof先頭x4, 重みx4, invweight(並進), 予備x3
+  int slots = 4;  // 接触ごとに持つ(dof先頭,重み)の数。頂点4つで足りるが補間flexはセルのノード数(8/27)
+  int con_x() const { return 2 * slots + 4; }  // 接触ごとの頂点情報: dof先頭xslots, 重みxslots, invweight(並進), 予備x3
   std::vector<One> flex;
 };
 
@@ -132,6 +137,93 @@ inline void build_flex_edge_eq(const mjModel* m, FlexHost& h) {
   }
 }
 
+// 補間flex(flexcomp dof=trilinear/quadratic, 体積モード)。頂点はセルのノード位置のLagrange補間、弾性はセルごとの密な剛性行列K(回転補正つき)。
+// ノードbodyはworld直下のslide3本(ノード位置=body_pos+offset+qpos)か、world固定(ピン)のみ。形状補間のcell/局所座標はmju_cellLookupと同じ。
+inline void build_flex_interp(const mjModel* m, FlexHost& h, FlexHost::One& o, int f, const mjData* d0) {
+  const int order = m->flex_interp[f];
+  if(order < 0) throw std::runtime_error("flex: shell-mode interpolated flex (dof=trilinear on dim=2 / interp<0) unsupported on GPU yet");
+  if(order > 2) throw std::runtime_error("flex: interpolation order > 2 unsupported");
+  if(m->flex_edgeequality[f] != 0) throw std::runtime_error("flex: edge/strain equality on interpolated flex unsupported on GPU yet");
+  o.interp = order;
+  o.cx = m->flex_cellnum[3 * f]; o.cy = m->flex_cellnum[3 * f + 1]; o.cz = m->flex_cellnum[3 * f + 2];
+  const int NY = o.cy * order + 1, NZ = o.cz * order + 1, nnode = (o.cx * order + 1) * NY * NZ;
+  if(nnode != m->flex_nodenum[f]) throw std::runtime_error("flex: interp node count mismatch");
+  o.nnode = nnode;
+  o.nvert = m->flex_vertnum[f];
+  o.radius = (float)m->flex_radius[f];
+  const int nadr = m->flex_nodeadr[f];
+  // ノード表(FXV)
+  o.nbase = static_cast<int>(h.data.size());
+  for(int i = 0; i < nnode; i++) {
+    const int b = m->flex_nodebodyid[nadr + i];
+    const double* off = m->flex_node + 3 * (nadr + i);
+    const double* ofs = m->flex_centered[f] ? nullptr : off;  // 中心化flexはbody原点がノード位置
+    if(b == 0) {  // 固定ノード(ピン): 世界位置 = flex_node(中心化なら原点)
+      const double* o3 = m->flex_centered[f] ? d0->xpos : off;
+      h.data.insert(h.data.end(), {-1.f, -1.f, (float)o3[0], (float)o3[1], (float)o3[2], 0.f});
+      continue;
+    }
+    bool ok = m->body_parentid[b] == 0 && m->body_jntnum[b] == 3 && std::abs(m->body_quat[4 * b] - 1) < 1e-9;
+    const int j0 = m->body_jntadr[b];
+    for(int k = 0; ok && k < 3; k++) {
+      const int j = j0 + k;
+      ok = m->jnt_type[j] == mjJNT_SLIDE && std::abs(m->jnt_axis[3 * j + k] - 1) < 1e-9 && m->jnt_qposadr[j] == m->jnt_qposadr[j0] + k && m->jnt_dofadr[j] == m->jnt_dofadr[j0] + k;
+    }
+    if(!ok) throw std::runtime_error("flex: interpolated flex node bodies must be world children with x/y/z slide joints (or world-fixed pins) on GPU");
+    h.data.insert(h.data.end(), {(float)m->jnt_qposadr[j0], (float)m->jnt_dofadr[j0], (float)(m->body_pos[3 * b] + (ofs ? ofs[0] : 0)), (float)(m->body_pos[3 * b + 1] + (ofs ? ofs[1] : 0)), (float)(m->body_pos[3 * b + 2] + (ofs ? ofs[2] : 0)), (float)m->body_invweight0[2 * b]});
+  }
+  // 頂点表(IVS): [セル, 局所座標xyz, 基準座標xyz, 予備] (mju_cellLookup)
+  o.vbase = static_cast<int>(h.data.size());
+  const int cn[3] = {o.cx, o.cy, o.cz};
+  for(int v = 0; v < o.nvert; v++) {
+    const int g = m->flex_vertadr[f] + v;
+    const double* c = m->flex_vert0 + 3 * g;
+    int ci[3];
+    for(int a = 0; a < 3; a++) ci[a] = std::max(0, std::min(cn[a] - 1, (int)std::floor(c[a] * cn[a])));
+    const int cell = m->flex_vertcell[g];
+    double loc[3];
+    int cur = cell;
+    if(cell >= 0 && cell != ci[0] * o.cy * o.cz + ci[1] * o.cz + ci[2]) {
+      ci[2] = cell % o.cz; ci[1] = (cell / o.cz) % o.cy; ci[0] = cell / (o.cy * o.cz);
+      for(int a = 0; a < 3; a++) loc[a] = std::min(std::max(c[a] * cn[a] - ci[a], -0.02), 1.02);
+    } else {
+      cur = ci[0] * o.cy * o.cz + ci[1] * o.cz + ci[2];
+      for(int a = 0; a < 3; a++) loc[a] = std::min(std::max(c[a] * cn[a] - ci[a], 0.0), 1.0);
+    }
+    h.data.insert(h.data.end(), {(float)cur, (float)loc[0], (float)loc[1], (float)loc[2], (float)c[0], (float)c[1], (float)c[2], 0.f});
+  }
+  // セル表: [ノード番号(npe), 基準位置(3npe), dref(3), M0(9), K((3npe)^2)]。M0は基準位置での変形勾配(ほぼ単位行列)で、float32で変位が0なら回転も厳密に0にするために別に持つ。剛性0のセル(空)は飛ばす
+  const int npe = o.npc(), n3 = 3 * npe;
+  o.cstride = npe + n3 + 3 + 9 + n3 * n3;  // + 基準状態の変形勾配M0(9)
+  o.cellbase = static_cast<int>(h.data.size());
+  const int sadr = m->flex_stiffnessadr[f];
+  if(sadr >= 0) {
+    const mjtNum* K = m->flex_stiffness + sadr;
+    const double* x0g = m->flex_node0 + 3 * nadr;
+    for(int ci = 0; ci < o.cx; ci++) for(int cj = 0; cj < o.cy; cj++) for(int ck = 0; ck < o.cz; ck++) {
+      const int fe = ci * o.cy * o.cz + cj * o.cz + ck;
+      const mjtNum* ke = K + (size_t)fe * n3 * n3;
+      if(ke[0] == 0) continue;
+      std::vector<int> gi;
+      for(int li = 0; li <= order; li++) for(int lj = 0; lj <= order; lj++) for(int lk = 0; lk <= order; lk++) gi.push_back(((ci * order + li) * NY + (cj * order + lj)) * NZ + ck * order + lk);
+      for(int n = 0; n < npe; n++) h.data.push_back((float)gi[n]);
+      for(int n = 0; n < npe; n++) for(int k = 0; k < 3; k++) h.data.push_back((float)x0g[3 * gi[n] + k]);
+      double dref[3], M0[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+      for(int k = 0; k < 3; k++) { dref[k] = x0g[3 * gi[npe - 1] + k] - x0g[3 * gi[0] + k]; h.data.push_back((float)dref[k]); }
+      auto phi = [&](double t, int i) { return order == 1 ? (i == 0 ? 1 - t : t) : (i == 0 ? 2 * t * t - 3 * t + 1 : i == 1 ? 4 * (t - t * t) : 2 * t * t - t); };
+      auto dphi = [&](double t, int i) { return order == 1 ? (i == 0 ? -1.0 : 1.0) : (i == 0 ? 4 * t - 3 : i == 1 ? 4 * (1 - 2 * t) : 4 * t - 1); };
+      for(int li = 0, id = 0; li <= order; li++) for(int lj = 0; lj <= order; lj++) for(int lk = 0; lk <= order; lk++, id++) {
+        const double gr[3] = {dphi(.5, li) * phi(.5, lj) * phi(.5, lk), phi(.5, li) * dphi(.5, lj) * phi(.5, lk), phi(.5, li) * phi(.5, lj) * dphi(.5, lk)};
+        for(int r = 0; r < 3; r++) for(int q = 0; q < 3; q++) M0[3 * r + q] += x0g[3 * gi[id] + r] * gr[q];
+      }
+      for(int r = 0; r < 3; r++) for(int q = 0; q < 3; q++) h.data.push_back((float)(dref[q] > 1e-15 ? M0[3 * r + q] / dref[q] : M0[3 * r + q]));
+      for(size_t i = 0; i < (size_t)n3 * n3; i++) h.data.push_back((float)ke[i]);
+      o.ncell++;
+    }
+  }
+  o.damp = (float)m->flex_damping[f];
+}
+
 inline FlexHost build_flex_host(const mjModel* m) {
   FlexHost h;
   if(m->nflex == 0) return h;
@@ -143,14 +235,18 @@ inline FlexHost build_flex_host(const mjModel* m) {
   mjData* d0 = mj_makeData(m);
   mj_kinematics(m, d0);
   mj_flex(m, d0);
-  if(m->opt.integrator == mjINT_IMPLICIT || m->opt.integrator == mjINT_IMPLICITFAST || m->opt.integrator == mjINT_RK4)
+  if(m->opt.integrator != mjINT_EULER)
     throw std::runtime_error("flex: GPU backend supports integrator=Euler only for now");
   for(int f = 0; f < m->nflex; f++) {
     FlexHost::One o;
     o.dim = m->flex_dim[f];
     if(o.dim != 2 && o.dim != 3) throw std::runtime_error("flex: only dim=2/3 flex is supported on GPU (1D rods unsupported)");
-    if(m->flex_interp[f] != 0) throw std::runtime_error("flex: interpolated (trilinear/quadratic) flex unsupported on GPU yet");
     if(m->flex_plasticadr[f] >= 0) throw std::runtime_error("flex: plasticity unsupported on GPU yet");
+    if(m->flex_interp[f] != 0) {
+      build_flex_interp(m, h, o, f, d0);
+      h.flex.push_back(o);
+      continue;
+    }
     const int vadr = m->flex_vertadr[f];
     o.nvert = m->flex_vertnum[f];
     o.radius = (float)m->flex_radius[f];
@@ -211,6 +307,7 @@ inline FlexHost build_flex_host(const mjModel* m) {
   }
   build_flex_contacts(m, h);
   build_flex_edge_eq(m, h);
+  for(const auto& o : h.flex) if(o.interp) h.slots = std::max(h.slots, o.npc());
   mj_deleteData(d0);
   return h;
 }
@@ -224,6 +321,82 @@ inline std::string f(double x) {
   return t + "f";
 }
 }  // namespace detail_flex
+
+// 補間flex共通のGLSL: 1次元形状関数と、Mueller et al.の回転抽出(mju_mat2Rotの反復部。停留点の180度反転処理は省略)
+inline const char* const kInterpGlsl = R"GLSL(
+float fi_phi(float s, int i, int ord) {
+  if (ord == 1) return i == 0 ? 1.0 - s : s;
+  return i == 0 ? 2.0*s*s - 3.0*s + 1.0 : (i == 1 ? 4.0*(s - s*s) : 2.0*s*s - s);
+}
+float fi_dphi(float s, int i, int ord) {
+  if (ord == 1) return i == 0 ? -1.0 : 1.0;
+  return i == 0 ? 4.0*s - 3.0 : (i == 1 ? 4.0*(1.0 - 2.0*s) : 4.0*s - 1.0);
+}
+mat3 fi_q2m(vec4 q) {
+  float w = q.x, x = q.y, y = q.z, z = q.w;
+  return mat3(1.0-2.0*(y*y+z*z), 2.0*(x*y+w*z), 2.0*(x*z-w*y),
+              2.0*(x*y-w*z), 1.0-2.0*(x*x+z*z), 2.0*(y*z+w*x),
+              2.0*(x*z+w*y), 2.0*(y*z-w*x), 1.0-2.0*(x*x+y*y));
+}
+mat3 fi_rot(float M[9]) {
+  vec4 q = vec4(1.0, 0.0, 0.0, 0.0);
+  vec3 cm0 = vec3(M[0], M[3], M[6]), cm1 = vec3(M[1], M[4], M[7]), cm2 = vec3(M[2], M[5], M[8]);
+  for (int it = 0; it < 30; it++) {
+    mat3 R = fi_q2m(q);
+    vec3 om = cross(R[0], cm0) + cross(R[1], cm1) + cross(R[2], cm2);
+    float tr = dot(R[0], cm0) + dot(R[1], cm1) + dot(R[2], cm2);
+    om /= abs(tr) + 1e-15;
+    float w = length(om);
+    if (w < 1e-6) break;
+    vec3 ax = om / w;
+    float sh = sin(0.5*w), ch = cos(0.5*w);
+    vec4 qr = vec4(ch, ax * sh);
+    q = vec4(qr.x*q.x - qr.y*q.y - qr.z*q.z - qr.w*q.w,
+             qr.x*q.y + qr.y*q.x + qr.z*q.w - qr.w*q.z,
+             qr.x*q.z - qr.y*q.w + qr.z*q.x + qr.w*q.y,
+             qr.x*q.w + qr.y*q.z - qr.z*q.y + qr.w*q.x);
+    q = normalize(q);
+  }
+  return fi_q2m(q);
+}
+)GLSL";
+
+// 補間flexの弾性力: セルごとに変形勾配から回転Rを求め(mju_mat2Rot)、f = R K (R^T x - x0 + damping R^T v) をノードのdofへ足す
+inline void gen_interp_force(std::ostringstream& ss, const FlexHost::One& o) {
+  using detail_flex::f;
+  const int npe = o.npc(), n3 = 3 * npe, ord = o.interp;
+  ss << "{\n"
+     << "  for (int c = 0; c < " << o.ncell << "; c++) {\n"
+     << "    int co = " << o.cellbase << " + c*" << o.cstride << ";\n"
+     << "    int no[" << npe << "]; vec3 x[" << npe << "], vv[" << npe << "];\n"
+     << "    for (int i = 0; i < " << npe << "; i++) { no[i] = " << o.nbase << " + " << FXV << "*int(fxc[co+i]); x[i] = fx_pos(b, no[i]); vv[i] = fx_vel(b, no[i]); }\n"
+     << "    float M[9] = float[](0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);\n"
+     << "    vec3 u[" << npe << "], x0[" << npe << "];\n"
+     << "    int id = 0;\n"
+     << "    for (int i = 0; i <= " << ord << "; i++) for (int j = 0; j <= " << ord << "; j++) for (int k = 0; k <= " << ord << "; k++) {\n"
+     << "      x0[id] = vec3(fxc[co+" << npe << "+3*id], fxc[co+" << npe << "+3*id+1], fxc[co+" << npe << "+3*id+2]);\n"
+     << "      u[id] = x[id] - x0[id];\n"
+     << "      vec3 g = vec3(fi_dphi(0.5,i," << ord << ")*fi_phi(0.5,j," << ord << ")*fi_phi(0.5,k," << ord << "), fi_phi(0.5,i," << ord << ")*fi_dphi(0.5,j," << ord << ")*fi_phi(0.5,k," << ord << "), fi_phi(0.5,i," << ord << ")*fi_phi(0.5,j," << ord << ")*fi_dphi(0.5,k," << ord << "));\n"
+     << "      for (int r = 0; r < 3; r++) for (int q = 0; q < 3; q++) M[3*r+q] += u[id][r] * g[q];\n"
+     << "      id++;\n"
+     << "    }\n"
+     // 変形勾配 = M0 + 変位の勾配(変位から作ると静止状態で回転が厳密に単位になる)
+     << "    for (int q = 0; q < 3; q++) { float dr = fxc[co+" << npe + n3 << "+q]; for (int r = 0; r < 3; r++) M[3*r+q] = (dr > 1e-15 ? M[3*r+q] / dr : M[3*r+q]) + fxc[co+" << npe + n3 + 3 << "+3*r+q]; }\n"
+     << "    mat3 R = fi_rot(M); mat3 RT = transpose(R);\n"
+     << "    float g[" << n3 << "];\n"
+     << "    for (int i = 0; i < " << npe << "; i++) {\n"
+     << "      vec3 d = RT * u[i] + (RT * x0[i] - x0[i]) + " << f(o.damp) << " * (RT * vv[i]);\n"
+     << "      g[3*i] = d.x; g[3*i+1] = d.y; g[3*i+2] = d.z;\n"
+     << "    }\n"
+     << "    int ko = co + " << npe + n3 + 12 << ";\n"
+     << "    for (int i = 0; i < " << npe << "; i++) {\n"
+     << "      vec3 fe = vec3(0.0);\n"
+     << "      for (int a = 0; a < 3; a++) { float acc = 0.0; int row = ko + (3*i+a)*" << n3 << "; for (int k = 0; k < " << n3 << "; k++) acc += fxc[row+k] * g[k]; fe[a] = acc; }\n"
+     << "      FXADD(no[i], R * fe);\n"
+     << "    }\n"
+     << "  }\n"
+     << "}\n";
+}
 
 // 入力: qpos(AoS B*nq), qvel(AoS B*nv), qfrc_in(SoA nv*B), fxc(定数)。出力: qfrc_out(SoA) = qfrc_in + flexの受動力
 inline mkx::fast::Kernel<> make_flex_kernel(const FlexHost& h) {
@@ -243,6 +416,9 @@ vec3 fx_vel(uint b, int o) {
   return vec3(qvel[b*NV+uint(da)], qvel[b*NV+uint(da)+1u], qvel[b*NV+uint(da)+2u]);
 }
 )GLSL";
+  bool any_interp = false;
+  for(const auto& o : h.flex) any_interp |= o.interp != 0;
+  if(any_interp) hdr << kInterpGlsl;
   ss << "uint b = gl_GlobalInvocationID.x;\n"
      << "uint NB = gl_NumWorkGroups.x * gl_WorkGroupSize.x;\n"
      << "for (uint i = 0u; i < NV; i++) qfrc_out[i*NB+b] = qfrc_in[i*NB+b];\n"
@@ -250,6 +426,7 @@ vec3 fx_vel(uint b, int o) {
      << "#define FXADD(o, F) { int da_ = int(fxc[o+1]); if (da_ >= 0) { vec3 F_ = (F); qfrc_out[uint(da_)*NB+b] += F_.x; qfrc_out[uint(da_+1)*NB+b] += F_.y; qfrc_out[uint(da_+2)*NB+b] += F_.z; } }\n";
   for(size_t fi = 0; fi < h.flex.size(); fi++) {
     const auto& o = h.flex[fi];
+    if(o.interp) { if(o.ncell > 0) gen_interp_force(ss, o); continue; }
     const int ne = o.dim == 2 ? 3 : 6, nv1 = o.dim + 1;
     ss << "{\n";
     if(o.stretch && o.nelem > 0) {
@@ -305,13 +482,13 @@ vec3 fx_vel(uint b, int o) {
 }
 
 // flex x geom 接触(engine_collision_flex.cの移植)。rigidの接触バッファ(contact_data_in/count_in)の後ろへ、flexの接触を足して出力する。
-// 出力: contact_data_out(AoS, 8float/接触, 末尾pair番号=nrigid+flexペア番号), contact_count_out, contact_overflow_out(入力+落とした数), fcon_out(接触ごとCON_X float: 頂点のdof先頭x4, 重みx4, invweight, 予備)
+// 出力: contact_data_out(AoS, 8float/接触, 末尾pair番号=nrigid+flexペア番号), contact_count_out, contact_overflow_out(入力+落とした数), fcon_out(接触ごとcon_x float: 頂点のdof先頭xslots, 重みxslots, invweight, 予備)
 // 入力: geom_xpos(SoA ng*3 x B), geom_xmat(SoA ng*9 x B), qpos(AoS), fxc, 接触バッファ入力
 inline mkx::fast::Kernel<> make_flex_collision_kernel(const FlexHost& h, int ng, int max_con, int nrigid) {
   using detail_flex::f;
   std::ostringstream hdr, ss;
-  hdr << "#define NQ " << h.nq << "u\n#define NV " << h.nv << "u\n#define MAXCON " << max_con << "\n#define NG " << ng << "\n#define CX " << FlexHost::CON_X << "\n";
-  hdr << R"GLSL(
+  hdr << "#define NQ " << h.nq << "u\n#define NV " << h.nv << "u\n#define MAXCON " << max_con << "\n#define NG " << ng << "\n#define CX " << h.con_x() << "\n";
+  std::string cglsl = R"GLSL(
 vec3 fx_pos(uint b, int o) {
   int qa = int(fxc[o]);
   vec3 p = vec3(fxc[o+2], fxc[o+3], fxc[o+4]);
@@ -575,18 +752,98 @@ void fc_cap_tri(vec3 pos, vec3 axis, float radius, float len, vec3 t1, vec3 t2, 
   }
 }
 )GLSL";
+  bool any_interp = false;
+  for(const auto& o : h.flex) any_interp |= o.interp != 0;
+  if(any_interp) {
+    auto rep = [&](const std::string& from, const std::string& to) {
+      const size_t q = cglsl.find(from);
+      if(q == std::string::npos) throw std::logic_error("flex collision: GLSL replacement anchor not found");
+      cglsl.replace(q, from.size(), to);
+    };
+    // 補間flexが無いモデルでは(slots=4)従来のGLSLをそのまま使う。ここは補間flexがある時だけ走る
+    rep("    fcon_out[x+4+k] = ok ? w[k] : 0.0;\n", "    fcon_out[x+NS+k] = ok ? w[k] : 0.0;\n");
+    rep("  fcon_out[x+8] = iw; fcon_out[x+9] = 0.0; fcon_out[x+10] = 0.0; fcon_out[x+11] = 0.0;\n",
+        "  for (int k = 4; k < NS; k++) { fcon_out[x+k] = -1.0; fcon_out[x+NS+k] = 0.0; }\n  fcon_out[x+2*NS] = iw; fcon_out[x+2*NS+1] = 0.0; fcon_out[x+2*NS+2] = 0.0; fcon_out[x+2*NS+3] = 0.0;\n");
+    std::ostringstream ig;
+    hdr << "#define NS " << h.slots << "\n";
+    ig << kInterpGlsl << "int fc_ifx = -1;\n";
+    for(size_t fi = 0; fi < h.flex.size(); fi++) {
+      const auto& o = h.flex[fi];
+      if(!o.interp) continue;
+      const int ord = o.interp, npc = o.npc(), NY = o.cy * ord + 1, NZ = o.cz * ord + 1;
+      const auto f_str = [](int v) { return std::to_string(v) + ".0"; };
+      const std::string n = std::to_string(fi);
+      ig << "vec3 NX" << n << "[" << o.nnode << "];\n"
+         // ノード番号とLagrange重みの列挙(セルci,cj,ckと局所座標l)
+         << "void fi_basis" << n << "(int ci, int cj, int ck, vec3 l, out int nd[" << npc << "], out float wt[" << npc << "]) {\n"
+         << "  float p0[" << ord + 1 << "], p1[" << ord + 1 << "], p2[" << ord + 1 << "];\n"
+         << "  for (int i = 0; i <= " << ord << "; i++) { p0[i] = fi_phi(l.x, i, " << ord << "); p1[i] = fi_phi(l.y, i, " << ord << "); p2[i] = fi_phi(l.z, i, " << ord << "); }\n"
+         << "  int id = 0;\n"
+         << "  for (int i = 0; i <= " << ord << "; i++) for (int j = 0; j <= " << ord << "; j++) for (int k = 0; k <= " << ord << "; k++) {\n"
+         << "    nd[id] = ((ci*" << ord << "+i)*" << NY << " + (cj*" << ord << "+j))*" << NZ << " + ck*" << ord << "+k; wt[id] = p0[i]*p1[j]*p2[k]; id++;\n"
+         << "  }\n}\n"
+         << "vec3 fi_vpos" << n << "(int vo) {\n"
+         << "  int cell = int(fxc[vo]);\n"
+         << "  int ck = cell % " << o.cz << ", cj = (cell / " << o.cz << ") % " << o.cy << ", ci = cell / " << o.cy * o.cz << ";\n"
+         << "  int nd[" << npc << "]; float wt[" << npc << "];\n"
+         << "  fi_basis" << n << "(ci, cj, ck, vec3(fxc[vo+1], fxc[vo+2], fxc[vo+3]), nd, wt);\n"
+         << "  vec3 p = vec3(0.0);\n"
+         << "  for (int i = 0; i < " << npc << "; i++) p += wt[i] * NX" << n << "[nd[i]];\n"
+         << "  return p;\n}\n"
+         // 接触点の基準座標(頂点の基準座標の重み付き和)から自然なセルのノード重みを出して接触を書く(mj_flexInterpWeights)
+         << "void fi_push" << n << "(vec3 p, vec3 nrm, float d, vec3 coord) {\n"
+         << "  if (fc_ncon >= MAXCON) { fc_drop++; return; }\n"
+         << "  int i = fc_co + fc_ncon * 8, x = fc_xo + fc_ncon * CX;\n"
+         << "  contact_data_out[i] = p.x; contact_data_out[i+1] = p.y; contact_data_out[i+2] = p.z;\n"
+         << "  contact_data_out[i+3] = nrm.x; contact_data_out[i+4] = nrm.y; contact_data_out[i+5] = nrm.z;\n"
+         << "  contact_data_out[i+6] = d; contact_data_out[i+7] = float(fc_pair);\n"
+         << "  int ci = clamp(int(floor(coord.x*" << f_str(o.cx) << ")), 0, " << o.cx - 1 << "), cj = clamp(int(floor(coord.y*" << f_str(o.cy) << ")), 0, " << o.cy - 1 << "), ck = clamp(int(floor(coord.z*" << f_str(o.cz) << ")), 0, " << o.cz - 1 << ");\n"
+         << "  vec3 l = clamp(coord * vec3(" << f_str(o.cx) << "," << f_str(o.cy) << "," << f_str(o.cz) << ") - vec3(float(ci), float(cj), float(ck)), 0.0, 1.0);\n"
+         << "  int nd[" << npc << "]; float wt[" << npc << "];\n"
+         << "  fi_basis" << n << "(ci, cj, ck, l, nd, wt);\n"
+         << "  float iw = 0.0;\n"
+         << "  for (int k = 0; k < NS; k++) {\n"
+         << "    bool ok = k < " << npc << " && wt[min(k, " << npc - 1 << ")] != 0.0;\n"
+         << "    int no = " << o.nbase << " + " << FXV << "*nd[min(k, " << npc - 1 << ")];\n"
+         << "    ok = ok && fxc[no+1] >= 0.0;\n"
+         << "    fcon_out[x+k] = ok ? fxc[no+1] : -1.0;\n"
+         << "    fcon_out[x+NS+k] = ok ? wt[min(k, " << npc - 1 << ")] : 0.0;\n"
+         << "    if (ok) iw += wt[min(k, " << npc - 1 << ")] * fxc[no+5];\n"
+         << "  }\n"
+         << "  fcon_out[x+2*NS] = iw; fcon_out[x+2*NS+1] = 0.0; fcon_out[x+2*NS+2] = 0.0; fcon_out[x+2*NS+3] = 0.0;\n"
+         << "  fc_ncon++;\n}\n";
+    }
+    ig << "void fc_push_elem_i(vec3 p, vec3 n, float d) {\n"
+       << "  vec4 w = fc_weights(p);\n"
+       << "  vec3 coord = vec3(0.0);\n"
+       << "  for (int i = 0; i < 4; i++) if (fc_vo[i] >= 0) coord += w[i] * vec3(fxc[fc_vo[i]+4], fxc[fc_vo[i]+5], fxc[fc_vo[i]+6]);\n";
+    for(size_t fi = 0; fi < h.flex.size(); fi++)
+      if(h.flex[fi].interp) ig << "  if (fc_ifx == " << fi << ") fi_push" << fi << "(p, n, d, coord);\n";
+    ig << "}\n";
+    // fc_weights/fc_push_elemの後ろ(fc_push_elemを差し替え)
+    rep("void fc_push_elem(vec3 p, vec3 n, float d) { fc_push(p, n, d, fc_vo, fc_weights(p)); }\n",
+        ig.str() + "void fc_push_elem(vec3 p, vec3 n, float d) { if (fc_ifx >= 0) fc_push_elem_i(p, n, d); else fc_push(p, n, d, fc_vo, fc_weights(p)); }\n");
+  }
+  hdr << cglsl;
+
   ss << "uint b = gl_GlobalInvocationID.x;\n"
      << "uint NB = gl_NumWorkGroups.x * gl_WorkGroupSize.x;\n"
      << "int ncon0 = int(contact_count_in[b]);\n"
      << "fc_co = int(b) * MAXCON * 8; fc_xo = int(b) * MAXCON * CX;\n"
      << "for (int i = 0; i < ncon0 * 8; i++) contact_data_out[fc_co + i] = contact_data_in[fc_co + i];\n"
      << "fc_ncon = ncon0; fc_drop = 0;\n";
+  for(size_t fi = 0; fi < h.flex.size(); fi++)  // 補間flexのノード世界位置(頂点位置の補間元)
+    if(h.flex[fi].interp) ss << "for (int n_ = 0; n_ < " << h.flex[fi].nnode << "; n_++) NX" << fi << "[n_] = fx_pos(b, " << h.flex[fi].nbase << " + " << FXV << "*n_);\n";
   for(size_t pi = 0; pi < h.cpairs.size(); pi++) {
     const auto& c = h.cpairs[pi];
     const auto& o = h.flex[c.f];
     const std::string g = std::to_string(c.g);
+    const std::string vp = o.interp ? "fi_vpos" + std::to_string(c.f) : "fx_pos";  // 頂点の世界位置(補間flexはノードから補間)
+    const int vst = o.interp ? IVS : FXV;
     ss << "{\n"
-       << "  fc_pair = " << (nrigid + (int)pi) << "; fc_dim = " << o.dim << ";\n"
+       << "  fc_pair = " << (nrigid + (int)pi) << "; fc_dim = " << o.dim << ";\n";
+    if(any_interp) ss << "  fc_ifx = " << (o.interp ? c.f : -1) << ";\n";
+    ss << ""
        << "  vec3 gp = vec3(geom_xpos[" << 3 * c.g << "u*NB+b], geom_xpos[" << 3 * c.g + 1 << "u*NB+b], geom_xpos[" << 3 * c.g + 2 << "u*NB+b]);\n"
        << "  float xm[9]; for (uint k = 0u; k < 9u; k++) xm[k] = geom_xmat[(" << 9 * c.g << "u+k)*NB+b];\n"
        << "  mat3 R = mat3(xm[0], xm[3], xm[6], xm[1], xm[4], xm[7], xm[2], xm[5], xm[8]);\n"
@@ -595,19 +852,20 @@ void fc_cap_tri(vec3 pos, vec3 axis, float radius, float len, vec3 t1, vec3 t2, 
     if(c.type == mjGEOM_PLANE) {
       ss << "  vec3 nrm = R[2];\n"
          << "  for (int i = 0; i < " << o.nvert << "; i++) {\n"
-         << "    int vo = " << o.vbase << " + " << FXV << "*i;\n"
-         << "    vec3 v = fx_pos(b, vo);\n"
+         << "    int vo = " << o.vbase << " + " << vst << "*i;\n"
+         << "    vec3 v = " << vp << "(" << (o.interp ? "" : "b, ") << "vo);\n"
          << "    float dist = dot(v - gp, nrm);\n"
          << "    if (dist > M + rt_) continue;\n"
-         << "    float d = dist - rt_;\n"
-         << "    fc_push(v + nrm * (-d * 0.5 - rt_), nrm, d, ivec4(vo, -1, -1, -1), vec4(1.0, 0.0, 0.0, 0.0));\n"
-         << "  }\n";
+         << "    float d = dist - rt_;\n";
+      if(o.interp) ss << "    fi_push" << c.f << "(v + nrm * (-d * 0.5 - rt_), nrm, d, vec3(fxc[vo+4], fxc[vo+5], fxc[vo+6]));\n";
+      else ss << "    fc_push(v + nrm * (-d * 0.5 - rt_), nrm, d, ivec4(vo, -1, -1, -1), vec4(1.0, 0.0, 0.0, 0.0));\n";
+      ss << "  }\n";
     } else {
       const int nv1 = o.dim + 1;
       ss << "  for (int t = 0; t < " << o.ncelem << "; t++) {\n"
          << "    int eo = " << o.cbase << " + t*" << nv1 << ";\n"
          << "    fc_vo = ivec4(-1);\n"
-         << "    for (int i = 0; i < " << nv1 << "; i++) { fc_vo[i] = " << o.vbase << " + " << FXV << "*int(fxc[eo+i]); fc_X[i] = fx_pos(b, fc_vo[i]); }\n";
+         << "    for (int i = 0; i < " << nv1 << "; i++) { fc_vo[i] = " << o.vbase << " + " << vst << "*int(fxc[eo+i]); fc_X[i] = " << vp << "(" << (o.interp ? "" : "b, ") << "fc_vo[i]); }\n";
       if(o.dim == 2) {
         const std::string sz = "vec3(" + f(c.size[0]) + "," + f(c.size[1]) + "," + f(c.size[2]) + ")";
         if(c.type == mjGEOM_SPHERE) ss << "    fc_sph_tri(gp, " << f(c.size[0]) << ", fc_X[0], fc_X[1], fc_X[2], rt_, M);\n";

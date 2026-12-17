@@ -1,0 +1,9 @@
+<mujoco model="flex_interp_quadratic">
+  <option solver="Newton" tolerance="1e-6" timestep="0.001" integrator="Euler"/>
+  <worldbody>
+    <flexcomp type="grid" count="5 5 5" spacing=".05 .05 .05" pos="0 0 .5" dim="3" radius=".001" mass="1" name="soft" dof="quadratic">
+      <elasticity young="1e4" poisson="0.1" damping="0.01"/>
+      <contact selfcollide="none"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>
