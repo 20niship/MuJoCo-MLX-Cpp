@@ -712,6 +712,7 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME flex_solid_sphere_gpu COMMAND test_flex_gpu ${_M}/flex_solid_sphere.xml --steps 500 --min-effect 0.01 --tol-q 1e-3 --tol-v 5e-2)
     add_test(NAME flex_solid_capsule_gpu COMMAND test_flex_gpu ${_M}/flex_solid_capsule.xml --steps 500 --min-effect 0.01 --tol-q 5e-4 --tol-v 2e-2)
     add_test(NAME flex_trampoline_gpu COMMAND test_flex_gpu ${_M}/flex_trampoline.xml --steps 400 --min-effect 0.01 --tol-q 1e-3 --tol-v 2e-2)
+    add_test(NAME flex_cloth_sphere16_gpu COMMAND test_flex_gpu ${_M}/flex_cloth_sphere16.xml --steps 300 --min-effect 0.01 --tol-q 3e-4 --tol-v 5e-3)  # nv=768: solverも疎版(fast)になる経路
     add_test(NAME equality_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400)

@@ -133,7 +133,7 @@ inline bool solver_overflow_priority() { static const bool on = !getenv("MJMLX_O
 // cg_iters: Newton 1反復あたりのCG回数。物体が多いとnvが大きく、30回ではimpratioが大きいモデルが収束せず発散する(50物体+impratio=10で確認)ので100にする。
 // fast: 物体が多いシーン(free jointが11個以上)向けの並列化版solver(globalメモリ版のみ)。10個以下は従来と同じカーネルを使う。
 inline bool solver_fast_default(int nfree) { return nfree > 10; }
-struct SolverLimits { int max_con, max_efc, cg_iters; bool fast = false; };
+struct SolverLimits { int max_con, max_efc, cg_iters; bool fast = false; float cg_tol = 0.0f; };  // cg_tol>0: fast版のCG打ち切りを上書き(flexは1e-3だとCPUとの差が増える)
 inline SolverLimits solver_limits(int nv, int nfree, int req_con = 0, int req_efc = 0, int req_cg = 0) {
   auto pick = [](int req, int def) { return req > 0 ? req : def; };
   const int con = std::max(1, pick(req_con, std::max(128, 8 * nfree)));
@@ -162,7 +162,7 @@ inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float time
   if(warmstart && !solver_use_shared(nv)) warmstart = false;  // 共有メモリ版のみ対応(非共有版は従来どおり0始点)
   if(warmstart) export_qacc = true;  // 次stepの初期値にするため、拘束が無いenvでもqaccを必ず書く
   // fast版は前処理付きCGの打ち切りを緩める(1e-6だと反復上限まで回り、1e-3でも物体の挙動(高さ・速度)は変わらず約1.6倍速い)。
-  const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : (limits.fast && !solver_use_shared(nv) ? 1e-3f : 1e-6f);
+  const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : (limits.cg_tol > 0.0f ? limits.cg_tol : (limits.fast && !solver_use_shared(nv) ? 1e-3f : 1e-6f));
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : (warmstart ? 1e-8f : 1e-10f);  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効。warmstartは1e-8まで緩める(1e-6だとGo2のCPU差が緩やかな動きで数倍に増える。1e-10との速度差は物理stepで約1.5%)
   const float newton_tol = getenv("MJMLX_NTOL") ? (float)atof(getenv("MJMLX_NTOL")) : 1e-4f;  // Newton減少量(g.s)がtrace(M)のこの倍未満なら収束とみなす(CPUとの差は1e-4でも変わらない)。0で無効
   // tendonの拘束行があるモデルは、スレッドごとに判定する早期打ち切り(Newtonのbreakと同じ理由)を出さない。CIのlavapipeで一部のスレッドだけ抜けてbarrierがずれ、qvelが発散した。
