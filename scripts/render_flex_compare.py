@@ -116,7 +116,10 @@ def main():
 
         mp4 = out / f"flex_{name}.mp4"
         cols = 2
-        ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{cols * W}x{H}", "-r", f"{fps:g}", "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4)], stdin=subprocess.PIPE)
+        ff = subprocess.Popen(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{cols * W}x{H}", "-r", f"{fps:g}", "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4)],
+            stdin=subprocess.PIPE,
+        )
         last = None
         for f in range(n):
             t = f"t={(f + 1) * stride * model.opt.timestep:.2f}s"
