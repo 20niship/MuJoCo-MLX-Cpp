@@ -46,7 +46,11 @@ check-video-export: fetch-models build
     add go2 $M/unitree_go2/scene.xml 3 --lift 0.3 --ctrl sin --bodies base 
     add g1 $M/unitree_g1/scene.xml 3 --lift 0.1 --ctrl sin --bodies pelvis 
     # 既存の.venvを書き換えないよう使い捨て環境で実行する
-    uv run --no-project --with mujoco==3.5.0 --with numpy --with pillow python scripts/render_compare.py $out "${specs[@]}"
+    uv run --no-project --with mujoco==4.0.1 --with numpy --with pillow python scripts/render_compare.py $out "${specs[@]}"
+
+# flex(変形体)モデルをCPU MuJoCo(左)とGPU(右)で並べた比較動画を runs/video/flex_*.mp4 に出力する(GPU未対応なら右タイルは誤差が大きく出る)
+check-flex-video: build
+    uv run --no-project --with mujoco==4.0.1 --with numpy --with pillow python scripts/render_flex_compare.py runs/video {{build_dir}}/test_gpu_vs_cpu tests/models/flex_demo_*.xml
 
 # Build then run the benchmark regression check (5 repeats, min/max/avg)
 bench: build
