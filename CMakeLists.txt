@@ -713,6 +713,17 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME flex_solid_capsule_gpu COMMAND test_flex_gpu ${_M}/flex_solid_capsule.xml --steps 500 --min-effect 0.01 --tol-q 5e-4 --tol-v 2e-2)
     add_test(NAME flex_trampoline_gpu COMMAND test_flex_gpu ${_M}/flex_trampoline.xml --steps 400 --min-effect 0.01 --tol-q 1e-3 --tol-v 2e-2)
     add_test(NAME flex_cloth_sphere16_gpu COMMAND test_flex_gpu ${_M}/flex_cloth_sphere16.xml --steps 300 --min-effect 0.01 --tol-q 3e-4 --tol-v 5e-3)  # nv=768: solverも疎版(fast)になる経路
+    # 補間flex(trilinear/quadratic): 接触なし -> 摩擦なしplane -> 各ジオム(摩擦あり)の順
+    add_test(NAME flex_interp_trilinear_gpu COMMAND test_flex_gpu ${_M}/flex_interp_trilinear.xml --steps 400 --tol-q 1e-4 --tol-v 5e-4)
+    add_test(NAME flex_interp_quadratic_gpu COMMAND test_flex_gpu ${_M}/flex_interp_quadratic.xml --steps 400 --tol-q 2e-4 --tol-v 1e-3)
+    add_test(NAME flex_interp_trilinear_plane_nofric_gpu COMMAND test_flex_gpu ${_M}/flex_interp_trilinear_plane_nofric.xml --steps 400 --min-effect 0.01 --tol-q 1e-5 --tol-v 1e-4)
+    add_test(NAME flex_interp_trilinear_tri_gpu COMMAND test_flex_gpu ${_M}/flex_interp_trilinear_tri.xml --steps 400 --min-effect 0.01 --tol-q 1e-5 --tol-v 1e-4)
+    add_test(NAME flex_interp_trilinear_plane_gpu COMMAND test_flex_gpu ${_M}/flex_interp_trilinear_plane.xml --steps 400 --min-effect 0.01 --tol-q 6e-3 --tol-v 8e-2)  # 摩擦ありは既存flex(solid_plane)と同程度の差
+    add_test(NAME flex_interp_quadratic_plane_gpu COMMAND test_flex_gpu ${_M}/flex_interp_quadratic_plane.xml --steps 400 --min-effect 0.01 --tol-q 1e-4 --tol-v 1e-3)
+    add_test(NAME flex_interp_trilinear_sphere_gpu COMMAND test_flex_gpu ${_M}/flex_interp_trilinear_sphere.xml --steps 400 --min-effect 0.01 --tol-q 1e-5 --tol-v 1e-4)
+    add_test(NAME flex_interp_quadratic_sphere_gpu COMMAND test_flex_gpu ${_M}/flex_interp_quadratic_sphere.xml --steps 400 --min-effect 0.01 --tol-q 1e-4 --tol-v 1e-3)
+    add_test(NAME flex_interp_trilinear_capsule_gpu COMMAND test_flex_gpu ${_M}/flex_interp_trilinear_capsule.xml --steps 400 --min-effect 0.01 --tol-q 2e-3 --tol-v 2e-2)
+    add_test(NAME flex_interp_quadratic_capsule_gpu COMMAND test_flex_gpu ${_M}/flex_interp_quadratic_capsule.xml --steps 400 --min-effect 0.01 --tol-q 2e-4 --tol-v 2e-3)
     add_test(NAME equality_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_inactive_gpu COMMAND test_equality_gpu ${_M}/equality_inactive.xml --steps 400)

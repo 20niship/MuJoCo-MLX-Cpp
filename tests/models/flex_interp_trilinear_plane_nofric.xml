@@ -1,0 +1,10 @@
+<mujoco model="flex_interp_trilinear_plane_nofric">
+  <option solver="Newton" tolerance="1e-6" timestep="0.001" integrator="Euler"/>
+  <worldbody>
+    <geom type="plane" size="2 2 .1" euler="0 8 0" condim="1"/>
+    <flexcomp type="grid" count="5 5 5" spacing=".05 .05 .05" pos="0 0 .12" dim="3" radius=".001" mass="1" name="soft" dof="trilinear">
+      <elasticity young="1e4" poisson="0.1" damping="0.01"/>
+      <contact selfcollide="none" condim="1"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>
