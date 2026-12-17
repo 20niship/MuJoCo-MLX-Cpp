@@ -1,0 +1,10 @@
+<mujoco>
+  <option integrator="Euler" timestep="0.0005" gravity="0 0 -9.81"/>
+  <worldbody>
+    <geom type="box" size=".1 .1 .06" pos="0 0 .06" euler="10 5 20"/>
+    <flexcomp name="f" type="grid" count="4 4 4" spacing=".05 .05 .05" dim="3" radius=".002" mass="1" pos=".02 0 .22">
+      <elasticity young="2e3" poisson="0.2" damping="0.01"/>
+      <contact selfcollide="none"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>

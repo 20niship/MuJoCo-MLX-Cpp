@@ -712,6 +712,12 @@ if(MJMLX_BUILD_TESTS)
     add_test(NAME flex_solid_sphere_gpu COMMAND test_flex_gpu ${_M}/flex_solid_sphere.xml --steps 500 --min-effect 0.01 --tol-q 1e-3 --tol-v 5e-2)
     add_test(NAME flex_solid_capsule_gpu COMMAND test_flex_gpu ${_M}/flex_solid_capsule.xml --steps 500 --min-effect 0.01 --tol-q 5e-4 --tol-v 2e-2)
     add_test(NAME flex_trampoline_gpu COMMAND test_flex_gpu ${_M}/flex_trampoline.xml --steps 400 --min-effect 0.01 --tol-q 1e-3 --tol-v 2e-2)
+    # 新規(dim3 x box/楕円体/円柱, 自己衝突, flex同士): 実測 box 300step 1.7e-3/5e-2, 円柱 200step 1.8e-4/3.7e-2, 楕円体 500step 3.6e-4/1.4e-2, 自己 200step 7.9e-5/8.8e-3, flex同士 300step 3.4e-4/9.9e-3
+    add_test(NAME flex_solid_box_gpu COMMAND test_flex_gpu ${_M}/flex_solid_box.xml --steps 300 --min-effect 0.01 --tol-q 4e-3 --tol-v 1.5e-1)
+    add_test(NAME flex_solid_cylinder_gpu COMMAND test_flex_gpu ${_M}/flex_solid_cylinder.xml --steps 200 --min-effect 0.01 --tol-q 1e-3 --tol-v 1e-1)
+    add_test(NAME flex_solid_ellipsoid_gpu COMMAND test_flex_gpu ${_M}/flex_solid_ellipsoid.xml --steps 500 --min-effect 0.01 --tol-q 1e-3 --tol-v 5e-2)
+    add_test(NAME flex_cloth_self_gpu COMMAND test_flex_gpu ${_M}/flex_cloth_self.xml --steps 200 --perturb 0.005 --min-effect 0.005 --tol-q 3e-4 --tol-v 3e-2)
+    add_test(NAME flex_cloth_flex_gpu COMMAND test_flex_gpu ${_M}/flex_cloth_flex.xml --steps 300 --min-effect 0.01 --tol-q 1e-3 --tol-v 5e-2)
     add_test(NAME flex_cloth_sphere16_gpu COMMAND test_flex_gpu ${_M}/flex_cloth_sphere16.xml --steps 300 --min-effect 0.01 --tol-q 3e-4 --tol-v 5e-3)  # nv=768: solverも疎版(fast)になる経路
     add_test(NAME equality_connect_gpu COMMAND test_equality_gpu ${_M}/equality_connect.xml --steps 400 --min-effect 0.05)
     add_test(NAME equality_weld_gpu COMMAND test_equality_gpu ${_M}/equality_weld.xml --steps 400 --min-effect 0.05)

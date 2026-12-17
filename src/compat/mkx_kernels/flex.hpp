@@ -36,12 +36,18 @@ struct FlexHost {
   struct CPair {  // flexと衝突するgeom(拘束の係数はpair_propsに18float/ペアで持つ)
     int g = 0, f = 0, type = 0;
     float margin = 0, gap = 0, size[3] = {0, 0, 0};
+    float rbound = 0;
+    bool world = false;  // geomがworld直下: 固定頂点を持つ要素とは(同じbodyなので)衝突しない
   };
+  struct EPair { int f1 = 0, f2 = 0; float margin = 0, gap = 0; };  // 要素x要素(自己衝突はf1==f2)
   std::vector<CPair> cpairs;
+  std::vector<EPair> epairs;
+  int con_nvf = 4;  // 接触1つが持つ頂点スロット数(geom x flexは4、要素x要素があると8)
+  int conx() const { return 2 * con_nvf + 4; }
+  bool has_con() const { return !cpairs.empty() || !epairs.empty(); }
   std::vector<float> pair_props;  // solverのpair_props形式(batched.cppのbuild_solver_pair_propsと同じ18float)
   int fe_rows = 0;                // edge equalityの行数
   std::vector<float> fe_tab;      // 1行20float: [qa1,da1,p1xyz, qa2,da2,p2xyz, L0, solref2, solimp5, invweight, 予備]
-  static constexpr int CON_X = 12;  // 接触ごとの頂点情報: dof先頭x4, 重みx4, invweight(並進), 予備x3
   std::vector<One> flex;
 };
 
@@ -72,20 +78,65 @@ inline void flex_contact_param(const mjModel* m, int g, int f, int* condim, floa
   fri5[3] = fri5[4] = std::max((float)fri[2], mu);
 }
 
+// mj_contactParamのflex-flex版(自己衝突はf1==f2)
+inline void flex_contact_param2(const mjModel* m, int f1, int f2, int* condim, float solref[2], float solimp[5], float fri5[5]) {
+  const int p1 = m->flex_priority[f1], p2 = m->flex_priority[f2];
+  const mjtNum *sr1 = m->flex_solref + 2 * f1, *sr2 = m->flex_solref + 2 * f2, *si1 = m->flex_solimp + 5 * f1, *si2 = m->flex_solimp + 5 * f2;
+  const mjtNum *f1r = m->flex_friction + 3 * f1, *f2r = m->flex_friction + 3 * f2;
+  double fri[3];
+  if(p1 != p2) {
+    const bool a = p1 > p2;
+    *condim = a ? m->flex_condim[f1] : m->flex_condim[f2];
+    for(int i = 0; i < 2; i++) solref[i] = (float)(a ? sr1[i] : sr2[i]);
+    for(int i = 0; i < 5; i++) solimp[i] = (float)(a ? si1[i] : si2[i]);
+    for(int i = 0; i < 3; i++) fri[i] = a ? f1r[i] : f2r[i];
+  } else {
+    *condim = std::max(m->flex_condim[f1], m->flex_condim[f2]);
+    const double x1 = m->flex_solmix[f1], x2 = m->flex_solmix[f2];
+    double mix = (x1 >= mjMINVAL && x2 >= mjMINVAL) ? x1 / (x1 + x2) : (x1 < mjMINVAL && x2 < mjMINVAL) ? 0.5 : (x1 < mjMINVAL) ? 0.0 : 1.0;
+    for(int i = 0; i < 2; i++) solref[i] = (float)((sr1[0] > 0 && sr2[0] > 0) ? mix * sr1[i] + (1 - mix) * sr2[i] : std::min(sr1[i], sr2[i]));
+    for(int i = 0; i < 5; i++) solimp[i] = (float)(mix * si1[i] + (1 - mix) * si2[i]);
+    for(int i = 0; i < 3; i++) fri[i] = std::max(f1r[i], f2r[i]);
+  }
+  const float mu = 1e-5f;  // mjMINMU
+  fri5[0] = fri5[1] = std::max((float)fri[0], mu);
+  fri5[2] = std::max((float)fri[1], mu);
+  fri5[3] = fri5[4] = std::max((float)fri[2], mu);
+}
+
 inline void build_flex_contacts(const mjModel* m, FlexHost& h) {
+  // 要素x要素(自己衝突/flex同士)。bitmaskはMuJoCoと同じ: 自己=contype&conaffinity、別flex=どちらかの組合せ
+  // ponytail: 全要素対のブルートフォース(MuJoCoのselfcollide none以外は全てbroadphaseの違いだけで結果は同じ)。要素が数百を超えるならAABBのbroadphase(SAP/BVH)にする
+  std::vector<char> inE(m->nflex, 0);
+  for(int f1 = 0; f1 < m->nflex; f1++) {
+    if(m->flex_rigid[f1]) continue;
+    for(int f2 = f1; f2 < m->nflex; f2++) {
+      if(m->flex_rigid[f2]) continue;
+      const int c1 = m->flex_contype[f1], a1 = m->flex_conaffinity[f1], c2 = m->flex_contype[f2], a2 = m->flex_conaffinity[f2];
+      if(f1 == f2 ? (!(c1 & a1) || m->flex_selfcollide[f1] == mjFLEXSELF_NONE) : !((c1 & a2) || (c2 & a1))) continue;
+      FlexHost::EPair e;
+      e.f1 = f1; e.f2 = f2;
+      e.margin = f1 == f2 ? 0.f : (float)(m->flex_margin[f1] + m->flex_margin[f2]);  // 自己衝突はmarginもgapも無視(mjc_ElemElem)
+      e.gap = f1 == f2 ? 0.f : (float)(m->flex_gap[f1] + m->flex_gap[f2]);
+      h.epairs.push_back(e);
+      inE[f1] = inE[f2] = 1;
+    }
+  }
+  if(!h.epairs.empty()) h.con_nvf = 8;
   for(int f = 0; f < m->nflex; f++) {
     FlexHost::One& o = h.flex[f];
     const int ct = m->flex_contype[f], ca = m->flex_conaffinity[f];
-    if((ct & ca) && !m->flex_rigid[f] && m->flex_selfcollide[f] != mjFLEXSELF_NONE)
-      fprintf(stderr, "[mjmlx WARNING] flex %d: self-collision is not supported on GPU yet (ignored)\n", f);
     bool any = false;
     for(int g = 0; g < m->ngeom; g++) {
       if(!((m->geom_contype[g] & ca) || (ct & m->geom_conaffinity[g]))) continue;
       const int ty = m->geom_type[g];
-      const bool ok = ty == mjGEOM_PLANE || ty == mjGEOM_SPHERE || ty == mjGEOM_CAPSULE || (ty == mjGEOM_BOX && o.dim == 2);
-      if(!ok) throw std::runtime_error("flex: GPU supports flex contact only with plane/sphere/capsule(/box for dim=2) geoms");
+      const bool ok = ty == mjGEOM_PLANE || ty == mjGEOM_SPHERE || ty == mjGEOM_CAPSULE || (ty == mjGEOM_BOX && o.dim == 2) ||
+                      (o.dim == 3 && (ty == mjGEOM_BOX || ty == mjGEOM_ELLIPSOID || ty == mjGEOM_CYLINDER));
+      if(!ok) throw std::runtime_error("flex: GPU supports flex contact only with plane/sphere/capsule/box(dim=2,3)/ellipsoid,cylinder(dim=3) geoms");
       FlexHost::CPair c;
       c.g = g; c.f = f; c.type = ty;
+      c.rbound = (float)m->geom_rbound[g];
+      c.world = m->geom_bodyid[g] == 0;
       c.margin = (float)(m->geom_margin[g] + m->flex_margin[f]);
       c.gap = (float)(m->geom_gap[g] + m->flex_gap[f]);
       for(int k = 0; k < 3; k++) c.size[k] = (float)m->geom_size[3 * g + k];
@@ -97,7 +148,7 @@ inline void build_flex_contacts(const mjModel* m, FlexHost& h) {
       h.pair_props.insert(h.pair_props.end(), pp, pp + 18);
       any = true;
     }
-    if(!any) continue;
+    if(!any && !inE[f]) continue;
     o.cbase = static_cast<int>(h.data.size());
     const int* elem = m->flex_elem + m->flex_elemdataadr[f];
     for(int e = 0; e < m->flex_elemnum[f]; e++) {
@@ -105,6 +156,12 @@ inline void build_flex_contacts(const mjModel* m, FlexHost& h) {
       for(int v = 0; v <= o.dim; v++) h.data.push_back((float)elem[(o.dim + 1) * e + v]);
       o.ncelem++;
     }
+  }
+  for(const auto& e : h.epairs) {  // pair番号はgeom x flexの後ろ。両側の頂点はfconのスロットで持つので、body側はworld(寄与なし)にする
+    int condim; float sr[2], si[5], fr[5];
+    flex_contact_param2(m, e.f1, e.f2, &condim, sr, si, fr);
+    float pp[18] = {0.f, 0.f, (float)condim, e.margin - e.gap, fr[0], fr[1], fr[2], fr[3], fr[4], sr[0], sr[1], si[0], si[1], si[2], si[3], si[4], 0.f, 0.f};
+    h.pair_props.insert(h.pair_props.end(), pp, pp + 18);
   }
 }
 
@@ -304,14 +361,236 @@ vec3 fx_vel(uint b, int o) {
   return mkx::fast::compute_kernel("mjmlx_flex", {"qpos", "qvel", "qfrc_in", "fxc"}, {"qfrc_out"}, ss.str(), hdr.str());
 }
 
+
+// 汎用凸のGJK/EPA(mjc_ConvexElemの移植)。形状0/1: 種別0=頂点集合(三角形/四面体), 1=box, 2=楕円体, 3=円柱, 4=球/カプセル(z軸, size=(r,半長))
+// 規約: 法線は形状0->1向き、距離は符号付きの隙間(貫入は負)。接触点は両最近点の中点(要素の半径rtot分は形状1側に足す)
+inline std::string gen_gjk_glsl(int nvf) {
+  std::string s = R"GLSL(
+int gs_t[2]; vec3 gs_p[2]; mat3 gs_R[2]; vec3 gs_s[2]; int gs_n[2]; vec3 gs_v[8];
+int fc_dim2; ivec4 fc_vo2; vec3 fc_X2[4];
+float fc_r0 = 0.0;  // 形状0側の要素半径(geom x 要素では0。接触点は各半径で膨らませた表面の中点)
+vec3 gs_sup(int s, vec3 d) {
+  int t = gs_t[s];
+  if (t == 0) {
+    int o = 4 * s; vec3 r = gs_v[o]; float best = dot(r, d);
+    for (int i = 1; i < gs_n[s]; i++) { float q = dot(gs_v[o+i], d); if (q > best) { best = q; r = gs_v[o+i]; } }
+    return r;
+  }
+  vec3 ld = transpose(gs_R[s]) * d, sz = gs_s[s], l;
+  if (t == 1) l = vec3(ld.x >= 0.0 ? sz.x : -sz.x, ld.y >= 0.0 ? sz.y : -sz.y, ld.z >= 0.0 ? sz.z : -sz.z);
+  else if (t == 2) { vec3 q = ld * sz; float n2 = dot(q, q); l = n2 < 1e-30 ? vec3(sz.x, 0.0, 0.0) : q * sz * inversesqrt(n2); }
+  else if (t == 3) { float n2 = dot(ld.xy, ld.xy); float sc = n2 >= 1e-30 ? sz.x * inversesqrt(n2) : 0.0; l = vec3(sc * ld.xy, ld.z >= 0.0 ? sz.y : -sz.y); }
+  else {
+    float dl = length(d);
+    return gs_p[s] + gs_R[s] * vec3(0.0, 0.0, ld.z >= 0.0 ? sz.y : -sz.y) + (dl > 1e-30 ? d * (sz.x / dl) : vec3(0.0));
+  }
+  return gs_p[s] + gs_R[s] * l;
+}
+vec3 gs_c(int s) {
+  if (gs_t[s] != 0) return gs_p[s];
+  vec3 c = vec3(0.0);
+  for (int i = 0; i < gs_n[s]; i++) c += gs_v[4*s+i];
+  return c / float(gs_n[s]);
+}
+vec3 gk_w[4], gk_a[4], gk_b[4]; int gk_n;
+vec3 gk_pa, gk_pb, gk_nrm; float gk_s, gk_cut;
+void gk_drop(int i) { for (int k = i; k < gk_n - 1; k++) { gk_w[k] = gk_w[k+1]; gk_a[k] = gk_a[k+1]; gk_b[k] = gk_b[k+1]; } gk_n--; }
+// 単体の原点への最近点の重みlam(ゼロ重みの頂点は捨てる)。原点が四面体の内部ならtrue
+bool gk_reduce(out vec4 lam) {
+  lam = vec4(1.0, 0.0, 0.0, 0.0);
+  if (gk_n == 1) return false;
+  if (gk_n == 2) {
+    vec3 e = gk_w[1] - gk_w[0]; float ee = dot(e, e);
+    float t = ee > 1e-30 ? clamp(-dot(gk_w[0], e) / ee, 0.0, 1.0) : 0.0;
+    lam = vec4(1.0 - t, t, 0.0, 0.0);
+  } else if (gk_n == 3) {
+    lam = vec4(fc_triw(vec3(0.0), gk_w[0], gk_w[1], gk_w[2]), 0.0);
+  } else {
+    float best = 1e30; bool outside = false;
+    for (int i = 0; i < 4; i++) {
+      int j = (i + 1) & 3, k = (i + 2) & 3, l = (i + 3) & 3;
+      vec3 n = cross(gk_w[k] - gk_w[j], gk_w[l] - gk_w[j]);
+      if (dot(n, gk_w[i] - gk_w[j]) > 0.0) n = -n;
+      if (dot(n, n) >= 1e-24 && dot(n, -gk_w[j]) <= 0.0) continue;
+      outside = true;
+      vec3 t = fc_triw(vec3(0.0), gk_w[j], gk_w[k], gk_w[l]);
+      vec3 q = t.x * gk_w[j] + t.y * gk_w[k] + t.z * gk_w[l];
+      float dd = dot(q, q);
+      if (dd < best) { best = dd; lam = vec4(0.0); lam[j] = t.x; lam[k] = t.y; lam[l] = t.z; }
+    }
+    if (!outside) return true;
+  }
+  for (int i = 3; i >= 0; i--) if (i < gk_n && lam[i] == 0.0) { gk_drop(i); for (int q = i; q < 3; q++) lam[q] = lam[q+1]; lam[3] = 0.0; }
+  return false;
+}
+// true=貫入(または接触): 単体をgk_expand/ep_runへ渡す。false=離れている: gk_pa/gk_pb/gk_s(>=0)/gk_nrm(gk_cut以上離れていればgk_s=1e30)
+bool gk_run(vec3 d0) {
+  { vec3 a = gs_sup(0, d0), b = gs_sup(1, -d0); gk_a[0] = a; gk_b[0] = b; gk_w[0] = a - b; gk_n = 1; }
+  vec4 lam = vec4(1.0, 0.0, 0.0, 0.0);
+  vec3 v = gk_w[0];
+  for (int it = 0; it < 40; it++) {
+    float vv = dot(v, v);
+    if (vv < 1e-12) return true;
+    vec3 a = gs_sup(0, -v), b = gs_sup(1, v), w = a - b;
+    float m = dot(w, v);
+    if (m > 0.0 && m * m > gk_cut * gk_cut * vv) { gk_s = 1e30; return false; }
+    if (vv - m <= 1e-6 * sqrt(vv)) break;
+    bool dup = false;
+    for (int k = 0; k < gk_n; k++) { vec3 df = w - gk_w[k]; if (dot(df, df) < 1e-14) dup = true; }
+    if (dup) break;
+    gk_a[gk_n] = a; gk_b[gk_n] = b; gk_w[gk_n] = w; gk_n++;
+    if (gk_reduce(lam)) return true;
+    v = lam.x * gk_w[0] + lam.y * gk_w[1] + lam.z * gk_w[2] + lam.w * gk_w[3];
+  }
+  gk_pa = lam.x * gk_a[0] + lam.y * gk_a[1] + lam.z * gk_a[2] + lam.w * gk_a[3];
+  gk_pb = lam.x * gk_b[0] + lam.y * gk_b[1] + lam.z * gk_b[2] + lam.w * gk_b[3];
+  gk_s = sqrt(dot(v, v));
+  gk_nrm = (gk_pb - gk_pa) / max(gk_s, 1e-12);
+  return false;
+}
+// 4点未満の単体を非退化な四面体に広げる(原点が単体の上にある接触状態用)
+bool gk_expand() {
+  for (int guard = 0; guard < 3 && gk_n < 4; guard++) {
+    bool ok = false;
+    for (int c = 0; c < 6 && !ok; c++) {
+      vec3 d, e = gk_w[1] - gk_w[0], nn = cross(gk_w[1] - gk_w[0], gk_w[2] - gk_w[0]);
+      if (gk_n == 1) d = vec3(c == 0 ? 1.0 : (c == 1 ? -1.0 : 0.0), c == 2 ? 1.0 : (c == 3 ? -1.0 : 0.0), c == 4 ? 1.0 : (c == 5 ? -1.0 : 0.0));
+      else if (gk_n == 2) { d = cross(e, vec3(c < 2 ? 1.0 : 0.0, (c >= 2 && c < 4) ? 1.0 : 0.0, c >= 4 ? 1.0 : 0.0)); if ((c & 1) == 1) d = -d; if (dot(d, d) < 1e-12 * dot(e, e)) continue; }
+      else { if (c > 1) break; d = c == 0 ? nn : -nn; if (dot(d, d) < 1e-24) return false; }
+      vec3 a = gs_sup(0, d), b = gs_sup(1, -d), w = a - b, r = w - gk_w[0];
+      bool good;
+      if (gk_n == 1) good = dot(r, r) > 1e-10;
+      else if (gk_n == 2) { vec3 cr = cross(r, e); good = dot(cr, cr) > 1e-10 * dot(e, e); }
+      else good = abs(dot(r, nn)) > 1e-5 * length(nn);
+      if (good) { gk_a[gk_n] = a; gk_b[gk_n] = b; gk_w[gk_n] = w; gk_n++; ok = true; }
+    }
+    if (!ok) return false;
+  }
+  return gk_n == 4;
+}
+vec3 ep_v[40], ep_a[40], ep_b[40]; int ep_nv;
+ivec3 ep_f[96]; vec3 ep_n[96]; float ep_d[96]; bool ep_ok[96]; int ep_nf; vec3 ep_cen;
+void ep_face(int i, int j, int k) {
+  vec3 n = cross(ep_v[j] - ep_v[i], ep_v[k] - ep_v[i]);
+  float l = length(n);
+  if (l < 1e-12 || ep_nf >= 96) return;
+  n /= l;
+  if (dot(n, ep_v[i] - ep_cen) < 0.0) { n = -n; int t = j; j = k; k = t; }
+  ep_f[ep_nf] = ivec3(i, j, k); ep_n[ep_nf] = n; ep_d[ep_nf] = max(dot(n, ep_v[i]), 0.0); ep_ok[ep_nf] = true; ep_nf++;
+}
+int ep_best() {
+  int best = -1; float bd = 1e30;
+  for (int f = 0; f < ep_nf; f++) if (ep_ok[f] && ep_d[f] < bd) { bd = ep_d[f]; best = f; }
+  return best;
+}
+// gk_nの4点(原点を含む四面体)から貫入ベクトルを求める: gk_s=-深さ, gk_nrm=形状0->1向き, gk_pa/gk_pb=最近点
+void ep_run() {
+  ep_nv = 4; ep_nf = 0; ep_cen = vec3(0.0);
+  for (int i = 0; i < 4; i++) { ep_v[i] = gk_w[i]; ep_a[i] = gk_a[i]; ep_b[i] = gk_b[i]; ep_cen += 0.25 * gk_w[i]; }
+  ep_face(1, 2, 3); ep_face(0, 3, 2); ep_face(0, 1, 3); ep_face(0, 2, 1);
+  for (int it = 0; it < 36; it++) {
+    int bf = ep_best();
+    if (bf < 0) break;
+    vec3 n = ep_n[bf];
+    vec3 a = gs_sup(0, n), b = gs_sup(1, -n), w = a - b;
+    if (dot(w, n) - ep_d[bf] < 1e-6 || ep_nv >= 40) break;
+    int nw = ep_nv;
+    ep_v[nw] = w; ep_a[nw] = a; ep_b[nw] = b; ep_nv++;
+    ivec2 hz[48]; int nh = 0;
+    for (int f = 0; f < ep_nf; f++) {
+      if (!ep_ok[f] || dot(ep_n[f], w) - ep_d[f] <= 1e-9) continue;
+      ep_ok[f] = false;
+      for (int e = 0; e < 3; e++) {
+        ivec2 ed = ivec2(ep_f[f][e], ep_f[f][(e + 1) % 3]);
+        bool found = false;
+        for (int q = 0; q < nh; q++) if (hz[q].x == ed.y && hz[q].y == ed.x) { hz[q] = hz[nh-1]; nh--; found = true; break; }
+        if (!found && nh < 48) { hz[nh] = ed; nh++; }
+      }
+    }
+    for (int q = 0; q < nh; q++) ep_face(hz[q].x, hz[q].y, nw);
+  }
+  int bf = ep_best();
+  if (bf < 0) { gk_s = 0.0; gk_nrm = normalize(gs_c(1) - gs_c(0) + vec3(1e-9, 0.0, 0.0)); gk_pa = gk_pb = 0.5 * (gs_c(0) + gs_c(1)); return; }
+  // 平らな接触面ではMinkowski差の面が共面の三角形に分かれ距離が同点になる: 原点の射影を含む三角形を選ぶ(含まないと最近点がずれる)
+  for (int f = 0; f < ep_nf; f++) {
+    if (!ep_ok[f] || ep_d[f] > ep_d[bf] + 1e-6) continue;
+    vec3 q = ep_n[f] * ep_d[f], l = fc_triw(q, ep_v[ep_f[f].x], ep_v[ep_f[f].y], ep_v[ep_f[f].z]);
+    vec3 c = l.x * ep_v[ep_f[f].x] + l.y * ep_v[ep_f[f].y] + l.z * ep_v[ep_f[f].z] - q;
+    if (dot(c, c) < 1e-12) { bf = f; break; }
+  }
+  ivec3 t = ep_f[bf];
+  vec3 lw = fc_triw(ep_n[bf] * ep_d[bf], ep_v[t.x], ep_v[t.y], ep_v[t.z]);
+  gk_pa = lw.x * ep_a[t.x] + lw.y * ep_a[t.y] + lw.z * ep_a[t.z];
+  gk_pb = lw.x * ep_b[t.x] + lw.y * ep_b[t.y] + lw.z * ep_b[t.z];
+  gk_nrm = ep_n[bf]; gk_s = -ep_d[bf];
+}
+// 形状0/1の接触判定。rtot=要素の半径(形状1側に足す)。接触ありならtrueでp/n/dを返す(mjc_ConvexElem相当)
+bool fc_convex(float rtot, float margin, out vec3 p, out vec3 n, out float d) {
+  gk_cut = rtot + margin;
+  vec3 dir = gs_c(0) - gs_c(1);
+  if (dot(dir, dir) < 1e-20) dir = vec3(1.0, 0.0, 0.0);
+  p = vec3(0.0); n = vec3(0.0, 0.0, 1.0); d = 0.0;
+  if (gk_run(dir)) {
+    if (gk_n < 4 && !gk_expand()) return false;
+    ep_run();
+  } else if (gk_s >= gk_cut) return false;
+  if (gk_s - rtot >= margin) return false;
+  p = 0.5 * (gk_pa + gk_pb) + gk_nrm * (fc_r0 - 0.5 * rtot); n = gk_nrm; d = gk_s - rtot;
+  return true;
+}
+// geom(世界座標) x 四面体fc_X(半径rt)。rb=geomの境界球半径、world=geomがworld直下(固定頂点を持つ要素とは衝突しない)
+void fc_geom_tet(int ty, vec3 gp, mat3 R, vec3 sz, float rb, float rt, float M, bool world) {
+  vec3 cc = 0.25 * (fc_X[0] + fc_X[1] + fc_X[2] + fc_X[3]);
+  float rr = max(max(length(fc_X[0] - cc), length(fc_X[1] - cc)), max(length(fc_X[2] - cc), length(fc_X[3] - cc)));
+  if (length(gp - cc) > rb + rr + rt + M) return;
+  if (world) for (int k = 0; k < 4; k++) if (fxc[fc_vo[k]] < 0.0) return;
+  gs_t[0] = ty; gs_p[0] = gp; gs_R[0] = R; gs_s[0] = sz;
+  gs_t[1] = 0; gs_n[1] = 4; for (int k = 0; k < 4; k++) gs_v[4+k] = fc_X[k];
+  vec3 p, n; float d;
+  if (fc_convex(rt, M, p, n, d)) fc_push_elem(p, n, d);
+}
+vec4 fc_weightsB(vec3 p) {
+  vec3 sv[4] = fc_X; int sd = fc_dim;
+  fc_X = fc_X2; fc_dim = fc_dim2;
+  vec4 w = fc_weights(p);
+  fc_X = sv; fc_dim = sd;
+  return w;
+}
+)GLSL";
+  if(nvf == 8) s += R"GLSL(
+// 接触の両側(side1は負の重み)のflex頂点をfconに書く: [dof先頭x4(side1), dof先頭x4(side2), 重みx4, 重みx4, invweight, 予備x3]
+void fc_push8(vec3 p, vec3 n, float d, ivec4 vo1, vec4 w1, ivec4 vo2, vec4 w2) {
+  if (fc_ncon >= MAXCON) { fc_drop++; return; }
+  int i = fc_co + fc_ncon * 8, x = fc_xo + fc_ncon * CX;
+  contact_data_out[i] = p.x; contact_data_out[i+1] = p.y; contact_data_out[i+2] = p.z;
+  contact_data_out[i+3] = n.x; contact_data_out[i+4] = n.y; contact_data_out[i+5] = n.z;
+  contact_data_out[i+6] = d; contact_data_out[i+7] = float(fc_pair);
+  float iw = 0.0;
+  for (int k = 0; k < 4; k++) {
+    bool ok1 = vo1[k] >= 0 && w1[k] != 0.0, ok2 = vo2[k] >= 0 && w2[k] != 0.0;
+    fcon_out[x+k] = ok1 ? fxc[vo1[k]+1] : -1.0;
+    fcon_out[x+4+k] = ok2 ? fxc[vo2[k]+1] : -1.0;
+    fcon_out[x+8+k] = ok1 ? -w1[k] : 0.0;
+    fcon_out[x+12+k] = ok2 ? w2[k] : 0.0;
+    if (ok1) iw += w1[k] * fxc[vo1[k]+5];
+    if (ok2) iw += w2[k] * fxc[vo2[k]+5];
+  }
+  fcon_out[x+16] = iw; fcon_out[x+17] = 0.0; fcon_out[x+18] = 0.0; fcon_out[x+19] = 0.0;
+  fc_ncon++;
+}
+void fc_push(vec3 p, vec3 n, float d, ivec4 vo, vec4 w) { fc_push8(p, n, d, ivec4(-1), vec4(0.0), vo, w); }
+)GLSL";
+  return s;
+}
+
 // flex x geom 接触(engine_collision_flex.cの移植)。rigidの接触バッファ(contact_data_in/count_in)の後ろへ、flexの接触を足して出力する。
-// 出力: contact_data_out(AoS, 8float/接触, 末尾pair番号=nrigid+flexペア番号), contact_count_out, contact_overflow_out(入力+落とした数), fcon_out(接触ごとCON_X float: 頂点のdof先頭x4, 重みx4, invweight, 予備)
+// 出力: contact_data_out(AoS, 8float/接触, 末尾pair番号=nrigid+flexペア番号), contact_count_out, contact_overflow_out(入力+落とした数), fcon_out(接触ごとconx() float: 頂点のdof先頭xN, 重みxN, invweight, 予備x3。N=con_nvf)
 // 入力: geom_xpos(SoA ng*3 x B), geom_xmat(SoA ng*9 x B), qpos(AoS), fxc, 接触バッファ入力
 inline mkx::fast::Kernel<> make_flex_collision_kernel(const FlexHost& h, int ng, int max_con, int nrigid) {
   using detail_flex::f;
   std::ostringstream hdr, ss;
-  hdr << "#define NQ " << h.nq << "u\n#define NV " << h.nv << "u\n#define MAXCON " << max_con << "\n#define NG " << ng << "\n#define CX " << FlexHost::CON_X << "\n";
-  hdr << R"GLSL(
+  hdr << "#define NQ " << h.nq << "u\n#define NV " << h.nv << "u\n#define MAXCON " << max_con << "\n#define NG " << ng << "\n#define CX " << h.conx() << "\n";
+  std::string coll_src = R"GLSL(
 vec3 fx_pos(uint b, int o) {
   int qa = int(fxc[o]);
   vec3 p = vec3(fxc[o+2], fxc[o+3], fxc[o+4]);
@@ -575,6 +854,14 @@ void fc_cap_tri(vec3 pos, vec3 axis, float radius, float len, vec3 t1, vec3 t2, 
   }
 }
 )GLSL";
+  bool need_gjk = !h.epairs.empty();
+  for(const auto& c : h.cpairs) need_gjk |= h.flex[c.f].dim == 3 && c.type != mjGEOM_PLANE;
+  if(h.con_nvf == 8) {
+    coll_src.replace(coll_src.find("void fc_push("), 13, "void fc_push_old(");
+    hdr << "void fc_push(vec3 p, vec3 n, float d, ivec4 vo, vec4 w);\n";
+  }
+  hdr << coll_src;
+  if(need_gjk) hdr << gen_gjk_glsl(h.con_nvf);
   ss << "uint b = gl_GlobalInvocationID.x;\n"
      << "uint NB = gl_NumWorkGroups.x * gl_WorkGroupSize.x;\n"
      << "int ncon0 = int(contact_count_in[b]);\n"
@@ -615,11 +902,64 @@ void fc_cap_tri(vec3 pos, vec3 axis, float radius, float len, vec3 t1, vec3 t2, 
         else ss << "    fc_cap_tri(gp, R[2], " << f(c.size[0]) << ", " << f(c.size[1]) << ", fc_X[0], fc_X[1], fc_X[2], rt_, M);\n";
       } else {
         const std::string len = c.type == mjGEOM_CAPSULE ? f(c.size[1]) : "0.0";
-        ss << "    fc_cap_tet(gp - R[2] * " << len << ", gp + R[2] * " << len << ", " << f(c.size[0]) << ", rt_, M);\n";
+        const std::string sz = "vec3(" + f(c.size[0]) + "," + f(c.size[1]) + "," + f(c.size[2]) + ")";
+        if(c.type == mjGEOM_SPHERE || c.type == mjGEOM_CAPSULE)  // 潰れた四面体(-1)はCPUと同じく汎用凸衝突に回す
+          ss << "    if (fc_cap_tet(gp - R[2] * " << len << ", gp + R[2] * " << len << ", " << f(c.size[0]) << ", rt_, M) < 0) fc_geom_tet(4, gp, R, vec3(" << f(c.size[0]) << ", " << len << ", 0.0), " << f(c.rbound) << ", rt_, M, false);\n";
+        else {
+          const int gt = c.type == mjGEOM_BOX ? 1 : c.type == mjGEOM_ELLIPSOID ? 2 : 3;
+          ss << "    fc_geom_tet(" << gt << ", gp, R, " << sz << ", " << f(c.rbound) << ", rt_, M, " << (c.world ? "true" : "false") << ");\n";
+        }
       }
       ss << "  }\n";
     }
     ss << "}\n";
+  }
+  for(size_t k = 0; k < h.epairs.size(); k++) {
+    const auto& e = h.epairs[k];
+    const auto& o1 = h.flex[e.f1];
+    const auto& o2 = h.flex[e.f2];
+    const bool self = e.f1 == e.f2;
+    const int nv1 = o1.dim + 1, nv2 = o2.dim + 1;
+    // ponytail: 要素のAABB表を1スレッドのprivateに持つので要素数に上限を置く。これを超えるflexはAABBのbroadphase(SAP/BVH)を入れてから
+    if(o1.ncelem > 512 || o2.ncelem > 512) throw std::runtime_error("flex: GPU self/flex-flex collision supports up to 512 active elements per flex");
+    ss << "{\n"
+       << "  fc_pair = " << (nrigid + (int)h.cpairs.size() + (int)k) << "; fc_dim = " << o1.dim << "; fc_dim2 = " << o2.dim << ";\n"
+       << "  float Mx = " << f(e.margin + e.gap) << ", rtot = RT" << e.f1 << " + RT" << e.f2 << ";\n"
+       << "  fc_r0 = RT" << e.f1 << ";\n";
+    auto emit_bb = [&](const std::string& name, const FlexHost::One& o, int fi) {
+      const int nv = o.dim + 1;
+      ss << "  float " << name << "[" << 6 * std::max(o.ncelem, 1) << "];\n"
+         << "  for (int t = 0; t < " << o.ncelem << "; t++) {\n"
+         << "    vec3 lo = vec3(1e30), hi = vec3(-1e30);\n"
+         << "    for (int i = 0; i < " << nv << "; i++) { vec3 v = fx_pos(b, " << o.vbase << " + " << FXV << "*int(fxc[" << o.cbase << " + t*" << nv << " + i])); lo = min(lo, v); hi = max(hi, v); }\n"
+         << "    lo -= RT" << fi << "; hi += RT" << fi << ";\n"
+         << "    " << name << "[6*t] = lo.x; " << name << "[6*t+1] = lo.y; " << name << "[6*t+2] = lo.z; " << name << "[6*t+3] = hi.x; " << name << "[6*t+4] = hi.y; " << name << "[6*t+5] = hi.z;\n"
+         << "  }\n";
+    };
+    emit_bb("eb1", o1, e.f1);
+    if(!self) emit_bb("eb2", o2, e.f2);
+    const std::string eb2 = self ? "eb1" : "eb2";
+    ss << "  for (int t1 = 0; t1 < " << o1.ncelem << "; t1++) {\n"
+       << "    int o1 = " << o1.cbase << " + t1*" << nv1 << ";\n"
+       << "    bool fx1 = false; fc_vo = ivec4(-1);\n"
+       << "    for (int i = 0; i < " << nv1 << "; i++) { fc_vo[i] = " << o1.vbase << " + " << FXV << "*int(fxc[o1+i]); fx1 = fx1 || fxc[fc_vo[i]] < 0.0; fc_X[i] = fx_pos(b, fc_vo[i]); }\n"
+       << "    for (int t2 = " << (self ? "t1 + 1" : "0") << "; t2 < " << o2.ncelem << "; t2++) {\n"
+       << "      if (eb1[6*t1] > " << eb2 << "[6*t2+3] + Mx || eb1[6*t1+1] > " << eb2 << "[6*t2+4] + Mx || eb1[6*t1+2] > " << eb2 << "[6*t2+5] + Mx) continue;\n"
+       << "      if (" << eb2 << "[6*t2] > eb1[6*t1+3] + Mx || " << eb2 << "[6*t2+1] > eb1[6*t1+4] + Mx || " << eb2 << "[6*t2+2] > eb1[6*t1+5] + Mx) continue;\n"
+       << "      int o2 = " << o2.cbase << " + t2*" << nv2 << ";\n"
+       << "      bool skip = false, fx2 = false; fc_vo2 = ivec4(-1);\n"
+       << "      for (int j = 0; j < " << nv2 << "; j++) {\n"
+       << "        fc_vo2[j] = " << o2.vbase << " + " << FXV << "*int(fxc[o2+j]); fx2 = fx2 || fxc[fc_vo2[j]] < 0.0; fc_X2[j] = fx_pos(b, fc_vo2[j]);\n";
+    if(self) ss << "        for (int i = 0; i < " << nv1 << "; i++) if (fxc[o1+i] == fxc[o2+j]) skip = true;\n";  // 頂点を共有する要素は同じbody
+    ss << "      }\n"
+       << "      if (skip || (fx1 && fx2)) continue;\n"  // 固定頂点はどちらもworld bodyなので同じbody扱い
+       << "      gs_t[0] = 0; gs_n[0] = " << nv1 << "; gs_t[1] = 0; gs_n[1] = " << nv2 << ";\n"
+       << "      for (int i = 0; i < 4; i++) { gs_v[i] = fc_X[i]; gs_v[4+i] = fc_X2[i]; }\n"
+       << "      vec3 p, n; float d;\n"
+       << "      if (fc_convex(rtot, Mx, p, n, d)) fc_push8(p, n, d, fc_vo, fc_weights(p), fc_vo2, fc_weightsB(p));\n"
+       << "    }\n"
+       << "  }\n"
+       << "}\n";
   }
   ss << "contact_count_out[b] = float(fc_ncon);\n"
      << "contact_overflow_out[b] = contact_overflow_in[b] + float(fc_drop);\n";
