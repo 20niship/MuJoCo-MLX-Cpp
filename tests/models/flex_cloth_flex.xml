@@ -1,0 +1,14 @@
+<mujoco>
+  <option integrator="Euler" timestep="0.0005" gravity="0 0 -9.81"/>
+  <worldbody>
+    <geom type="plane" size="1 1 .1"/>
+    <flexcomp name="a" type="grid" count="5 5 1" spacing=".04 .04 .04" dim="2" radius=".006" mass=".2" pos="0 0 .03">
+      <elasticity young="1e4" poisson="0.2" thickness="1e-2" damping="0.01" elastic2d="both"/>
+      <contact selfcollide="none"/>
+    </flexcomp>
+    <flexcomp name="b" type="grid" count="5 5 1" spacing=".04 .04 .04" dim="2" radius=".006" mass=".2" pos=".01 .005 .06">
+      <elasticity young="1e4" poisson="0.2" thickness="1e-2" damping="0.01" elastic2d="both"/>
+      <contact selfcollide="none"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>
