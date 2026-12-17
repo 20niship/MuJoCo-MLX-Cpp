@@ -39,6 +39,8 @@ struct FlexHost {
   };
   std::vector<CPair> cpairs;
   std::vector<float> pair_props;  // solverのpair_props形式(batched.cppのbuild_solver_pair_propsと同じ18float)
+  int fe_rows = 0;                // edge equalityの行数
+  std::vector<float> fe_tab;      // 1行20float: [qa1,da1,p1xyz, qa2,da2,p2xyz, L0, solref2, solimp5, invweight, 予備]
   static constexpr int CON_X = 12;  // 接触ごとの頂点情報: dof先頭x4, 重みx4, invweight(並進), 予備x3
   std::vector<One> flex;
 };
@@ -102,6 +104,30 @@ inline void build_flex_contacts(const mjModel* m, FlexHost& h) {
       if(o.dim == 3 && m->flex_elemlayer[m->flex_elemadr[f] + e] >= m->flex_activelayers[f]) continue;
       for(int v = 0; v <= o.dim; v++) h.data.push_back((float)elem[(o.dim + 1) * e + v]);
       o.ncelem++;
+    }
+  }
+}
+
+// <edge equality="true"/>: 非剛体の辺ごとに等式1行(長さ-基準長)。ヤコビアンは(xa-xb)/|xa-xb|を両端のdofへ。
+inline void build_flex_edge_eq(const mjModel* m, FlexHost& h) {
+  if(m->opt.disableflags & mjDSBL_EQUALITY) return;
+  for(int i = 0; i < m->neq; i++) {
+    if(m->eq_type[i] != mjEQ_FLEX || !m->eq_active0[i]) continue;
+    const int f = m->eq_obj1id[i];
+    const auto& o = h.flex[f];
+    for(int e = m->flex_edgeadr[f]; e < m->flex_edgeadr[f] + m->flex_edgenum[f]; e++) {
+      if(m->flexedge_rigid[e]) continue;
+      for(int k = 0; k < 2; k++) {
+        const int v = m->flex_edge[2 * e + k];
+        const float* vt = &h.data[o.vbase + FXV * v];
+        h.fe_tab.insert(h.fe_tab.end(), {vt[0], vt[1], vt[2], vt[3], vt[4]});
+      }
+      h.fe_tab.push_back((float)m->flexedge_length0[e]);
+      for(int k = 0; k < 2; k++) h.fe_tab.push_back((float)m->eq_solref[2 * i + k]);
+      for(int k = 0; k < 5; k++) h.fe_tab.push_back((float)m->eq_solimp[5 * i + k]);
+      h.fe_tab.push_back((float)m->flexedge_invweight0[e]);
+      h.fe_tab.push_back(0.f);
+      h.fe_rows++;
     }
   }
 }
@@ -184,6 +210,7 @@ inline FlexHost build_flex_host(const mjModel* m) {
     h.flex.push_back(o);
   }
   build_flex_contacts(m, h);
+  build_flex_edge_eq(m, h);
   mj_deleteData(d0);
   return h;
 }
@@ -384,6 +411,153 @@ void fc_box_tri(vec3 pos, mat3 R, vec3 size, vec3 t1, vec3 t2, vec3 t3, float rt
     fc_sph_tri(R * c + pos, 0.0, t1, t2, t3, rt, margin);
   }
 }
+
+// ---- カプセル(球) : 四面体 (capsuleTetrahedronの移植) ----
+vec2 fc_clampseg(float s, float t, float s0, float s1) {
+  if (t < 0.0) return vec2(clamp(s0, 0.0, 1.0), 0.0);
+  if (t > 1.0) return vec2(clamp(s1, 0.0, 1.0), 1.0);
+  return vec2(s, t);
+}
+// 線分ABとCDの最近点の重み w={s1,t1,s2,t2}(mjc_segWeights)
+int fc_segw(out vec4 w, vec3 a, vec3 b, vec3 c, vec3 d) {
+  vec3 ab = b - a, cd = d - c, ca = a - c;
+  float dot1 = dot(ab, ab), dot2 = dot(cd, cd), dot3 = dot(cd, ca), dot4 = dot(ab, ca), dot5 = dot(ab, cd);
+  w = vec4(0.0);
+  if (dot1 <= 1e-15 && dot2 <= 1e-15) return 1;
+  if (dot1 <= 1e-15) { w.y = clamp(dot3 / dot2, 0.0, 1.0); return 1; }
+  if (dot2 <= 1e-15) { w.x = clamp(-dot4 / dot1, 0.0, 1.0); return 1; }
+  float s0 = -dot4 / dot1, s1 = (dot5 - dot4) / dot1;
+  vec3 cr = cross(ab, cd);
+  float det = dot(cr, cr);
+  if (det > 1e-8 * dot1 * dot2) {
+    float s = clamp(dot(cr, cross(cd, ca)) / det, 0.0, 1.0);
+    w.xy = fc_clampseg(s, (dot5 * s + dot3) / dot2, s0, s1);
+    return 1;
+  }
+  w.xy = fc_clampseg(0.0, dot3 / dot2, s0, s1);
+  w.zw = fc_clampseg(1.0, (dot5 + dot3) / dot2, s0, s1);
+  return 2;
+}
+const ivec2 fc_tetedge[6] = ivec2[](ivec2(0,1), ivec2(0,2), ivec2(0,3), ivec2(1,2), ivec2(1,3), ivec2(2,3));
+vec3 tt_v[4], tt_n[4];
+float tt_off[4], ts_a[4], ts_b[4];
+// 四面体(tt_v)の外向き面法線tt_nとオフセット。ほぼ潰れていればfalse
+bool fc_tetfaces() {
+  vec3 e1 = tt_v[1] - tt_v[0], e2 = tt_v[2] - tt_v[0], e3 = tt_v[3] - tt_v[0];
+  if (abs(dot(cross(e1, e2), e3)) <= 1e-6 * length(e1) * length(e2) * length(e3)) return false;
+  for (int i = 0; i < 4; i++) {
+    vec3 a = tt_v[(i+1)%4];
+    float nl; vec3 n = fc_normalize(cross(tt_v[(i+2)%4] - a, tt_v[(i+3)%4] - a), nl);
+    if (dot(n, tt_v[i] - a) > 0.0) n = -n;
+    tt_n[i] = n; tt_off[i] = dot(n, a);
+  }
+  return true;
+}
+// 線分ABと三角形の最近点(p,q)。featureは三角形内部=1、辺内部=2+i、それ以外0。返り値は距離の2乗
+float fc_segtri(out vec3 p, out vec3 q, out int feature, vec3 a, vec3 b, vec3 t0, vec3 t1, vec3 t2) {
+  float best = 1e10;
+  vec3 ab = b - a;
+  vec3 tv[3] = vec3[](t0, t1, t2);
+  feature = 0; p = a; q = a;
+  bool pt = (ab.x == 0.0 && ab.y == 0.0 && ab.z == 0.0);
+  for (int i = 0; i < 2 - (pt ? 1 : 0); i++) {
+    vec3 en = i == 0 ? a : b;
+    vec3 w = fc_triw(en, t0, t1, t2);
+    vec3 y = w.x * t0 + w.y * t1 + w.z * t2;
+    float d2 = dot(y - en, y - en);
+    if (d2 < best) { best = d2; p = en; q = y; feature = (w.x > 0.0 && w.y > 0.0 && w.z > 0.0) ? 1 : 0; }
+  }
+  if (pt) return best;
+  for (int i = 0; i < 3; i++) {
+    vec3 c = tv[i], e = tv[(i+1)%3];
+    vec4 w; int n = fc_segw(w, a, b, c, e);
+    for (int j = 0; j < n; j++) {
+      vec3 x = a + ab * w[2*j];
+      vec3 y = c + w[2*j+1] * (e - c);
+      float d2 = dot(y - x, y - x);
+      if (d2 < best) {
+        best = d2; p = x; q = y;
+        bool interior = n == 1 && w[0] > 0.0 && w[0] < 1.0 && w[1] > 0.0 && w[1] < 1.0;
+        feature = interior ? 2 + i : 0;
+      }
+    }
+  }
+  return best;
+}
+// 線分ABが四面体から出る最小移動量(分離軸: 面法線と線分x辺)。ts_a/ts_bは面への符号付き距離
+float fc_tetsep(out vec3 nrm, out int edge, vec3 a, vec3 b) {
+  float depth = 1e10;
+  vec3 ab = b - a;
+  edge = -1; nrm = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    float di = -min(ts_a[i], ts_b[i]);
+    if (di < depth) { depth = di; nrm = -tt_n[i]; }
+  }
+  for (int k = 0; k < 6; k++) {
+    vec3 e = tt_v[fc_tetedge[k].y] - tt_v[fc_tetedge[k].x];
+    vec3 axis = cross(ab, e);
+    float n2 = dot(axis, axis);
+    if (n2 <= 1e-15 * dot(ab, ab) * dot(e, e)) continue;
+    axis /= sqrt(n2);
+    float pa = dot(axis, a), pb = dot(axis, b);
+    float smin = min(pa, pb), smax = max(pa, pb), tmin = 1e10, tmax = -1e10;
+    for (int i = 0; i < 4; i++) { float pr = dot(axis, tt_v[i]); tmin = min(tmin, pr); tmax = max(tmax, pr); }
+    if (tmax - smin < depth) { depth = tmax - smin; nrm = -axis; edge = k; }
+    if (smax - tmin < depth) { depth = smax - tmin; nrm = axis; edge = k; }
+  }
+  return depth;
+}
+// カプセル(線分pa-pb, 半径r; 球はpa=pb) : 四面体fc_X(半径rt)。-1=四面体が潰れている(接触なし扱い)、0=なし、1=接触を出した
+int fc_cap_tet(vec3 pa, vec3 pb, float r, float rt, float margin) {
+  vec3 v0 = fc_X[0];
+  for (int i = 0; i < 4; i++) tt_v[i] = fc_X[i] - v0;
+  vec3 a = pa - v0, b = pb - v0;
+  if (!fc_tetfaces()) return -1;
+  float t0 = 0.0, t1 = 1.0;
+  for (int i = 0; i < 4; i++) {
+    ts_a[i] = dot(tt_n[i], a) - tt_off[i]; ts_b[i] = dot(tt_n[i], b) - tt_off[i];
+    if (ts_a[i] > 0.0 && ts_b[i] > 0.0) { t0 = 1.0; t1 = 0.0; }
+    else if (ts_a[i] > 0.0) t0 = max(t0, ts_a[i] / (ts_a[i] - ts_b[i]));
+    else if (ts_b[i] > 0.0) t1 = min(t1, ts_a[i] / (ts_a[i] - ts_b[i]));
+  }
+  float dist, nl; vec3 nrm = vec3(0.0), p = a, ab = b - a;
+  if (t0 > t1) {
+    float dist2 = 1e10; vec3 q = vec3(0.0); int face = 0, feature = 0;
+    for (int i = 0; i < 4; i++) {
+      if (ts_a[i] <= 0.0 && ts_b[i] <= 0.0) continue;
+      vec3 pi, qi; int fi;
+      float di2 = fc_segtri(pi, qi, fi, a, b, tt_v[(i+1)%4], tt_v[(i+2)%4], tt_v[(i+3)%4]);
+      if (di2 < dist2) { dist2 = di2; face = i; feature = fi; p = pi; q = qi; }
+    }
+    dist = sqrt(dist2);
+    if (feature == 1) nrm = -tt_n[face];
+    else if (feature > 1) {
+      int j = feature - 2;
+      vec3 c = tt_v[(face+1+j)%4], e = tt_v[(face+1+(j+1)%3)%4];
+      nrm = fc_normalize(cross(ab, e - c), nl);
+      vec3 cen = 0.25 * (tt_v[0] + tt_v[1] + tt_v[2] + tt_v[3]) - q;
+      if (dot(nrm, cen) < 0.0) nrm = -nrm;
+    } else {
+      float scale2 = max(max(dot(tt_v[1], tt_v[1]), dot(tt_v[2], tt_v[2])), max(dot(tt_v[3], tt_v[3]), max(dot(a, a), dot(b, b))));
+      if (dist2 > 1e-12 * scale2) nrm = (q - p) / dist;
+      else { int ed; fc_tetsep(nrm, ed, a, b); }
+    }
+  } else {
+    int edge;
+    dist = -fc_tetsep(nrm, edge, a, b);
+    if (edge >= 0) {
+      vec4 w; int n = fc_segw(w, a, b, tt_v[fc_tetedge[edge].x], tt_v[fc_tetedge[edge].y]);
+      p = a + ab * (n == 2 ? 0.5 * (w[0] + w[2]) : w[0]);
+    } else {
+      float da = dot(nrm, a), db = dot(nrm, b);
+      if (da > db) p = a; else if (db > da) p = b; else p = a + ab * (0.5 * (t0 + t1));
+    }
+  }
+  float cd = dist - r - rt;
+  if (cd >= margin) return 0;
+  fc_push_elem(p + nrm * (r + 0.5 * cd) + v0, nrm, cd);
+  return 1;
+}
 void fc_cap_tri(vec3 pos, vec3 axis, float radius, float len, vec3 t1, vec3 t2, vec3 t3, float rt, float margin) {
   vec3 p1 = pos - axis * len, p2 = pos + axis * len;
   fc_sph_tri(p1, radius, t1, t2, t3, rt, margin);
@@ -440,7 +614,8 @@ void fc_cap_tri(vec3 pos, vec3 axis, float radius, float len, vec3 t1, vec3 t2, 
         else if(c.type == mjGEOM_BOX) ss << "    fc_box_tri(gp, R, " << sz << ", fc_X[0], fc_X[1], fc_X[2], rt_, M);\n";
         else ss << "    fc_cap_tri(gp, R[2], " << f(c.size[0]) << ", " << f(c.size[1]) << ", fc_X[0], fc_X[1], fc_X[2], rt_, M);\n";
       } else {
-        throw std::runtime_error("flex: dim=3 sphere/capsule contact not implemented yet");
+        const std::string len = c.type == mjGEOM_CAPSULE ? f(c.size[1]) : "0.0";
+        ss << "    fc_cap_tet(gp - R[2] * " << len << ", gp + R[2] * " << len << ", " << f(c.size[0]) << ", rt_, M);\n";
       }
       ss << "  }\n";
     }
@@ -453,6 +628,35 @@ void fc_cap_tri(vec3 pos, vec3 axis, float radius, float len, vec3 t1, vec3 t2, 
   for(size_t i = 0; i < h.flex.size(); i++) defs += "#define RT" + std::to_string(i) + " " + f(h.flex[i].radius) + "\n";
   return mkx::fast::compute_kernel("mjmlx_flex_collision", {"geom_xpos", "geom_xmat", "qpos", "fxc", "contact_data_in", "contact_count_in", "contact_overflow_in"},
                                    {"contact_data_out", "contact_count_out", "contact_overflow_out", "fcon_out"}, ss.str(), defs + hdr.str());
+}
+
+// solverの等式行ブロック(rowbaseから連続nrows行)。fe_tab入力とJ/efc_D/efc_aref/efc_floss/efc_kbi/qpos_in/qvel_inを使う。
+inline std::string gen_flex_edge_block(int rowbase, int nrows) {
+  std::ostringstream o;
+  o << "const int NFE = " << nrows << ";\n"
+    << "for (int fe = int(tid); fe < NFE; fe += NV) {\n"
+    << "    int tp = fe * 20, row = " << rowbase << " + fe;\n"
+    << "    int qa = int(fe_tab[tp]), da = int(fe_tab[tp+1]), qb = int(fe_tab[tp+5]), db = int(fe_tab[tp+6]);\n"
+    << "    vec3 xa = vec3(fe_tab[tp+2], fe_tab[tp+3], fe_tab[tp+4]), xb = vec3(fe_tab[tp+7], fe_tab[tp+8], fe_tab[tp+9]);\n"
+    << "    if (qa >= 0) xa += vec3(qpos_in[qp_off+qa], qpos_in[qp_off+qa+1], qpos_in[qp_off+qa+2]);\n"
+    << "    if (qb >= 0) xb += vec3(qpos_in[qp_off+qb], qpos_in[qp_off+qb+1], qpos_in[qp_off+qb+2]);\n"
+    << "    vec3 dx = xa - xb; float L = length(dx);\n"
+    << "    vec3 u = L > 1e-15f ? dx / L : vec3(0.0f);\n"
+    << "    vec3 va = da >= 0 ? vec3(qvel_in[qv_off+da], qvel_in[qv_off+da+1], qvel_in[qv_off+da+2]) : vec3(0.0f);\n"
+    << "    vec3 vb = db >= 0 ? vec3(qvel_in[qv_off+db], qvel_in[qv_off+db+1], qvel_in[qv_off+db+2]) : vec3(0.0f);\n"
+    << "    float pos = L - fe_tab[tp+10], vel = dot(u, va - vb);\n"
+    << "    float k_e, b_e, imp_e;\n"
+    << "    efc_kbi(fe_tab[tp+11], fe_tab[tp+12], fe_tab[tp+13], fe_tab[tp+14], fe_tab[tp+15], fe_tab[tp+16], fe_tab[tp+17], pos, k_e, b_e, imp_e);\n"
+    << "    float r_e = max(fe_tab[tp+18] * (1.0f - imp_e) / imp_e, MJMINVAL_CV);\n"
+    << "    for (int di = 0; di < NV; di++) J(row, di) = 0.0f;\n"
+    << "    if (da >= 0) { J(row, da) = u.x; J(row, da+1) = u.y; J(row, da+2) = u.z; }\n"
+    << "    if (db >= 0) { J(row, db) = -u.x; J(row, db+1) = -u.y; J(row, db+2) = -u.z; }\n"
+    << "    efc_D(row) = 1.0f / r_e;\n"
+    << "    efc_aref(row) = -b_e * vel - k_e * imp_e * pos;\n"
+    << "    efc_floss(row) = -1.0f;\n"
+    << "}\n"
+    << "barrier();\n";
+  return o.str();
 }
 
 }  // namespace mjmlx::mkx_kernels

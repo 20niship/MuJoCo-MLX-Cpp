@@ -863,6 +863,8 @@ struct BatchedStepContext {
     std::optional<KernelFn> forward_kernel;
     std::optional<KernelFn> flex_coll_kernel;  // flex x geom 接触(flexに接触ペアがある時だけ作る)
     int flex_nrigid_pairs = 0;
+    mx::array flex_edge_tab = mx::array({});
+    int flex_fe_rows = 0;
     std::optional<KernelFn> flex_kernel;  // flexの弾性力をqfrc_smoothへ足す(flexが無ければ作らない)
     mx::array flex_data = mx::array({});
     bool uses_devmem_euler = false;
@@ -1339,6 +1341,8 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
         ctx->uses_gpu_collision = true;
     }
 
+    ctx->flex_fe_rows = m.flex.fe_rows;
+    if (m.flex.fe_rows > 0) { ctx->flex_edge_tab = mx::array(m.flex.fe_tab.data(), {(int)m.flex.fe_tab.size()}, mx::float32); mx::eval(ctx->flex_edge_tab); }
     if (!m.flex.cpairs.empty() && !dis_contact) {
         ctx->flex_nrigid_pairs = (int)m.cache.collision_pairs.size();
         ctx->flex_coll_kernel = mkx_kernels::make_flex_collision_kernel(m.flex, m.ngeom, ctx->limits.max_con, ctx->flex_nrigid_pairs);
@@ -1347,7 +1351,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
     }
 
     // Build solver kernel (constraint construction + Newton solver) whenever there's anything to collide.
-    if ((m.cache.collision_pairs.size() > 0 || !m.flex.cpairs.empty()) && !dis_constraint) {
+    if ((m.cache.collision_pairs.size() > 0 || !m.flex.cpairs.empty() || m.flex.fe_rows > 0) && !dis_constraint) {
         {
             auto lt = build_solver_limit_table(m, ctx->solver_nlim, ctx->solver_nblim);
             auto ft = build_solver_friction_table(m, ctx->solver_nfl);
@@ -1373,7 +1377,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             if (!cwt.empty()) { ctx->solver_cw_tab = mx::array(cwt.data(), {(int)cwt.size()}, mx::float32); mx::eval(ctx->solver_cw_tab); }
         }
         // contact無効で、他の拘束(limit/frictionloss/equality/tendon)も無ければソルバ自体を作らない
-        const bool solver_trivial = dis_contact && ctx->solver_nlim + ctx->solver_nblim + ctx->solver_nfl + ctx->solver_ntlim + ctx->solver_ntfl + ctx->solver_neq + ctx->solver_nteq == 0 && ctx->solver_cw.empty();
+        const bool solver_trivial = dis_contact && m.flex.fe_rows == 0 && ctx->solver_nlim + ctx->solver_nblim + ctx->solver_nfl + ctx->solver_ntlim + ctx->solver_ntfl + ctx->solver_neq + ctx->solver_nteq == 0 && ctx->solver_cw.empty();
         if (!solver_trivial) {
         const bool use_elliptic = solver_use_elliptic(m);
         int raw_si = (solver_iters_override > 0) ? solver_iters_override : std::max(m.opt.iterations, 1);
@@ -1441,7 +1445,7 @@ static std::shared_ptr<BatchedStepContext> build_context(const Model& m, int sol
             ctx->solver_kernel = mkx_kernels::make_island_solver_kernel(isl_shape, m.nbody, m.nv, m.nq, m.opt.timestep, refsafe, m.opt.impratio, 12, ctx->solver_nlim, ctx->solver_nfl, ctx->solver_neq, ctx->limits.max_con, ctx->island_W, 0.3f, 4e-3f);
         } else
         ctx->solver_kernel = mkx_kernels::make_solver_kernel(
-            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0, ctx->solver_sparse, ctx->flex_coll_kernel ? ctx->flex_nrigid_pairs : -1);  // ABL_*: 計測用(物理が変わる)
+            m.nbody, m.nv, m.nq, m.opt.timestep, use_pyramidal, refsafe, m.opt.impratio, si, cgi, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nlim, getenv("MJMLX_ABL_NOFL") ? 0 : ctx->solver_nfl, ctx->solver_ntlim, ctx->solver_ntfl, ctx->solver_neq, ctx->solver_nteq, ctx->euler_acc_kernel.has_value(), er ? er->flags : 0, getenv("MJMLX_ABL_NOLIM") ? 0 : ctx->solver_nblim, ctx->solver_cw, cfrc_wrench, use_elliptic, ctx->eq_toggle_in_kernel, dis_contact, ctx->solver_warmstart, ctx->limits, ctx->block_m_size > 0, ctx->solver_sparse, ctx->flex_coll_kernel ? ctx->flex_nrigid_pairs : -1, m.flex.fe_rows);  // ABL_*: 計測用(物理が変わる)
         ctx->cfrc_wrench = cfrc_wrench;
         if (!dis_contact)  // 接触が無ければcfrc_ext(接触力のbody別合計)も不要
             ctx->cfrc_ext_kernel = cfrc_wrench ? mkx_kernels::make_cfrc_ext_wrench_kernel(m.nbody, CONTACT_STRIDE, ctx->limits.max_con)
@@ -1865,6 +1869,7 @@ make_batched_step(const Model& m, int num_envs, bool use_gpu, int solver_iterati
                             if (ctx->solver_sparse) solver_in.push_back(ctx->solver_pair_dofs);
                             if (ctx->solver_island) solver_in.push_back(ctx->island_tab);
                             if (ctx->flex_coll_kernel) solver_in.push_back(flex_fcon);
+                            if (ctx->flex_fe_rows > 0) solver_in.push_back(ctx->flex_edge_tab);
                             auto solver_raw = (*ctx->solver_kernel)(
                                 mx::fast::kernel_inputs(solver_in),
                                 mx::fast::kernel_shapes({{B * nv}, {B * scratch_sz}, {B * ctx->limits.max_con * (ctx->cfrc_wrench ? 6 : 1)}, {B * nv}, {B}}),

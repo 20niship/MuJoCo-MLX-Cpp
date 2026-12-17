@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
         else if (a == "--tol-v") tol_v = atof(argv[i + 1]);
         else if (a == "--perturb") perturb = atof(argv[i + 1]);
         else if (a == "--iters") iters = atoi(argv[i + 1]);  // GPUソルバのNewton反復数(0=既定)
-        else if (a == "--min-effect") min_effect = atof(argv[i + 1]);  // 接触を無効にしたCPUとの差の下限(GPUが接触を無視していない確認)
+        else if (a == "--min-effect") min_effect = atof(argv[i + 1]);  // 接触・等式を無効にしたCPUとの差の下限(GPUが接触を無視していない確認)
         else if (a == "--max-con") max_con = atoi(argv[i + 1]);
         else if (a == "--max-efc") max_efc = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 1; }
@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
     std::vector<double> cq(B * nq), cv(B * nv), nq_(B * nq);
     auto run_cpu = [&](bool no_contact, std::vector<double>& q, std::vector<double>& v) {
         mjModel* mm = mj_copyModel(nullptr, m);
-        if (no_contact) mm->opt.disableflags |= mjDSBL_CONTACT;
+        if (no_contact) mm->opt.disableflags |= mjDSBL_CONTACT | mjDSBL_EQUALITY;
         mjData* d = mj_makeData(mm);
         for (int e = 0; e < B; e++) {
             mj_resetData(mm, d);
