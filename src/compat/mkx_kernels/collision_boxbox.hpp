@@ -1,355 +1,210 @@
 #pragma once
-// MuJoCo mjc_BoxBox(engine_collision_box.c)のGLSL移植。box-boxペアがあるモデルだけ collision.hpp が header に追記する。
+// MuJoCo 4.0 mjc_BoxBox(engine_collision_box.c、分離軸+面クリップに書き直された版)のGLSL移植。box-boxペアがあるモデルだけ collision.hpp が header に追記する。
 
 namespace mjmlx::mkx_kernels {
 
 inline const char* boxbox_glsl() {
   return R"GLSL(
 #define MJMLX_BB_MAXP 16
+#define MJMLX_BB_MAXV 12
 vec3 bb_mv(float m[9], vec3 v) { return vec3(m[0]*v.x+m[1]*v.y+m[2]*v.z, m[3]*v.x+m[4]*v.y+m[5]*v.z, m[6]*v.x+m[7]*v.y+m[8]*v.z); }
 vec3 bb_mtv(float m[9], vec3 v) { return vec3(m[0]*v.x+m[3]*v.y+m[6]*v.z, m[1]*v.x+m[4]*v.y+m[7]*v.z, m[2]*v.x+m[5]*v.y+m[8]*v.z); }
 
-// 面 q(0..5) を +z 面に回す置換 (rotaxis: v' = (v[i0]*f0, v[i1]*f1, v[i2]*f2)) と、その回転行列
-void bb_face(int q, out ivec3 ix, out vec3 fs, out float rm[9]) {
-    for (int i = 0; i < 9; i++) rm[i] = 0.0;
-    ix = ivec3(0, 1, 2); fs = vec3(1.0);
-    if (q == 0) { rm[2] = -1.0; rm[4] = 1.0; rm[6] = 1.0; ix = ivec3(2, 1, 0); fs = vec3(-1.0, 1.0, 1.0); }
-    else if (q == 1) { rm[0] = 1.0; rm[5] = -1.0; rm[7] = 1.0; ix = ivec3(0, 2, 1); fs = vec3(1.0, -1.0, 1.0); }
-    else if (q == 2) { rm[0] = 1.0; rm[4] = 1.0; rm[8] = 1.0; }
-    else if (q == 3) { rm[2] = 1.0; rm[4] = 1.0; rm[6] = -1.0; ix = ivec3(2, 1, 0); fs = vec3(1.0, 1.0, -1.0); }
-    else if (q == 4) { rm[0] = 1.0; rm[5] = 1.0; rm[7] = -1.0; ix = ivec3(0, 2, 1); fs = vec3(1.0, 1.0, -1.0); }
-    else { rm[0] = -1.0; rm[4] = 1.0; rm[8] = -1.0; fs = vec3(-1.0, 1.0, -1.0); }
+// MuJoCo 4.0 clipHalfPlane: 多角形(x,y,z。zは属性として補間)を sign*poly[coord] <= limit で切る。全点が内側なら何もしない。
+int bb_clip(int nin, inout vec3 poly[MJMLX_BB_MAXV], int coord, float sgn, float limit) {
+    float d[MJMLX_BB_MAXV];
+    bool all_inside = true;
+    for (int k = 0; k < nin; k++) { d[k] = sgn * poly[k][coord] - limit; all_inside = all_inside && (d[k] <= 0.0); }
+    if (all_inside) return nin;
+    vec3 outp[MJMLX_BB_MAXV];
+    int nout = 0;
+    for (int k = 0; k < nin; k++) {
+        vec3 p = poly[k];
+        int k1 = (k + 1 == nin) ? 0 : k + 1;
+        float dp = d[k], dq = d[k1];
+        if (dp <= 0.0 && nout < MJMLX_BB_MAXV) outp[nout++] = p;
+        if (((dp < 0.0 && dq > 0.0) || (dp > 0.0 && dq < 0.0)) && nout < MJMLX_BB_MAXV) {
+            outp[nout++] = p + (dp / (dp - dq)) * (poly[k1] - p);
+        }
+    }
+    for (int k = 0; k < nout; k++) poly[k] = outp[k];
+    return nout;
 }
-vec3 bb_rax(vec3 v, ivec3 ix, vec3 fs) { return vec3(v[ix.x]*fs.x, v[ix.y]*fs.y, v[ix.z]*fs.z); }
-// rotmatx: 結果の行k = fs[k] * 入力の行ix[k]
-void bb_rmat(float m[9], ivec3 ix, vec3 fs, out float r[9]) {
-    for (int k = 0; k < 3; k++) for (int c = 0; c < 3; c++) r[k*3+c] = m[ix[k]*3+c] * fs[k];
-}
-void bb_transpose(float m[9], out float t[9]) { for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) t[i*3+j] = m[j*3+i]; }
-vec3 bb_row(float m[9], int i) { return vec3(m[i*3], m[i*3+1], m[i*3+2]); }
 
-// 本体(mjc_BoxBox)。法線は box1->box2 向き(全点共通)。戻り値は点数。
-int mjmlx_boxbox_raw(vec3 pos1, float bm1[9], vec3 size1, vec3 pos2, float bm2[9], vec3 size2, float margin, out vec3 nrm, out vec3 opos[MJMLX_BB_MAXP], out float odep[MJMLX_BB_MAXP]) {
-    const float MINVAL = 1e-15;
-    float rot[9], rott[9], rotabs[9], rottabs[9];
+// MuJoCo 4.0 mjraw_BoxBox + mjc_BoxBox の移植(分離軸テスト→辺-辺1点 or 面クリップ多点)。法線は box1->box2 向き(全点共通)。戻り値は点数。float用の定数はmjUSESINGLE側。
+int mjmlx_boxbox(vec3 pos1, float bm1[9], vec3 size1, vec3 pos2, float bm2[9], vec3 size2, float margin, out vec3 nrm, out vec3 opos[MJMLX_BB_MAXP], out float odep[MJMLX_BB_MAXP]) {
+    const float SEPEPS = 1e-6, PAREPS = 1e-7, SGNEPS = 1e-5, DUPEPS = 1e-10, EDGEBIAS = 1e-6, MINVAL = 1e-15, MAXVAL = 1e10;
+    nrm = vec3(0.0);
     vec3 pos21 = bb_mtv(bm1, pos2 - pos1);
     vec3 pos12 = bb_mtv(bm2, pos1 - pos2);
+    float rot[9], rotabs[9];
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
         float v = 0.0;
         for (int k = 0; k < 3; k++) v += bm1[k*3+i] * bm2[k*3+j];
-        rot[i*3+j] = v;
+        rot[i*3+j] = v; rotabs[i*3+j] = abs(v);
     }
-    bb_transpose(rot, rott);
-    for (int i = 0; i < 9; i++) { rotabs[i] = abs(rot[i]); rottabs[i] = abs(rott[i]); }
-    vec3 plen2 = bb_mv(rotabs, size2);
-    vec3 plen1 = bb_mtv(rotabs, size1);
 
-    float penetration = margin;
-    for (int i = 0; i < 3; i++) penetration += size1[i] * 3.0 + size2[i] * 3.0;
+    // 段1: 分離軸テスト
+    float septol = margin + SEPEPS * (size1.x + size1.y + size1.z + size2.x + size2.y + size2.z);
+    float sep_best = -MAXVAL, sep_face = -MAXVAL;
     int code = -1;
-    nrm = vec3(0.0);
     for (int i = 0; i < 3; i++) {
-        float c1 = -abs(pos21[i]) + size1[i] + plen2[i];
-        float c2 = -abs(pos12[i]) + size2[i] + plen1[i];
-        if (c1 < -margin || c2 < -margin) return 0;
-        if (c1 < penetration) { penetration = c1; code = i + 3 * (pos21[i] < 0.0 ? 1 : 0); }
-        if (c2 < penetration) { penetration = c2; code = i + 3 * (pos12[i] < 0.0 ? 1 : 0) + 6; }
+        float radius2 = rotabs[3*i]*size2.x + rotabs[3*i+1]*size2.y + rotabs[3*i+2]*size2.z;
+        float sep = abs(pos21[i]) - size1[i] - radius2;
+        if (sep > septol) return 0;
+        if (sep > sep_best) { sep_best = sep; code = i; }
     }
-
-    int cle1 = 0, cle2 = 0;
-    bool inn = false;
-    vec3 clnorm = vec3(0.0);
+    for (int j = 0; j < 3; j++) {
+        float radius1 = rotabs[j]*size1.x + rotabs[3+j]*size1.y + rotabs[6+j]*size1.z;
+        float sep = abs(pos12[j]) - size2[j] - radius1;
+        if (sep > septol) return 0;
+        if (sep > sep_best) { sep_best = sep; code = 3 + j; }
+    }
+    sep_face = sep_best;
+    int code_face = code;
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < 3; j++) {
-            vec3 t2 = vec3(0.0);
-            if (i == 0) { t2.y = -rott[3*j+2]; t2.z = rott[3*j+1]; }
-            else if (i == 1) { t2.x = rott[3*j+2]; t2.z = -rott[3*j+0]; }
-            else { t2.x = -rott[3*j+1]; t2.y = rott[3*j+0]; }
-            float c1 = length(t2);
-            if (c1 < MINVAL) continue;
-            t2 /= c1;
-            float c2 = dot(pos21, t2);
-            float c3 = 0.0;
-            for (int k = 0; k < 3; k++) if (k != i) c3 += size1[k] * abs(t2[k]);
-            for (int k = 0; k < 3; k++) if (k != j) c3 += size2[k] * rotabs[3*i + 3 - k - j] / c1;
-            c3 -= abs(c2);
-            if (c3 < -margin) return 0;
-            if (c3 < penetration * (1.0 - 1e-12)) {
-                penetration = c3;
-                cle1 = 0;
-                for (int k = 0; k < 3; k++) if (k != i) if ((t2[k] > 0.0) != (c2 < 0.0)) cle1 += 1 << k;
-                cle2 = 0;
-                for (int k = 0; k < 3; k++) if (k != j) if ((rot[3*i + 3 - k - j] > 0.0) != (c2 < 0.0) != (((k - j + 3) % 3) == 1)) cle2 += 1 << k;
-                code = 12 + i * 3 + j;
-                clnorm = t2;
-                inn = c2 < 0.0;
+            int i1 = (i + 1) % 3, i2 = (i + 2) % 3;
+            float ax1 = -rot[3*i2+j], ax2 = rot[3*i1+j];
+            float norm2 = ax1*ax1 + ax2*ax2;
+            if (norm2 < PAREPS) continue;
+            float inv = 1.0 / sqrt(norm2);
+            ax1 *= inv; ax2 *= inv;
+            float radius1 = size1[i1]*abs(ax1) + size1[i2]*abs(ax2);
+            int j1 = (j + 1) % 3, j2 = (j + 2) % 3;
+            float a2_1 = ax1*rot[3*i1+j1] + ax2*rot[3*i2+j1];
+            float a2_2 = ax1*rot[3*i1+j2] + ax2*rot[3*i2+j2];
+            float radius2 = size2[j1]*abs(a2_1) + size2[j2]*abs(a2_2);
+            float sep = abs(ax1*pos21[i1] + ax2*pos21[i2]) - radius1 - radius2;
+            if (sep > septol) return 0;
+            if (sep - EDGEBIAS*abs(sep) > sep_best && sep > sep_face) { sep_best = sep; code = 6 + 3*i + j; }
+        }
+    }
+    if (code < 0) return 0;
+
+    // 勝った辺軸が最良の面軸とほぼ平行(約8度以内)なら、面で置き換える(深さの5%まで辺を優遇しない)
+    if (code >= 6) {
+        int i = (code - 6) / 3, j = (code - 6) % 3;
+        int i1 = (i + 1) % 3, i2 = (i + 2) % 3;
+        vec3 axis; axis[i] = 0.0; axis[i1] = -rot[3*i2+j]; axis[i2] = rot[3*i1+j];
+        axis = normalize(axis);
+        float face_dot;
+        if (code_face < 3) face_dot = abs(axis[code_face]);
+        else { int f = code_face - 3; face_dot = abs(axis[0]*rot[f] + axis[1]*rot[3+f] + axis[2]*rot[6+f]); }
+        if (face_dot > 0.99 && sep_best < sep_face + 0.05*abs(sep_face) + MINVAL) { code = code_face; sep_best = sep_face; }
+    }
+
+    // 段2a: 辺-辺(1点)
+    if (code >= 6) {
+        int i = (code - 6) / 3, j = (code - 6) % 3;
+        int i1 = (i + 1) % 3, i2 = (i + 2) % 3;
+        int j1 = (j + 1) % 3, j2 = (j + 2) % 3;
+        vec3 axis; axis[i] = 0.0; axis[i1] = -rot[3*i2+j]; axis[i2] = rot[3*i1+j];
+        axis = normalize(axis);
+        if (dot(axis, pos21) < 0.0) axis = -axis;
+        vec3 a2 = vec3(axis[0]*rot[0] + axis[1]*rot[3] + axis[2]*rot[6],
+                       axis[0]*rot[1] + axis[1]*rot[4] + axis[2]*rot[7],
+                       axis[0]*rot[2] + axis[1]*rot[5] + axis[2]*rot[8]);
+        int amb1 = -1, amb2 = -1;
+        if (abs(axis[i1]) < SGNEPS) amb1 = i1; else if (abs(axis[i2]) < SGNEPS) amb1 = i2;
+        if (abs(a2[j1]) < SGNEPS) amb2 = j1; else if (abs(a2[j2]) < SGNEPS) amb2 = j2;
+        vec3 d2 = vec3(rot[j], rot[3+j], rot[6+j]);
+        float b = d2[i];
+        float denom = 1.0 - b*b;
+        vec3 w1 = vec3(0.0), w2 = vec3(0.0);
+        float best_d2 = MAXVAL;
+        for (int v1 = 0; v1 < (amb1 >= 0 ? 2 : 1); v1++) {
+            for (int v2 = 0; v2 < (amb2 >= 0 ? 2 : 1); v2++) {
+                vec3 c1; c1[i] = 0.0;
+                c1[i1] = axis[i1] >= 0.0 ? size1[i1] : -size1[i1];
+                c1[i2] = axis[i2] >= 0.0 ? size1[i2] : -size1[i2];
+                if (amb1 >= 0 && v1 != 0) c1[amb1] = -c1[amb1];
+                vec3 cc; cc[j] = 0.0;
+                cc[j1] = a2[j1] >= 0.0 ? -size2[j1] : size2[j1];
+                cc[j2] = a2[j2] >= 0.0 ? -size2[j2] : size2[j2];
+                if (amb2 >= 0 && v2 != 0) cc[amb2] = -cc[amb2];
+                vec3 c2 = vec3(rot[0]*cc.x + rot[1]*cc.y + rot[2]*cc.z, rot[3]*cc.x + rot[4]*cc.y + rot[5]*cc.z, rot[6]*cc.x + rot[7]*cc.y + rot[8]*cc.z) + pos21;
+                vec3 e = c2 - c1;
+                float d1e = e[i], d2e = dot(d2, e);
+                float s = denom < MINVAL ? 0.0 : (d1e - b*d2e) / denom;
+                s = clamp(s, -size1[i], size1[i]);
+                float t = clamp(b*s - d2e, -size2[j], size2[j]);
+                s = clamp(d1e + b*t, -size1[i], size1[i]);
+                vec3 p1 = c1; p1[i] += s;
+                vec3 p2 = c2 + t * d2;
+                vec3 gap = p2 - p1;
+                float gap2 = dot(gap, gap);
+                if (gap2 < best_d2) { best_d2 = gap2; w1 = p1; w2 = p2; }
             }
         }
-    }
-    if (code == -1) return 0;
-
-    vec3 points[MJMLX_BB_MAXP];
-    float depth[MJMLX_BB_MAXP];
-    for (int i = 0; i < MJMLX_BB_MAXP; i++) { points[i] = vec3(0.0); depth[i] = 0.0; }
-    int n = 0;
-    ivec3 ix; vec3 fs; float rotmore[9], r[9], rt[9];
-
-    if (code < 12) {
-        // 面-頂点/面-辺: box q の面に対し、もう一方の箱の面をクリップする
-        int q1 = code % 6, q2 = code / 6;
-        bb_face(q1, ix, fs, rotmore);
-        vec3 p, tmp1, s;
-        if (q2 != 0) {
-            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { float v = 0.0; for (int k = 0; k < 3; k++) v += rotmore[i*3+k] * rot[j*3+k]; r[i*3+j] = v; }
-            p = bb_rax(pos12, ix, fs); tmp1 = bb_rax(size2, ix, fs); s = size1;
-        } else {
-            bb_rmat(rot, ix, fs, r);
-            p = bb_rax(pos21, ix, fs); tmp1 = bb_rax(size1, ix, fs); s = size2;
-        }
-        bb_transpose(r, rt);
-        vec3 ss = abs(tmp1);
-        float lx = ss[0], ly = ss[1], hz = ss[2];
-        p.z -= hz;
-        vec3 lp = p;
-        int clcorner = 0;
-        for (int i = 0; i < 3; i++) if (r[6+i] < 0.0) clcorner += 1 << i;
-        lp += bb_row(rt, 0) * (s[0] * (((clcorner & 1) != 0) ? 1.0 : -1.0));
-        lp += bb_row(rt, 1) * (s[1] * (((clcorner & 2) != 0) ? 1.0 : -1.0));
-        lp += bb_row(rt, 2) * (s[2] * (((clcorner & 4) != 0) ? 1.0 : -1.0));
-
-        vec3 pts[6];
-        for (int i = 0; i < 6; i++) pts[i] = vec3(0.0);
-        int m = 0;
-        pts[m++] = lp;
-        for (int i = 0; i < 3; i++) if (abs(r[6+i]) < 0.5) pts[m++] = bb_row(rt, i) * (s[i] * (((clcorner & (1 << i)) != 0) ? -2.0 : 2.0));
-        pts[3] = pts[0] + pts[1];
-        pts[4] = pts[0] + pts[2];
-        pts[5] = pts[3] + pts[2];
-
-        vec3 la[4], lb[4];
-        int k = 0;
-        if (m > 1) { la[k] = pts[0]; lb[k++] = pts[1]; }
-        if (m > 2) {
-            la[k] = pts[0]; lb[k++] = pts[2];
-            la[k] = pts[3]; lb[k++] = pts[2];
-            la[k] = pts[4]; lb[k++] = pts[1];
-        }
-        for (int i = 0; i < k; i++) {
-            for (int q = 0; q < 2; q++) {
-                float a = la[i][q], b = lb[i][q], c = la[i][1-q], d = lb[i][1-q];
-                if (abs(b) > MINVAL) {
-                    for (int j = -1; j <= 1; j += 2) {
-                        float l = ss[q] * float(j);
-                        float c1 = (l - a) * (1.0 / b);
-                        if (c1 < 0.0 || c1 > 1.0) continue;
-                        float c2 = c + d * c1;
-                        if (abs(c2) > ss[1-q]) continue;
-                        if (n < MJMLX_BB_MAXP) points[n++] = la[i] + lb[i] * c1;
-                    }
-                }
-            }
-        }
-        {
-            float a = pts[1][0], b = pts[2][0], c = pts[1][1], d = pts[2][1];
-            float c1 = a * d - b * c;
-            if (m > 2) {
-                for (int i = 0; i < 4; i++) {
-                    float llx = (i / 2 != 0) ? lx : -lx;
-                    float lly = (i % 2 != 0) ? ly : -ly;
-                    float x = llx - pts[0][0], y = lly - pts[0][1];
-                    float u = (x * d - y * b) * (1.0 / c1);
-                    float v = (y * a - x * c) * (1.0 / c1);
-                    if (u <= 0.0 || v <= 0.0 || u >= 1.0 || v >= 1.0) continue;
-                    if (n < MJMLX_BB_MAXP) points[n++] = vec3(llx, lly, pts[0][2] + u * pts[1][2] + v * pts[2][2]);
-                }
-            }
-        }
-        for (int i = 0; i < (1 << (m - 1)); i++) {
-            vec3 t1 = pts[i == 0 ? 0 : i + 2];
-            if (i != 0) { if (t1[0] <= -lx || t1[0] >= lx) continue; if (t1[1] <= -ly || t1[1] >= ly) continue; }
-            if (n < MJMLX_BB_MAXP) points[n++] = t1;
-        }
-        // margin外を除き、深さ=2*z, 接触点はz半分
-        int mm = n; n = 0;
-        for (int i = 0; i < mm; i++) {
-            if (points[i].z > margin) continue;
-            points[n] = points[i];
-            depth[n] = points[n].z;
-            points[n].z *= 0.5;
-            n++;
-        }
-        float rr[9], mx[9];
-        for (int i = 0; i < 9; i++) mx[i] = (q2 != 0) ? bm2[i] : bm1[i];
-        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { float v = 0.0; for (int kk = 0; kk < 3; kk++) v += mx[i*3+kk] * rotmore[j*3+kk]; rr[i*3+j] = v; }
-        vec3 pp = (q2 != 0) ? pos2 : pos1;
-        nrm = vec3(rr[2], rr[5], rr[8]) * ((q2 != 0) ? -1.0 : 1.0);
-        for (int i = 0; i < n; i++) {
-            odep[i] = 2.0 * points[i].z;
-            vec3 pl = vec3(points[i].xy, points[i].z + hz);
-            opos[i] = bb_mv(rr, pl) + pp;
-        }
-        return n;
+        float dist = dot(w2 - w1, axis);
+        if (dist > septol) return 0;
+        vec3 mid = 0.5 * (w1 + w2);
+        odep[0] = dist;
+        opos[0] = bb_mv(bm1, mid) + pos1;
+        nrm = bb_mv(bm1, axis);
+        return 1;
     }
 
-    // 辺-辺
-    int cc = code - 12;
-    int q1 = cc / 3, q2 = cc % 3;
-    int ax1 = 0, ax2 = 0, pax1 = 0, pax2 = 0;
-    if (q2 == 0) { ax1 = 1; ax2 = 2; } else if (q2 == 1) { ax1 = 0; ax2 = 2; } else { ax1 = 1; ax2 = 0; }
-    if (q1 == 0) { pax1 = 1; pax2 = 2; } else if (q1 == 1) { pax1 = 0; pax2 = 2; } else { pax1 = 1; pax2 = 0; }
-    if (rotabs[3*q1 + ax1] < rotabs[3*q1 + ax2]) { ax1 = ax2; ax2 = 3 - q2 - ax1; }
-    if (rottabs[3*q2 + pax1] < rottabs[3*q2 + pax2]) { pax1 = pax2; pax2 = 3 - q1 - pax1; }
-    int clface = ((cle1 & (1 << pax2)) != 0) ? pax2 : pax2 + 3;
-    bb_face(clface, ix, fs, rotmore);
-    vec3 p = bb_rax(pos21, ix, fs);
-    vec3 rnorm = bb_rax(clnorm, ix, fs);
-    bb_rmat(rot, ix, fs, r);
-    // mulMatTVec3(rotmore, size1)
-    vec3 t1v = bb_mtv(rotmore, size1);
-    vec3 s = abs(t1v);
-    bb_transpose(r, rt);
-    float lx = s[0], ly = s[1], hz = s[2];
-    p.z -= hz;
-
-    float sg1 = ((cle2 & (1 << ax1)) != 0) ? 1.0 : -1.0, sg2 = ((cle2 & (1 << ax2)) != 0) ? 1.0 : -1.0;
-    vec3 base0 = p + bb_row(rt, ax1) * (size2[ax1] * sg1) + bb_row(rt, ax2) * (size2[ax2] * sg2);
-    points[0] = base0 + bb_row(rt, q2) * size2[q2];
-    points[1] = base0 - bb_row(rt, q2) * size2[q2];
-    vec3 base2 = p + bb_row(rt, ax1) * (size2[ax1] * -sg1) + bb_row(rt, ax2) * (size2[ax2] * sg2);
-    points[2] = base2 + bb_row(rt, q2) * size2[q2];
-    points[3] = base2 - bb_row(rt, q2) * size2[q2];
-
-    vec3 axi[3];
-    axi[0] = points[0]; axi[1] = points[1] - points[0]; axi[2] = points[2] - points[0];
-    if (abs(rnorm.z) < MINVAL) return 0;
-    float innorm = (1.0 / rnorm.z) * (inn ? -1.0 : 1.0);
-    vec3 pu[4]; vec2 ppts2[4];
-    for (int i = 0; i < 4; i++) {
-        float c1 = -points[i].z * (1.0 / rnorm.z);
-        pu[i] = points[i];
-        points[i] += rnorm * c1;
-        ppts2[i] = points[i].xy;
+    // 段2b: 面クリップ(多点)。基準箱は勝った面の持ち主、入射箱はもう一方
+    bool ref1 = code < 3;
+    int a = ref1 ? code : code - 3;
+    vec3 sizeref = ref1 ? size1 : size2;
+    vec3 sizeinc = ref1 ? size2 : size1;
+    vec3 posref = ref1 ? pos1 : pos2;
+    float matref[9];
+    for (int k = 0; k < 9; k++) matref[k] = ref1 ? bm1[k] : bm2[k];
+    vec3 posoi = ref1 ? pos21 : pos12;
+    float rinc[9];
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) rinc[3*r+c] = ref1 ? rot[3*r+c] : rot[3*c+r];
+    float sgn = posoi[a] >= 0.0 ? 1.0 : -1.0;
+    int binc = 0;
+    for (int k = 1; k < 3; k++) if (abs(rinc[3*a+k]) > abs(rinc[3*a+binc])) binc = k;
+    float tinc = sgn * rinc[3*a+binc] > 0.0 ? -1.0 : 1.0;
+    int ax = (a + 1) % 3, ay = (a + 2) % 3;
+    int bu = (binc + 1) % 3, bv = (binc + 2) % 3;
+    vec3 cx, du, dv;
+    for (int r = 0; r < 3; r++) {
+        int c = r == 0 ? ax : (r == 1 ? ay : a);
+        cx[r] = posoi[c] + tinc*sizeinc[binc]*rinc[3*c+binc];
+        du[r] = sizeinc[bu]*rinc[3*c+bu];
+        dv[r] = sizeinc[bv]*rinc[3*c+bv];
     }
-    vec3 pts[3];
-    pts[0] = points[0]; pts[1] = points[1] - points[0]; pts[2] = points[2] - points[0];
+    cx[2] = sgn*cx[2] - sizeref[a];
+    du[2] *= sgn; dv[2] *= sgn;
+    const vec2 csign[4] = vec2[](vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, -1.0));
+    vec3 poly[MJMLX_BB_MAXV];
+    for (int k = 0; k < 4; k++) poly[k] = cx + csign[k].x*du + csign[k].y*dv;
+    int nvert = 4;
+    nvert = bb_clip(nvert, poly, 0, 1.0, sizeref[ax]);
+    nvert = bb_clip(nvert, poly, 0, -1.0, sizeref[ax]);
+    nvert = bb_clip(nvert, poly, 1, 1.0, sizeref[ay]);
+    nvert = bb_clip(nvert, poly, 1, -1.0, sizeref[ay]);
 
-    vec3 la[4], lb[4], ua[4], ub[4];
-    la[0] = pts[0];           lb[0] = pts[1]; ua[0] = axi[0];           ub[0] = axi[1];
-    la[1] = pts[0];           lb[1] = pts[2]; ua[1] = axi[0];           ub[1] = axi[2];
-    la[2] = pts[0] + pts[1];  lb[2] = pts[2]; ua[2] = axi[0] + axi[1];  ub[2] = axi[2];
-    la[3] = pts[0] + pts[2];  lb[3] = pts[1]; ua[3] = axi[0] + axi[2];  ub[3] = axi[1];
-
-    n = 0;
-    for (int i = 0; i < 4; i++) {
-        for (int q = 0; q < 2; q++) {
-            float a = la[i][q], b = lb[i][q], c = la[i][1-q], d = lb[i][1-q];
-            if (abs(b) > MINVAL) {
-                for (int j = -1; j <= 1; j += 2) {
-                    if (n < MJMLX_BB_MAXP) {
-                        float l = s[q] * float(j);
-                        float c1 = (l - a) * (1.0 / b);
-                        if (c1 < 0.0 || c1 > 1.0) continue;
-                        float c2 = c + d * c1;
-                        if (abs(c2) > s[1-q]) continue;
-                        if ((ua[i].z + ub[i].z * c1) * innorm > margin) continue;
-                        vec3 pt = ua[i] * 0.5 + ub[i] * (0.5 * c1);
-                        pt[q] += 0.5 * l;
-                        pt[1-q] += 0.5 * c2;
-                        points[n] = pt;
-                        depth[n] = pt.z * innorm * 2.0;
-                        n++;
-                    }
-                }
-            }
+    vec3 acc[MJMLX_BB_MAXV];
+    int naccept = 0;
+    float dupe2 = DUPEPS * (sizeref[ax]*sizeref[ax] + sizeref[ay]*sizeref[ay]);
+    for (int k = 0; k < nvert; k++) {
+        if (poly[k].z > margin) continue;
+        bool dupe = false;
+        for (int q = 0; q < naccept; q++) {
+            float dx = acc[q].x - poly[k].x, dy = acc[q].y - poly[k].y;
+            if (dx*dx + dy*dy < dupe2) { dupe = true; break; }
         }
+        if (!dupe) acc[naccept++] = poly[k];
     }
-    int nl = n;
-    float margin2 = margin * margin;
-    float a = pts[1][0], b = pts[2][0], c = pts[1][1], d = pts[2][1];
-    float c1 = a * d - b * c;
-    for (int i = 0; i < 4; i++) {
-        if (n < MJMLX_BB_MAXP) {
-            float llx = (i / 2 != 0) ? lx : -lx;
-            float lly = (i % 2 != 0) ? ly : -ly;
-            float x = llx - pts[0][0], y = lly - pts[0][1];
-            float u = (x * d - y * b) * (1.0 / c1);
-            float v = (y * a - x * c) * (1.0 / c1);
-            if (nl == 0) { if ((u < 0.0 || u > 1.0) && (v < 0.0 || v > 1.0)) continue; }
-            else { if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) continue; }
-            u = clamp(u, 0.0, 1.0); v = clamp(v, 0.0, 1.0);
-            vec3 t1 = pu[0] * (1.0 - u - v) + pu[1] * u + pu[2] * v;
-            vec3 pn = vec3(llx, lly, 0.0);
-            vec3 t2 = pn - t1;
-            c1 = dot(t2, t2);   // MuJoCoも同じ変数を次の反復のu,vの分母に使い回す
-            if (t1.z > 0.0) if (c1 > margin2) continue;
-            points[n] = (pn + t1) * 0.5;
-            depth[n] = sqrt(c1) * (t1.z < 0.0 ? -1.0 : 1.0);
-            n++;
-        }
-    }
-    int nf = n;
-    for (int i = 0; i < 4; i++) {
-        if (n < MJMLX_BB_MAXP) {
-            float x = ppts2[i].x, y = ppts2[i].y;
-            if (nl == 0) {
-                if (nf != 0) { if (x < -lx || x > lx) if (y < -ly || y > ly) continue; }
-            } else {
-                if (x < -lx || x > lx || y < -ly || y > ly) continue;
-            }
-            float cs = 0.0;
-            for (int j = 0; j < 2; j++) {
-                if (ppts2[i][j] < -s[j]) cs += (ppts2[i][j] + s[j]) * (ppts2[i][j] + s[j]);
-                else if (ppts2[i][j] > s[j]) cs += (ppts2[i][j] - s[j]) * (ppts2[i][j] - s[j]);
-            }
-            cs += pu[i].z * innorm * pu[i].z * innorm;
-            if (pu[i].z > 0.0) if (cs > margin2) continue;
-            vec3 t1 = vec3(ppts2[i].x * 0.5, ppts2[i].y * 0.5, 0.0);
-            for (int j = 0; j < 2; j++) {
-                if (ppts2[i][j] < -s[j]) t1[j] = -s[j] * 0.5;
-                else if (ppts2[i][j] > s[j]) t1[j] = s[j] * 0.5;
-            }
-            t1 += pu[i] * 0.5;
-            points[n] = t1;
-            depth[n] = sqrt(cs) * (pu[i].z < 0.0 ? -1.0 : 1.0);
-            n++;
-        }
-    }
-    float rr[9];
-    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { float v = 0.0; for (int kk = 0; kk < 3; kk++) v += bm1[i*3+kk] * rotmore[j*3+kk]; rr[i*3+j] = v; }
-    nrm = bb_mv(rr, rnorm) * (inn ? -1.0 : 1.0);
-    for (int i = 0; i < n; i++) {
-        odep[i] = depth[i];
-        vec3 pl = vec3(points[i].xy, points[i].z + hz);
-        opos[i] = bb_mv(rr, pl) + pos1;
-    }
-    return n;
-}
+    if (naccept == 0) return 0;
 
-// 本体 + MuJoCoドライバ相当の後処理(どちらかの箱の外(1.01倍)にあり他方の内側でない接触と、完全に同じ位置の重複を除く)
-int mjmlx_boxbox(vec3 pos1, float bm1[9], vec3 size1, vec3 pos2, float bm2[9], vec3 size2, float margin, out vec3 nrm, out vec3 opos[MJMLX_BB_MAXP], out float odep[MJMLX_BB_MAXP]) {
-    int num = mjmlx_boxbox_raw(pos1, bm1, size1, pos2, bm2, size2, margin, nrm, opos, odep);
-    bool bad[MJMLX_BB_MAXP];
-    for (int i = 0; i < MJMLX_BB_MAXP; i++) bad[i] = false;
-    vec3 sz1 = size1 + margin, sz2 = size2 + margin;
-    for (int i = 0; i < num; i++) {
-        vec3 v1 = bb_mtv(bm1, opos[i] - pos1), v2 = bb_mtv(bm2, opos[i] - pos2);
-        int o1 = (any(greaterThan(abs(v1), sz1 * 1.01))) ? 1 : (all(lessThan(abs(v1), sz1 / 1.01)) ? -1 : 0);
-        int o2 = (any(greaterThan(abs(v2), sz2 * 1.01))) ? 1 : (all(lessThan(abs(v2), sz2 / 1.01)) ? -1 : 0);
-        if ((o1 == 1 && o2 != -1) || (o2 == 1 && o1 != -1)) bad[i] = true;
+    float nsign = ref1 ? sgn : -sgn;
+    nrm = nsign * vec3(matref[a], matref[3+a], matref[6+a]);
+    for (int k = 0; k < naccept; k++) {
+        vec3 posc;
+        posc[ax] = acc[k].x; posc[ay] = acc[k].y;
+        posc[a] = sgn * (sizeref[a] + 0.5*acc[k].z);
+        odep[k] = acc[k].z;
+        opos[k] = bb_mv(matref, posc) + posref;
     }
-    for (int i = 0; i < num - 1; i++) {
-        if (bad[i]) continue;
-        for (int j = i + 1; j < num; j++) {
-            if (bad[j]) continue;
-            if (opos[i] == opos[j]) { bad[i] = true; break; }
-        }
-    }
-    int w = 0;
-    for (int j = 0; j < num; j++) {
-        if (bad[j]) continue;
-        opos[w] = opos[j]; odep[w] = odep[j]; w++;
-    }
-    return w;
+    return naccept;
 }
 )GLSL";
 }

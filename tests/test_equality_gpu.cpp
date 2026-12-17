@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
     // MuJoCo C(等式有効 / 無効)。envごとに独立に走らせて全stepのqpos/qvelを持つ(最終stepのみ比較)。
     // envごとの切替step(<0=切替なし)。stepの先頭(mj_step/mjmlx_batched_stepの前)で反転する。
     const int flip_a[4] = {-1, 100, 50, 150};
-    const int flip_b[4] = {-1, 200, 300, -1};
+    const int flip_b[4] = {-1, 200, 150, -1};
     auto run_cpu = [&](bool disable_eq, bool do_toggle, std::vector<double>& q, std::vector<double>& v) {
         mjModel* mm = mj_copyModel(nullptr, m);
         if (disable_eq) mm->opt.disableflags |= mjDSBL_EQUALITY;

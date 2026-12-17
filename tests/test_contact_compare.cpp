@@ -13,7 +13,8 @@ std::string world(const std::string& body) {
     return "<mujoco><option gravity='0 0 0'/><worldbody><geom name='floor' type='plane' size='5 5 0.1'/>" + body + "</worldbody></mujoco>";
 }
 std::string two(const std::string& g1, const std::string& g2) {
-    return "<mujoco><option gravity='0 0 0'/><worldbody>" + g1 + g2 + "</worldbody></mujoco>";
+    // 4.0はmulticcdが既定onでCPUだけ円柱等が多点接触になる。GPUは1接触なので切って基準を3.5.0挙動に揃える
+    return "<mujoco><option gravity='0 0 0'><flag multiccd='disable'/></option><worldbody>" + g1 + g2 + "</worldbody></mujoco>";
 }
 std::string fb(const char* pos, const char* euler, const char* geom) {
     return std::string("<body pos='") + pos + "' euler='" + euler + "'><freejoint/>" + geom + "</body>";

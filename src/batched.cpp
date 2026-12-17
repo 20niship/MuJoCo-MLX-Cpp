@@ -651,7 +651,7 @@ static std::vector<mkx_kernels::EqCwSpec> build_solver_cw_specs(const Model& m, 
     tab.clear();
     if ((m.opt.disableflags & DisableBit::EQUALITY) || m.cache.equality_cache.empty()) return specs;
     m.init_cache();
-    mx::eval(m.body_invweight0);
+    mx::eval(m.body_invweight0, m.jnt_dofadr);
     const float* biw = m.body_invweight0.data<float>();
     for (const auto& e : m.cache.equality_cache) {
         if (e.type != 0 && e.type != 1) continue;
@@ -668,6 +668,17 @@ static std::vector<mkx_kernels::EqCwSpec> build_solver_cw_specs(const Model& m, 
             auto& dl = side == 0 ? s.dofs1 : s.dofs2;
             for (int d = 0; d < m.nv; d++) if (mk[d] > 0.5f) dl.push_back(d);
             (side == 0 ? s.rid1 : s.rid2) = m.cache.body_rootid_vec[b];
+            // Jdot*v(MuJoCo 4.0のmj_Jdotv)用: 各dofの種別(0=hinge/slide, 1=ball/free回転, 2=free並進)と、同じbodyの最後のdofの鎖内位置
+            auto& kd = side == 0 ? s.kind1 : s.kind2;
+            auto& en = side == 0 ? s.end1 : s.end2;
+            for (size_t i = 0; i < dl.size(); i++) {
+                const auto& di = m.cache.dof_info[dl[i]];
+                const int off = dl[i] - m.jnt_dofadr.data<int>()[di.jnt_idx];
+                kd.push_back(di.jnt_type == (int)JointType::BALL || (di.jnt_type == (int)JointType::FREE && off >= 3) ? 1 : (di.jnt_type == (int)JointType::FREE ? 2 : 0));
+                int e = (int)i;
+                while (e + 1 < (int)dl.size() && m.cache.dof_info[dl[e + 1]].body_id == di.body_id) e++;
+                en.push_back(e);
+            }
         }
         float row[mkx_kernels::EQ_CW_STRIDE] = {};
         const float* a_b1 = s.weld ? &e.data[3] : &e.data[0];
@@ -1512,14 +1523,14 @@ make_rk4_step(const std::shared_ptr<BatchedStepContext>& ctx, int B, int nq, int
             for (int j = 0; j < 4; j++) in.push_back(j < (int)a.size() ? a[j] : qvel0);
             for (int j = 1; j < 4; j++) in.push_back(j < (int)v.size() ? v[j] : qvel0);
             auto raw = ctx->rk4_advance[k](mx::fast::kernel_inputs(in),
-                mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}}), grid, tgroup);
+                mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}, {B * nv}}), grid, tgroup);
             return mx::fast::kernel_outputs(raw);
         };
         auto o0 = stage[0]({qpos0, qvel0, state[2]});
         std::vector<mx::array> v = {qvel0}, a = {o0[9]};
         for (int k = 1; k <= 3; k++) {
             auto nx = advance(k - 1, a, v);
-            v.push_back(nx[1]);
+            v.push_back(nx[3]);  // RKMK補正済み速度(次段の位置増分用)。状態のqvelはnx[1]
             a.push_back(stage[k]({nx[0], nx[1], state[2]})[9]);
         }
         auto fin = advance(3, a, v);

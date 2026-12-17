@@ -35,6 +35,7 @@ struct EqCwSpec {
   int b1 = 0, b2 = 0;      // body id(0=world)
   int rid1 = 0, rid2 = 0;  // 各bodyのbody_rootid
   std::vector<int> dofs1, dofs2;  // 各bodyのヤコビアンに寄与するdof(祖先の関節のdof)
+  std::vector<int> kind1, kind2, end1, end2;  // dofs*と同じ並び。kind: 0=hinge/slide 1=ball/free回転 2=free並進、end: 同じbodyの最後のdofのリスト内位置(Jdot*v用)
   int eq_id = 0;           // mjModelでの等式番号(eq_active入力のindex。eq_toggle有効時のみ使う)
   int rows() const { return weld ? 6 : 3; }
 };
@@ -113,6 +114,52 @@ inline std::string gen_cw_block(const std::vector<EqCwSpec>& cw, int nv, int row
         << "    efc_D(" << rr << ") = 1.0f / max(cw_tab[cw_tp+" << (r < 3 ? 18 : 19) << "] * (1.0f - cw_i) / cw_i, MJMINVAL_CV)" << (eq_toggle ? " * EQ_ACT(" + std::to_string(e.eq_id) + ")" : "") << ";\n"
         << "    efc_aref(" << rr << ") = -cw_b * cw_v - cw_k * cw_i * " << pos << ";\n"
         << "    efc_floss(" << rr << ") = -1.0f; }\n";
+    }
+    // MuJoCo 4.0 mj_Jdotv: aref -= Jdot*v(connect/weldの行)。点p(body固定)の加速度のqacc=0分。cdof_dotはmj_comVelと同じく親からの累積cvelとのcrossMotion(ball/free回転はmj_jacDot同様にbodyの最終cvel)で作る。
+    o << "  vec3 cw_jdv[2], cw_jrdv[2], cw_om[2];\n  cw_jdv[0] = cw_jdv[1] = cw_jrdv[0] = cw_jrdv[1] = cw_om[0] = cw_om[1] = vec3(0.0f);\n";
+    for(int side = 0; side < 2; side++) {
+      const std::vector<int>& dl = side == 0 ? e.dofs1 : e.dofs2;
+      if(dl.empty()) continue;
+      const std::vector<int>& kd = side == 0 ? e.kind1 : e.kind2;
+      const std::vector<int>& en = side == 0 ? e.end1 : e.end2;
+      const std::string n = std::to_string(dl.size()), sd = std::to_string(side);
+      auto arr = [&](const std::vector<int>& v) { std::string a; for(size_t i = 0; i < v.size(); i++) a += (i ? "," : "") + std::to_string(v[i]); return a; };
+      o << "  { const int jd_dl[" << n << "] = int[" << n << "](" << arr(dl) << ");\n"
+        << "    const int jd_kd[" << n << "] = int[" << n << "](" << arr(kd) << ");\n"
+        << "    const int jd_en[" << n << "] = int[" << n << "](" << arr(en) << ");\n"
+        << "    vec3 jd_pa[" << dl.size() + 1 << "], jd_pl[" << dl.size() + 1 << "];\n"
+        << "    jd_pa[0] = vec3(0.0f); jd_pl[0] = vec3(0.0f);\n"
+        << "    for (int k = 0; k < " << n << "; k++) { int di = jd_dl[k]; float qv = qvel_in[qv_off + di];\n"
+        << "      jd_pa[k+1] = jd_pa[k] + qv * vec3(CDOF(di*6),CDOF(di*6+1),CDOF(di*6+2));\n"
+        << "      jd_pl[k+1] = jd_pl[k] + qv * vec3(CDOF(di*6+3),CDOF(di*6+4),CDOF(di*6+5)); }\n"
+        << "    vec3 jd_om = jd_pa[" << n << "];\n"
+        << "    vec3 jd_off = cw_p" << side + 1 << " - vec3(SCOM(" << (side == 0 ? e.rid1 : e.rid2) * 3 << "),SCOM(" << (side == 0 ? e.rid1 : e.rid2) * 3 + 1 << "),SCOM(" << (side == 0 ? e.rid1 : e.rid2) * 3 + 2 << "));\n"
+        << "    vec3 jd_pv = jd_pl[" << n << "] + cross(jd_om, jd_off);\n"
+        << "    vec3 jd_a = vec3(0.0f), jd_r = vec3(0.0f);\n"
+        << "    for (int k = 0; k < " << n << "; k++) { int di = jd_dl[k]; float qv = qvel_in[qv_off + di];\n"
+        << "      vec3 ax = vec3(CDOF(di*6),CDOF(di*6+1),CDOF(di*6+2)), lv = vec3(CDOF(di*6+3),CDOF(di*6+4),CDOF(di*6+5));\n"
+        << "      vec3 cda = vec3(0.0f), cdl = vec3(0.0f);\n"
+        << "      if (jd_kd[k] != 2) { int pe = (jd_kd[k] == 1) ? jd_en[k] + 1 : k; cda = cross(jd_pa[pe], ax); cdl = cross(jd_pa[pe], lv) + cross(jd_pl[pe], ax); }\n"
+        << "      jd_a += qv * (cdl + cross(cda, jd_off) + cross(ax, jd_pv)); jd_r += qv * cda; }\n"
+        << "    cw_jdv[" << sd << "] = jd_a; cw_jrdv[" << sd << "] = jd_r; cw_om[" << sd << "] = jd_om; }\n";
+    }
+    o << "  { vec3 cw_dj = cw_jdv[0] - cw_jdv[1];\n"
+      << "    efc_aref(" << R0 << "+0) -= cw_dj.x; efc_aref(" << R0 << "+1) -= cw_dj.y; efc_aref(" << R0 << "+2) -= cw_dj.z; }\n";
+    if(e.weld) {
+      o << "  { vec4 cw_q1 = " << quat_expr(e.b1) << ";\n"
+        << "    vec4 cw_rel = vec4(cw_tab[cw_tp+6],cw_tab[cw_tp+7],cw_tab[cw_tp+8],cw_tab[cw_tp+9]);\n"
+        << "    vec4 cw_q0r = cw_qmul(cw_q1, cw_rel);\n"
+        << "    vec4 cw_nq1 = vec4(cw_q2.x, -cw_q2.yzw);\n"
+        << "    vec3 cw_dom = cw_om[0] - cw_om[1];\n"
+        << "    vec4 cw_qd0 = 0.5f * cw_qmul(vec4(0.0f, cw_om[0]), cw_q1);\n"
+        << "    vec4 cw_qd0r = cw_qmul(cw_qd0, cw_rel);\n"
+        << "    vec4 cw_qd1 = 0.5f * cw_qmul(vec4(0.0f, cw_om[1]), cw_q2);\n"
+        << "    vec4 cw_nqd1 = vec4(cw_qd1.x, -cw_qd1.yzw);\n"
+        << "    vec4 cw_t1 = cw_qmul(cw_qmul(cw_nqd1, vec4(0.0f, cw_dom)), cw_q0r);\n"
+        << "    vec4 cw_t2 = cw_qmul(cw_qmul(cw_nq1, vec4(0.0f, cw_jrdv[0] - cw_jrdv[1])), cw_q0r);\n"
+        << "    vec4 cw_t3 = cw_qmul(cw_qmul(cw_nq1, vec4(0.0f, cw_dom)), cw_qd0r);\n"
+        << "    vec3 cw_rj = 0.5f * (cw_t1.yzw + cw_t2.yzw + cw_t3.yzw) * cw_ts;\n"
+        << "    efc_aref(" << R0 << "+3) -= cw_rj.x; efc_aref(" << R0 << "+4) -= cw_rj.y; efc_aref(" << R0 << "+5) -= cw_rj.z; }\n";
     }
     o << "}\n";
     row += nr;
