@@ -109,6 +109,30 @@ inline void emit_euler_integrate(std::ostringstream& ss, int n, int nq, float dt
        << "}\n";
   }
 
+  if(rk4) {
+    // RKMK(MuJoCo 4.0): 後続段が位置速度として読む値は、ball/free関節の角速度をdexp^{-1}_{-h*vdir}で写したもの(qvel_outは素の段速度のまま)
+    ss << "for (uint i = 0u; i < n; i++) vcorr_out[voff+i] = new_qvel[i];\n";
+    std::vector<int> angdofs;
+    for(auto& [qa, da] : free_joints) { (void)qa; angdofs.push_back(da + 3); }
+    for(auto& [qa, da] : ball_joints) { (void)qa; angdofs.push_back(da); }
+    for(int da : angdofs) {
+      ss << "{\n"
+         << "  vec3 r = " << dt_str << "f * vec3(pvel[" << da << "], pvel[" << da + 1 << "], pvel[" << da + 2 << "]);\n"
+         << "  vec3 vel = vec3(new_qvel[" << da << "], new_qvel[" << da + 1 << "], new_qvel[" << da + 2 << "]);\n"
+         << "  float xx = dot(r, r);\n"
+         << "  if (xx > 9.8696044f) { float x = sqrt(xx); r *= (x - 6.2831853f * floor(x / 6.2831853f + 0.5f)) / x; xx = dot(r, r); }\n"
+         << "  float bc;\n"
+         << "  if (xx < 3.0625f) {\n"
+         << "    const float k[9] = float[](0.0833333358f, 0.00138884981f, 3.32480922e-05f, 4.57548566e-07f, 4.23758962e-07f, -2.48791736e-07f, 8.78585737e-08f, -1.64186869e-08f, 1.26339661e-09f);\n"
+         << "    bc = k[8];\n"
+         << "    for (int q = 7; q >= 0; q--) bc = k[q] + xx * bc;\n"
+         << "  } else { float x = sqrt(xx); bc = (1.0f - 0.5f * x / tan(0.5f * x)) / xx; }\n"
+         << "  vec3 rxv = cross(r, vel);\n"
+         << "  vec3 res = vel + 0.5f * rxv + bc * cross(r, rxv);\n"
+         << "  vcorr_out[voff+" << da << "] = res.x; vcorr_out[voff+" << da + 1 << "] = res.y; vcorr_out[voff+" << da + 2 << "] = res.z;\n"
+         << "}\n";
+    }
+  }
   ss << "for (uint i = 0u; i < " << nq << "u; i++) qpos_out[qoff+i] = new_qpos[i];\n"
      << "for (uint i = 0u; i < n; i++) qvel_out[voff+i] = new_qvel[i];\n"
      << "for (uint i = 0u; i < n; i++) qacc_out[voff+i] = qacc[i];\n";
@@ -281,7 +305,7 @@ inline mkx::fast::Kernel<> make_rk4_advance_kernel(int nv, int nq, float dt, con
   }
   ss << "  qacc[i] = a;\n  vdir_in[i] = v;\n}\n";
   emit_euler_integrate(ss, nv, nq, dt, simple_qa, simple_da, free_joints, ball_joints, true);
-  return mkx::fast::compute_kernel("mjmlx_rk4_advance", {"qpos_in", "qvel_in", "a0_in", "a1_in", "a2_in", "a3_in", "v1_in", "v2_in", "v3_in"}, {"qpos_out", "qvel_out", "qacc_out"}, ss.str(), "");
+  return mkx::fast::compute_kernel("mjmlx_rk4_advance", {"qpos_in", "qvel_in", "a0_in", "a1_in", "a2_in", "a3_in", "v1_in", "v2_in", "v3_in"}, {"qpos_out", "qvel_out", "qacc_out", "vcorr_out"}, ss.str(), "");
 }
 
 } // namespace mjmlx::mkx_kernels

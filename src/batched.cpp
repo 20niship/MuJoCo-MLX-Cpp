@@ -1512,14 +1512,14 @@ make_rk4_step(const std::shared_ptr<BatchedStepContext>& ctx, int B, int nq, int
             for (int j = 0; j < 4; j++) in.push_back(j < (int)a.size() ? a[j] : qvel0);
             for (int j = 1; j < 4; j++) in.push_back(j < (int)v.size() ? v[j] : qvel0);
             auto raw = ctx->rk4_advance[k](mx::fast::kernel_inputs(in),
-                mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}}), grid, tgroup);
+                mx::fast::kernel_shapes({{B * nq}, {B * nv}, {B * nv}, {B * nv}}), grid, tgroup);
             return mx::fast::kernel_outputs(raw);
         };
         auto o0 = stage[0]({qpos0, qvel0, state[2]});
         std::vector<mx::array> v = {qvel0}, a = {o0[9]};
         for (int k = 1; k <= 3; k++) {
             auto nx = advance(k - 1, a, v);
-            v.push_back(nx[1]);
+            v.push_back(nx[3]);  // RKMK補正済み速度(次段の位置増分用)。状態のqvelはnx[1]
             a.push_back(stage[k]({nx[0], nx[1], state[2]})[9]);
         }
         auto fin = advance(3, a, v);
