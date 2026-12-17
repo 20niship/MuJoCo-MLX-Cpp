@@ -1,0 +1,10 @@
+<mujoco>
+  <option integrator="Euler" timestep="0.0005" gravity="0 0 -9.81"/>
+  <worldbody>
+    <flexcomp name="f" type="grid" count="4 4 3" spacing=".1 .1 .1" dim="3" radius=".001" mass="1" pos="0 0 1">
+      <pin id="0 1 2 3"/>
+      <elasticity young="1e4" poisson="0.2" damping="0.01"/>
+      <contact selfcollide="none"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>

@@ -1,0 +1,12 @@
+<mujoco model="flex_cloth_pinned">
+  <option timestep="0.001" integrator="Euler"/>
+  <visual><global offwidth="1280" offheight="960"/></visual>
+  <worldbody>
+    <light pos="0 0 3" dir="0 0 -1"/>
+    <flexcomp type="grid" count="8 8 1" spacing=".1 .1 .1" pos="0 0 1" radius=".01" rgba=".2 .5 .9 1" name="cloth" dim="2" mass="0.5">
+      <elasticity elastic2d="both" young="1e4" poisson="0.2" thickness="1e-2" damping="0.01"/>
+      <contact selfcollide="none"/>
+      <pin id="0 7"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>

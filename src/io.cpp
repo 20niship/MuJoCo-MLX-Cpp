@@ -547,6 +547,7 @@ static Model convert_model(mjModel* m) {
         model.exclude_signature = to_mx_i(m->exclude_signature, (int)m->nexclude);
     }
 
+    model.flex = mkx_kernels::build_flex_host(m);
     return model;
 }
 

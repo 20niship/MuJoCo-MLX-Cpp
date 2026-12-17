@@ -10,6 +10,7 @@
 
 #include <mkx/ops/fast_kernel.hpp>
 
+#include "flex.hpp"
 #include "rand_flags.hpp"
 
 // MuJoCo-MLX-Cpp
@@ -132,7 +133,7 @@ inline bool solver_overflow_priority() { static const bool on = !getenv("MJMLX_O
 // cg_iters: Newton 1反復あたりのCG回数。物体が多いとnvが大きく、30回ではimpratioが大きいモデルが収束せず発散する(50物体+impratio=10で確認)ので100にする。
 // fast: 物体が多いシーン(free jointが11個以上)向けの並列化版solver(globalメモリ版のみ)。10個以下は従来と同じカーネルを使う。
 inline bool solver_fast_default(int nfree) { return nfree > 10; }
-struct SolverLimits { int max_con, max_efc, cg_iters; bool fast = false; };
+struct SolverLimits { int max_con, max_efc, cg_iters; bool fast = false; float cg_tol = 0.0f; };  // cg_tol>0: fast版のCG打ち切りを上書き(flexは1e-3だとCPUとの差が増える)
 inline SolverLimits solver_limits(int nv, int nfree, int req_con = 0, int req_efc = 0, int req_cg = 0) {
   auto pick = [](int req, int def) { return req > 0 ? req : def; };
   const int con = std::max(1, pick(req_con, std::max(128, 8 * nfree)));
@@ -156,12 +157,12 @@ inline int solver_scratch_floats(int nv, int max_efc, bool elliptic = false, boo
 // sparse用: 接触ペアごとの関与dofリスト(pair_dofs: 1ペア SP_KR+1 float = [個数, dof昇順...])。sparse可能かの判定のため、ペアあたりの最大dof数も返す。
 constexpr int SP_PD = SP_KR + 1;
 
-inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false, SolverLimits limits = {128, 256, 30}, bool block_m = false, bool sparse = false) {
+inline mkx::fast::Kernel<> make_solver_kernel(int nb, int nv, int nq, float timestep, bool use_pyramidal, bool refsafe, float impratio, int solver_iters, int cg_iters, int nlim, int nfl, int ntlim = 0, int ntfl = 0, int neq = 0, int nteq = 0, bool export_qacc = false, int rand = 0, int nblim = 0, std::vector<EqCwSpec> cw = {}, bool cfrc_wrench = false, bool elliptic = false, bool eq_toggle = false, bool no_contact = false, bool warmstart = false, SolverLimits limits = {128, 256, 30}, bool block_m = false, bool sparse = false, int flex_nrigid = -1, int flex_edge_rows = 0) {
   using namespace detail_solver;
   if(warmstart && !solver_use_shared(nv)) warmstart = false;  // 共有メモリ版のみ対応(非共有版は従来どおり0始点)
   if(warmstart) export_qacc = true;  // 次stepの初期値にするため、拘束が無いenvでもqaccを必ず書く
   // fast版は前処理付きCGの打ち切りを緩める(1e-6だと反復上限まで回り、1e-3でも物体の挙動(高さ・速度)は変わらず約1.6倍速い)。
-  const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : (limits.fast && !solver_use_shared(nv) ? 1e-3f : 1e-6f);
+  const float cg_tol = getenv("MJMLX_CGTOL") ? (float)atof(getenv("MJMLX_CGTOL")) : (limits.cg_tol > 0.0f ? limits.cg_tol : (limits.fast && !solver_use_shared(nv) ? 1e-3f : 1e-6f));
   const float gtol_rel = getenv("MJMLX_GTOL") ? (float)atof(getenv("MJMLX_GTOL")) : (warmstart ? 1e-8f : 1e-10f);  // Newton反復の打ち切り閾値(勾配ノルム2乗の初期値比)。0で無効。warmstartは1e-8まで緩める(1e-6だとGo2のCPU差が緩やかな動きで数倍に増える。1e-10との速度差は物理stepで約1.5%)
   const float newton_tol = getenv("MJMLX_NTOL") ? (float)atof(getenv("MJMLX_NTOL")) : 1e-4f;  // Newton減少量(g.s)がtrace(M)のこの倍未満なら収束とみなす(CPUとの差は1e-4でも変わらない)。0で無効
   // tendonの拘束行があるモデルは、スレッドごとに判定する早期打ち切り(Newtonのbreakと同じ理由)を出さない。CIのlavapipeで一部のスレッドだけ抜けてbarrierがずれ、qvelが発散した。
@@ -350,7 +351,7 @@ float qm_rowt(int bo, int i, int j, uint bid, uint NB) {
      << "const bool EXPORT_QACC = " << (export_qacc ? "true" : "false") << ";\n"
      << "const bool WARMSTART = " << (warmstart ? "true" : "false") << ";\n"
      << "const float NEWTON_TOL = " << solver_fmt_float(newton_tol) << "f;\n"
-     << "const float MJMINVAL_CV = 1e-12f;\n"
+     << "const float MJMINVAL_CV = 1e-5f;\n"  // 4.0はhinge等のみの体のbody_invweight0(並進)が0になりRが床値まで落ち、float32では1e-12だと拘束が発散するため
      << "const float MJMINVAL_SV = 1e-14f;\n"
      << "const float MJMINIMP = 0.0001f;\n"
      << "const float MJMAXIMP = 0.9999f;\n\n";
@@ -496,7 +497,9 @@ float qm_rowt(int bo, int i, int j, uint bid, uint NB) {
     }
     cw_rows += cw[k].rows();
   }
-  const int neq_all = neq_eff + cw_rows;
+  const int fe_eff = std::min(flex_edge_rows, std::max(0, max_efc - 4 - neq_eff - cw_rows));  // flexのedge equality行(connect/weldの直後)
+  if(fe_eff < flex_edge_rows) fprintf(stderr, "[mjmlx WARNING] 拘束行数の上限(%d)を超えるため、flexのedge equality %d本を無視します\n", max_efc, flex_edge_rows - fe_eff);
+  const int neq_all = neq_eff + cw_rows + fe_eff;
   ss << "const int NEQ_ROWS = " << neq_all << ";\n";
   // eq_toggle: 等式のenv別on/off。実行時に変わる値なので分岐ではなく拘束行のDへの乗算(0で行の寄与が消える)。無効時はマクロ自体を出さず従来と同一のGLSL。
   if(eq_toggle) ss << "#define MJMLX_EQ_TOGGLE\n#define EQ_ACT(k) eq_act_in[uint(k)*NBATCH+bid]\n";
@@ -539,6 +542,7 @@ barrier();
     header += "vec4 cw_qmul(vec4 a, vec4 b) { return vec4(a.x*b.x - dot(a.yzw, b.yzw), a.x*b.yzw + b.x*a.yzw + cross(a.yzw, b.yzw)); }\n";  // 関数はmainの外に置く
     ss << gen_cw_block(cw, nv, neq_eff, eq_toggle);
   }
+  if(fe_eff > 0) ss << gen_flex_edge_block(neq_eff + cw_rows, fe_eff);
   const int nfl_eff = std::min(nfl, max_efc - 4 - neq_all);
   if(nfl_eff > 0) {
     // frictionloss行は常に先頭に並び、行ごとに独立なので全スレッドで並列に作る。
@@ -1303,6 +1307,26 @@ if (tid == 0u) {
   {
     static const int sabl = getenv("MJMLX_SABL") ? atoi(getenv("MJMLX_SABL")) : 0;  // 計測用: 1=拘束構築直後、2=初期勾配直後でqfrc_constraint=0を書いて終了
     std::string body = ss.str();
+    if(flex_nrigid >= 0) {  // flex接触(pair番号>=flex_nrigid): flex側の並進ヤコビアンは重心座標で配分した頂点(world直下のslide x/y/z)の単位行列。flexが無いモデルではこの置換は走らない。
+      if(sparse) throw std::logic_error("mjmlx solver: flex接触はsparseと併用できない");
+      const std::string k2 = "    {\n        int rid = int(body_rootid_buf[body2]);", k1 = "    {\n        int rid = int(body_rootid_buf[body1]);";
+      const size_t q2 = body.find(k2), q1 = body.find(k1, q2);
+      if(q2 == std::string::npos || q1 == std::string::npos) throw std::logic_error("mjmlx solver: flex接触の置換位置が見つからない");
+      const std::string flex_blk = "    if (pair_idx >= " + std::to_string(flex_nrigid) + ") {\n"
+        "        int xo_ = (int(bid) * MAX_CON + ci) * 12;\n"
+        "        for (int k_ = 0; k_ < 4; k_++) { int da_ = int(fcon_in[xo_+k_]); float w_ = fcon_in[xo_+4+k_];\n"
+        "            if (da_ >= 0) { jacp_tmp(da_*3) += w_; jacp_tmp((da_+1)*3+1) += w_; jacp_tmp((da_+2)*3+2) += w_; } }\n"
+        "        invw_t += fcon_in[xo_+8];\n"
+        "    } else\n";
+      body.insert(q2, flex_blk);
+      // 接線方向をmju_makeFrameと同じにする(ピラミッド錐は接線の向きで結果が変わる): y基準は|n.y|<0.5なら(0,1,0)、さもなくば(0,0,1)
+      const std::string tk = "if (abs(nn.z) < 0.999f) tt1 = msl_cross(nn, vec3(0,0,1));\n    else tt1 = msl_cross(nn, vec3(0,1,0));\n    tt1 = msl_norm(tt1);";
+      const std::string tk2 = "if (abs(nn.z) < 0.999f) tt1 = msl_cross(nn, vec3(0,0,1));\n            else tt1 = msl_cross(nn, vec3(0,1,0));\n            tt1 = msl_norm(tt1);";
+      const std::string mk = "{ vec3 yr_ = abs(nn.y) < 0.5f ? vec3(0,1,0) : vec3(0,0,1); tt1 = msl_norm(yr_ - nn * dot(nn, yr_)); }";
+      for(const std::string* kk : {&tk, &tk2})
+        for(size_t q = body.find(*kk); q != std::string::npos; q = body.find(*kk, q + mk.size())) body.replace(q, kk->size(), mk);
+      // else節は直後の1ブロックだけ。body2ブロックの終端(= body1ブロックの直前)まで { } で囲む必要はない(`else {...}`の1文)。
+    }
     {  // J行の書き込み(等式・frictionloss・limit・接触)。密(従来)は元のテキスト、sparse(MJMLX_SOLVER_SPARSE)は(列番号,値)のリストを書く。
       auto rall = [&](const std::string& key, const std::string& with) { for(size_t q = body.find(key); q != std::string::npos; q = body.find(key, q + with.size())) body.replace(q, key.size(), with); };
       if(!sparse) {
@@ -1740,6 +1764,8 @@ barrier();
   if(warmstart) in_names.push_back("qacc_prev_in");
   if(block_m) in_names.push_back("mtab");
   if(sparse) in_names.push_back("pair_dofs");
+  if(flex_nrigid >= 0) in_names.push_back("fcon_in");
+  if(flex_edge_rows > 0) in_names.push_back("fe_tab");
   return mkx::fast::compute_kernel("mjmlx_solver", in_names, {"qfrc_constraint_out", "solver_scratch", "contact_fn_out", "qacc_out", "overflow_out"}, ss.str(), header);
 }
 
